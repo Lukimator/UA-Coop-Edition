@@ -1,4 +1,5 @@
 #include "locale.h"
+#include <algorithm>
 
 #include "world/consts.h"
 #include "system/fsmgr.h"

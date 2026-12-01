@@ -211,6 +211,8 @@ void Root::DrawWidget(SDL_Surface *screen, Common::Rect space, Common::Point par
                 if (effA != 255)
                     ModAlpha(_dirtSurface, srcRect, effA);
                 
+                if ( screen == GFX::Engine.Screen() )
+                    GFX::Engine.MarkScreenRect(dstRect);
                 SDL_BlitSurface(_dirtSurface, &srcRect, screen, &dstRect);
             }
 
@@ -749,18 +751,24 @@ void Root::HwRenderWidget(Widget *w)
 {
     if (w && w->IsEnabled() && w->_alpha != 0 /*&& Common::Rect(_screenSize).IsIntersects(w->_rect)*/ && w->_hwSurface)
     {
-        SDL_LockSurface(w->_hwSurface);
+        Common::Rect rect = w->_rect;
+        SDL_Surface *srf = w->HwHdSurface(&rect);
+        if (!srf)
+            srf = w->_hwSurface;
+
+        SDL_LockSurface(srf);
         if (!w->_hwTex)
             w->_hwTex = new StreamTex();
-        
-        w->_hwTex->Stream(Common::Point(w->_hwSurface->w, w->_hwSurface->h), GFX::Engine.GetGlPixFormat(), GFX::Engine.GetGlPixType(), w->_hwSurface->pixels);
-        SDL_UnlockSurface(w->_hwSurface);
-        
-        static std::array<GFX::TVertex, 4> vtx = {
-            GFX::TVertex( vec3f(w->_rect.left,  w->_rect.top,    0.0), tUtV(0.0, 0.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
-            GFX::TVertex( vec3f(w->_rect.left,  w->_rect.bottom, 0.0), tUtV(0.0, 1.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
-            GFX::TVertex( vec3f(w->_rect.right, w->_rect.bottom, 0.0), tUtV(1.0, 1.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
-            GFX::TVertex( vec3f(w->_rect.right, w->_rect.top,    0.0), tUtV(1.0, 0.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) )
+
+        w->_hwTex->Stream(Common::Point(srf->w, srf->h), GFX::Engine.GetGlPixFormat(), GFX::Engine.GetGlPixType(), srf->pixels);
+        SDL_UnlockSurface(srf);
+
+        // COOP: not static (it kept the rectangle and alpha of the first call)
+        std::array<GFX::TVertex, 4> vtx = {
+            GFX::TVertex( vec3f(rect.left,  rect.top,    0.0), tUtV(0.0, 0.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
+            GFX::TVertex( vec3f(rect.left,  rect.bottom, 0.0), tUtV(0.0, 1.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
+            GFX::TVertex( vec3f(rect.right, rect.bottom, 0.0), tUtV(1.0, 1.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) ),
+            GFX::TVertex( vec3f(rect.right, rect.top,    0.0), tUtV(1.0, 0.0), GFX::TGLColor(1.0, 1.0, 1.0, w->_alpha / 255.0) )
         };
         
         GFX::Engine.DrawVtxQuad(vtx);

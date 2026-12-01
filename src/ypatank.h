@@ -78,6 +78,10 @@ protected:
     vec3d   _tankCollisionVector;
     float   _tankCollisionAngle;
     float   _tankCollisionWay;
+
+    // COOP: early dodging of buildings (only in coop games)
+    int     _coopTankSide = 0; // +1 / -1: side chosen to go round; 0 = nothing ahead
+    bool    CoopTankSteer(float hitDist, float rayLen, float frameSec, float targetDist);
     uint8_t _tankCollisionFlag;
     bool    _tankExpectTgt;
 };

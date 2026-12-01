@@ -119,6 +119,7 @@ public:
     void TimersUpdate(uint32_t dtime);
     
     void HwCompose();
+    SDL_Surface *CreateScreenFmtSurface(uint32_t w, uint32_t h);
     
 protected:
     Root() {};
@@ -144,8 +145,6 @@ protected:
     
     void HwPrepareWidget(Widget *w);
     void HwRenderWidget(Widget *w);
-    
-    SDL_Surface *CreateScreenFmtSurface(uint32_t w, uint32_t h);
 
 public:
     static Root Instance;

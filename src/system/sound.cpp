@@ -90,13 +90,14 @@ int SFXEngine::init()
         for (int i = 0; i < audio_channels; i++)
         {
             snd_channels[i].hSample = digDriver->newSample(); //miles_allocSample(digDriver);
-            snd_channels[i].hSample->setMasterVolume(audio_volume);
 
             if ( !snd_channels[i].hSample )
             {
                 audio_channels = i;
                 break;
             }
+
+            snd_channels[i].hSample->setMasterVolume(audio_volume);
         }
 
         musPlayer = digDriver->createMusicPlayer();
@@ -106,6 +107,9 @@ int SFXEngine::init()
     else
     {
         ypa_log_out("Couldn't initialize audio!\n");
+        // COOP: no channels then. They have no sample, and setting the volume from the settings closed the game
+        // at start on a machine without a sound device (17-11)
+        audio_channels = 0;
     }
 
     return 1;
@@ -211,6 +215,27 @@ void SFXEngine::StopMusicTrack(bool reset)
     }
 }
 
+// COOP: the updater replaces music\*.ogg; the menu one stays open while it plays (22-11: "can't
+// replace music.ogg" on the copilot)
+int SFXEngine::CloseMusicFile()
+{
+    int t = musTrack;
+    if (digDriver && musPlayer)
+    {
+        musPlayer->stop();
+        musPlayer->close();
+    }
+    musTrack = 0;
+    musWait = false;
+    return t;
+}
+
+void SFXEngine::ReopenMusicFile(int trackID)
+{
+    if (trackID > 0)
+        SetMusicTrack(trackID, musMinDelay, musMaxDelay);
+}
+
 void SFXEngine::PlayMusicTrack()
 {
     if (digDriver && musPlayer && musOn  && musTrack > 0)
@@ -226,11 +251,15 @@ void SFXEngine::SetMusicTrack(int trackID, int minDelay, int maxDelay)
         if ( musPlayer->open( fmt::sprintf("music/%d.ogg", trackID) ) )
         {
             musTrack = trackID;
+            ypa_log_out("MUSIC: track %d (pauses %d-%d ms)\n", trackID, minDelay, maxDelay);
             musMinDelay = minDelay;
             musMaxDelay = maxDelay;
         }
         else
+        {
+            ypa_log_out("MUSIC: music/%d.ogg not found, no music\n", trackID);
             musTrack = 0;
+        }
     }
 }
 

@@ -71,6 +71,9 @@ set(SOURCES
 	utils.cpp
 	wav.cpp
 	windp.cpp
+	netdiag.cpp
+	netupnp.cpp
+	coopupdate.cpp
 	winp.cpp
 	wintimer.cpp
 	world/analyzer.cpp
@@ -86,6 +89,7 @@ set(SOURCES
 	yw_funcs.cpp
 	yw_func2.cpp
 	yw_game.cpp
+	hdfx.cpp
 	yw_game_ui.cpp
 	yw_net.cpp
 	yw_save.cpp
@@ -126,6 +130,10 @@ find_package(OpenAL REQUIRED)
 
 find_package(Lua REQUIRED)
 
+find_package(miniupnpc REQUIRED) # host: open the port on the router (UPnP)
+find_package(CURL REQUIRED) # in-game updater (coopupdate.cpp)
+find_package(ZLIB REQUIRED) # the copilot's log goes packed to the host
+
 
 if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
     enable_language("RC")
@@ -157,7 +165,13 @@ target_link_libraries(UA_source ${SDL2_LIBRARIES}
 							 FFmpeg::avformat
 							 FFmpeg::avutil
 							 FFmpeg::swscale
-							 FFmpeg::swresample)
+							 FFmpeg::swresample
+							 miniupnpc::miniupnpc
+							 CURL::libcurl
+							 ZLIB::ZLIB) # COOP: the copilot's log goes packed to the host
+if(WIN32)
+	target_link_libraries(UA_source winmm) # COOP: timeBeginPeriod for the frame limiter
+endif()
 
 target_include_directories(UA_source PUBLIC
 										${PROJECT_SOURCE_DIR} 
@@ -178,7 +192,24 @@ if(CMAKE_BUILD_TYPE MATCHES [dD][eE][bB][uU][gG])
       target_link_libraries(UA_source "-fsanitize=address")
    endif()
 else()
-	target_compile_options(UA_source PUBLIC "-g" "-O0")
-	#target_compile_options(UA_source PUBLIC "-O2" "-s")
+	# COOP: it was "-g" "-O0" here too (upstream), so the game ran unoptimized. -O2 without the optimizer
+	# assumptions that turn undefined behaviour of the original code into silent changes: strict aliasing
+	# (type punning), signed overflow, null checks after a dereference. Checked with the deterministic
+	# bench (UA_TESTFIXEDDT + UA_TESTBENCH hash): same game, frame by frame, as -O0.
+	# -DCOOP_O0=ON to go back to -O0.
+	option(COOP_O0 "Build unoptimized (-O0) as upstream" OFF)
+	if(COOP_O0)
+		target_compile_options(UA_source PUBLIC "-g" "-O0")
+	else()
+		target_compile_options(UA_source PUBLIC "-g" "-O2" "-fno-strict-aliasing" "-fwrapv" "-fno-delete-null-pointer-checks")
+	endif()
 endif()
 
+
+# COOP: game version = git commit (coop_version.h, rewritten only when it changes)
+add_custom_target(coop_version
+                  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/coop_version.h
+                          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/coop_version.cmake
+                  BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/coop_version.h)
+add_dependencies(UA_source coop_version)
+target_include_directories(UA_source PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

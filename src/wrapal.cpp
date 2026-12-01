@@ -393,13 +393,17 @@ bool walmus::open(const std::string &fname)
         hndl = FSMgr::iDir::openFileAlloc(fname, "rb");
 
         if (!hndl)
+        {
+            SDL_UnlockMutex(_mutex);
             return false;
+        }
 
         int status = ov_open_callbacks(hndl, &m_vorbis, NULL, 0, callbacks);
         if (status < 0)
         {
             delete hndl;
             hndl = NULL;
+            SDL_UnlockMutex(_mutex);
             return false;
         }
 
@@ -418,6 +422,23 @@ bool walmus::open(const std::string &fname)
         return true;
     }
     return false;
+}
+
+void walmus::close()
+{
+    if ( SDL_LockMutex(_mutex) == 0)
+    {
+        _clearQueue();
+        _status = SMPL_STATUS_STOPPED;
+        _endStreamed = false;
+        if (hndl)
+        {
+            ov_clear(&m_vorbis);
+            delete hndl;
+            hndl = NULL;
+        }
+        SDL_UnlockMutex(_mutex);
+    }
 }
 
 size_t walmus::getLen()

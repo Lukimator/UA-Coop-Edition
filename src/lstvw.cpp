@@ -31,7 +31,10 @@ void GuiBase::FormateTitle(NC_STACK_ypaworld *yw, int xpos, int ypos, int w, con
 
     FontUA::store_s8(in, 98);
 
-    FontUA::set_txtColor(in, yw->_iniColors[60].r, yw->_iniColors[60].g, yw->_iniColors[60].b);
+    if ( GFX::Engine.Remaster() ) // COOP: title text of the skin (mock-up 5, skin 11)
+        FontUA::set_txtColor(in, 230, 241, 255);
+    else
+        FontUA::set_txtColor(in, yw->_iniColors[60].r, yw->_iniColors[60].g, yw->_iniColors[60].b);
 
     FontUA::FormateClippedText(yw->_guiTiles[6], in, buf, w - v27 - v26 - v29 - yw->_fontBorderW, 99);
 

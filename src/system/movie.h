@@ -2,6 +2,7 @@
 #define ENGINE_MOVIE_H_INCLUDED
 
 #include <string>
+#include <functional>
 #include <SDL2/SDL.h>
 
 namespace System
@@ -16,7 +17,8 @@ public:
     ~TMovie();
     
     void Init();
-    void PlayMovie(const std::string &fname, int volume = 127);
+    // keySkip: a key stops it; stopCheck: polled while playing, true stops it (COOP: the host skipped)
+    void PlayMovie(const std::string &fname, int volume = 127, bool keySkip = true, std::function<bool()> stopCheck = nullptr);
 
 private:
     TMovie();
@@ -35,6 +37,7 @@ public:
     static TMovie Instance;
 private:
     Context *_ctx = NULL;
+    bool _keySkip = true;
 };  
 
 static constexpr TMovie &Movie = TMovie::Instance;

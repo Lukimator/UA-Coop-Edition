@@ -18,6 +18,8 @@
 #include "system/inivals.h"
 #include "loaders.h"
 #include "obj3d.h"
+#include "netupnp.h"
+#include "coopupdate.h"
 
 extern int vertMenuSpace;
 extern int dword_5A50B2;
@@ -143,8 +145,8 @@ void sb_0x4eb94c(NC_STACK_ypaworld *yw, TBriefengScreen *brf, TInputState *struc
         pos.x = (brf->ViewingObjectRect.right + brf->ViewingObjectRect.left) / 2.0;
         pos.y = (brf->ViewingObjectRect.bottom + brf->ViewingObjectRect.top) / 2.0;
 
-        float v16;
-        float v17;
+        float v16 = 9600.0; // COOP: initialized (other object types left it unset): as a sector
+        float v17 = 3600.0;
         float v18;
         int rot;
 
@@ -460,7 +462,17 @@ int yw_loadSky(NC_STACK_ypaworld *yw, const std::string &skyname)
     
     std::string skyfilename = fmt::sprintf("data:%s", skyname);
 
+    // Remaster HD: sky textures in data:hd/sky/<name of the .bas>/
+    std::string skyBase = skyname;
+    size_t sl = skyBase.find_last_of("/\\");
+    if (sl != std::string::npos)
+        skyBase = skyBase.substr(sl + 1);
+    size_t dot = skyBase.find('.');
+    if (dot != std::string::npos)
+        skyBase.resize(dot);
+    ILBM_SetHDSubdir("sky/" + skyBase);
     NC_STACK_base *sky = Utils::ProxyLoadBase(skyfilename);
+    ILBM_SetHDSubdir("");
     yw->_skyObject = sky;
     if ( !sky )
     {
@@ -612,9 +624,23 @@ void UserData::sub_46A7F8()
 
 void NC_STACK_ypaworld::PlayIntroMovie()
 {
-    if ( !_movies[World::MOVIE_INTRO].empty() )
+    if ( System::FindCmdLineArg("-cooptest") >= 0 ) // automatic test: straight to the menu
+        return;
+
+    if ( SDL_getenv("UA_TESTLEVEL") || SDL_getenv("UA_TESTBRIEF") || SDL_getenv("UA_TESTOPTS") || SDL_getenv("UA_TESTTITLE") || SDL_getenv("UA_TESTMAP") ) // Remaster (tests): no intro
+        return;
+
+    // COOP 24-11: the game always opens the same, whatever the profile's campaign: the Metropolis Dawn world.ini
+    // (Ghor_env, Taer_env) have game_intro commented out, so there was no intro there
+    // ("mov:" is dataxp\mov there, without intro.mpg: the one of DATA\mov, by its path)
+    const bool baseIntro = _movies[World::MOVIE_INTRO].empty();
+
+    log_netlog("MOVIE: intro '%s', player %s, remote %d\n", baseIntro ? "data/mov/intro.mpg (campaign without one)" : _movies[World::MOVIE_INTRO].c_str(), System::IniConf::GfxMoviePlayer.Get<bool>() ? "on" : "off", (int)_GameShell->remoteMode); // COOP
+    if ( _preferences & World::PREF_NOINTRO )
+        log_netlog("MOVIE: intro off (Options)\n");
+    else // COOP 24-11: Options, «Intro video» off
     {
-        std::string buf = correctSeparatorAndExt( Common::Env.ApplyPrefix(_movies[World::MOVIE_INTRO]) );
+        std::string buf = correctSeparatorAndExt( baseIntro ? std::string("data/mov/intro.mpg") : Common::Env.ApplyPrefix(_movies[World::MOVIE_INTRO]) );
         
         if ( System::IniConf::GfxMoviePlayer.Get<bool>() )
         {
@@ -643,8 +669,26 @@ void ypaworld_func156__sub1(UserData *usr)
     }
 
     std::stable_sort(usr->mapDescriptions.begin(), usr->mapDescriptions.end(), UserData::TMapDescription::compare);
+
+    // COOP: the cooperative campaign has its own button in the main menu (UserData::coopMenu)
 }
 
+
+int UserData::CoopMenuBarIndex(int butID)
+{
+    switch ( butID )
+    {
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER:  return 0;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN:  return 1;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER:    return 2;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_INPUT_SETTINGS: return 3;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_OPTIONS:        return 4;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SAVE_LOAD:      return 5;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP:           return 6;
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_QUIT:           return 7;
+    default: return -1;
+    }
+}
 
 void UserData::GameShellUiOpenNetwork()
 {
@@ -653,6 +697,9 @@ void UserData::GameShellUiOpenNetwork()
     network_button->ShowScreen();
 
     EnvMode = ENVMODE_NETPLAY;
+
+    // COOP: the campaign levels in the list depend on the current profile's progress
+    ypaworld_func156__sub1(this);
 
     p_YW->GuiWinClose( &network_listvw );
     p_YW->GuiWinOpen( &network_listvw );
@@ -809,8 +856,530 @@ void sub_44A1FC(NC_STACK_ypaworld *yw)
     }
 }
 
+namespace World { bool ParseAssignFile(const std::string &file); } // yw.cpp
+void yw_setInitScriptLoc(NC_STACK_ypaworld *yw);                    // yw.cpp
+
+// Metropolis Dawn: which campaign follows when the final level (the one with the victory
+// video) of this one is won. Resistance (Parasite City, 15) -> Ghorkov (Parasite Dome, 79)
+// -> Taerkasten (The Fight for Liberation, 78: the end).
+std::string NC_STACK_ypaworld::CampaignNextEnv(const std::string &env, int levelID)
+{
+    if ( env.empty() && levelID == 15 )
+        return "Ghor_env";
+    if ( !StriCmp(env, "Ghor_env") && levelID == 79 )
+        return "Taer_env";
+    return std::string();
+}
+
+static const std::array<const char *, 3> CAMPAIGN_ENVS {"", "Ghor_env", "Taer_env"};
+static const std::array<const char *, 3> CAMPAIGN_TITLES {"Resistance", "Ghorkov", "Taerkasten"};
+
+int NC_STACK_ypaworld::CampaignIndex(const std::string &env)
+{
+    for (size_t i = 1; i < CAMPAIGN_ENVS.size(); i++)
+        if ( !StriCmp(env, CAMPAIGN_ENVS[i]) )
+            return i;
+    return 0;
+}
+
+std::string NC_STACK_ypaworld::CampaignEnvOf(int idx)
+{
+    if ( idx <= 0 || idx >= (int)CAMPAIGN_ENVS.size() )
+        return "base";
+    return CAMPAIGN_ENVS[idx];
+}
+
+std::string NC_STACK_ypaworld::CampaignTitle(int idx)
+{
+    if ( idx < 0 || idx >= (int)CAMPAIGN_TITLES.size() )
+        idx = 0;
+    return CAMPAIGN_TITLES[idx];
+}
+
+// Campaigns are reached in order and can be left backwards (and forwards again up to this one).
+// Per commander: save/<name>/coop_campaign_max.txt (the Resistance save dir, whatever the campaign).
+// Profiles from before 10-11 (one ENV/coop_campaign_max.txt for everybody): a profile of that
+// name in the save dir of a later campaign means it got there.
+static const std::array<const char *, 3> CAMPAIGN_SAVES {"save", "Ghorsave", "Taersave"};
+
+int NC_STACK_ypaworld::CampaignMaxReached(const std::string &user)
+{
+    if ( user.empty() )
+        return 0;
+    int mx = -1;
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign_max.txt", user), "r");
+    if ( f )
+    {
+        std::string line;
+        if ( f->ReadLine(&line) )
+            mx = atoi(line.c_str());
+        delete f;
+    }
+    if ( mx < 0 )
+    {
+        mx = 0;
+        for (size_t i = 1; i < CAMPAIGN_SAVES.size(); i++)
+        {
+            FSMgr::FileHandle *u = FSMgr::iDir::openFileAlloc(fmt::sprintf("%s/%s/user.txt", CAMPAIGN_SAVES[i], user), "r");
+            if ( u )
+                mx = i;
+            delete u;
+        }
+    }
+    if ( mx >= (int)CAMPAIGN_ENVS.size() )
+        mx = 0;
+    return mx;
+}
+
+void NC_STACK_ypaworld::CampaignSetMaxReached(const std::string &user, int idx)
+{
+    if ( user.empty() || idx <= CampaignMaxReached(user) )
+        return;
+    FSMgr::iDir::createDir("save");
+    FSMgr::iDir::createDir(fmt::sprintf("save/%s", user));
+    FSMgr::FileHandle *mf = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign_max.txt", user), "w");
+    if ( mf )
+    {
+        mf->printf("%d", idx);
+        delete mf;
+    }
+}
+
+// COOP 24-11: the fallback above counts a profile dir in Ghorsave/Taersave as reached, and a copilot gets one
+// there by playing the host's campaign. Before such a switch the furthest one is written down, so that it is
+// not taken from those dirs any more.
+void NC_STACK_ypaworld::CampaignPinMaxReached(const std::string &user)
+{
+    if ( user.empty() )
+        return;
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign_max.txt", user), "r");
+    if ( f )
+    {
+        delete f;
+        return;
+    }
+    const int mx = CampaignMaxReached(user);
+    FSMgr::iDir::createDir("save");
+    FSMgr::iDir::createDir(fmt::sprintf("save/%s", user));
+    FSMgr::FileHandle *mf = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign_max.txt", user), "w");
+    if ( mf )
+    {
+        mf->printf("%d", mx);
+        delete mf;
+    }
+    ypa_log_out("CAMPAIGN: furthest campaign of %s written down: %d\n", user.c_str(), mx);
+}
+
+void NC_STACK_ypaworld::CoopBackToOwnCampaign()
+{
+    if ( _coopOwnCampaignEnv.empty() )
+        return;
+    const std::string own = _coopOwnCampaignEnv;
+    _coopOwnCampaignEnv.clear();
+    const std::string cur = _campaignEnv.empty() ? std::string("base") : _campaignEnv;
+    if ( !StriCmp(own, cur) )
+    {
+        // (a switch to the host's one still pending: not any more)
+        if ( _campaignSwitchCoop == CAMPSWITCH_COOPTOHOST )
+        {
+            _campaignNext.clear();
+            _campaignSwitchCoop = CAMPSWITCH_NORMAL;
+        }
+        return;
+    }
+    ypa_log_out("CAMPAIGN: session closed, back to my own campaign %s (from %s)\n", own.c_str(), cur.c_str());
+    _campaignNext = own;
+    _campaignSwitchCoop = CAMPSWITCH_COOPBACK;
+}
+
+// COOP 15-11: one commander for the three campaigns
+static bool ProfileIn(int idx, const std::string &user)
+{
+    FSMgr::FileHandle *u = FSMgr::iDir::openFileAlloc(fmt::sprintf("%s/%s/user.txt", CAMPAIGN_SAVES[idx], user), "r");
+    delete u;
+    return u != NULL;
+}
+
+// COOP 25-11: at start-up: is there a profile for that campaign? (its user.def, or the commander of the Resistance)
+bool NC_STACK_ypaworld::CampaignCanStart(const std::string &envDir)
+{
+    const int idx = CampaignIndex(envDir);
+    for (const std::string &def : {envDir + "/user.def", std::string("env/user.def")})
+    {
+        FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(def, "r");
+        if ( !f )
+            continue;
+        std::string line;
+        f->ReadLine(&line);
+        delete f;
+        while ( !line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ') )
+            line.pop_back();
+        if ( !line.empty() && ProfileIn(idx, line) )
+            return true;
+    }
+    return false;
+}
+
+int NC_STACK_ypaworld::CampaignOfProfile(const std::string &user, int current)
+{
+    if ( user.empty() )
+        return current;
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign.txt", user), "r");
+    if ( f )
+    {
+        std::string line;
+        int idx = -1;
+        if ( f->ReadLine(&line) )
+            idx = atoi(line.c_str());
+        delete f;
+        if ( idx >= 0 && idx < (int)CAMPAIGN_SAVES.size() && ProfileIn(idx, user) )
+            return idx;
+    }
+    // Profiles from before: where it is now, otherwise the furthest campaign it has
+    if ( ProfileIn(current, user) )
+        return current;
+    for (int i = (int)CAMPAIGN_SAVES.size() - 1; i >= 0; i--)
+        if ( ProfileIn(i, user) )
+            return i;
+    return current;
+}
+
+void NC_STACK_ypaworld::CampaignSetProfile(const std::string &user, int idx)
+{
+    if ( user.empty() )
+        return;
+    FSMgr::iDir::createDir("save");
+    FSMgr::iDir::createDir(fmt::sprintf("save/%s", user));
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(fmt::sprintf("save/%s/coop_campaign.txt", user), "w");
+    if ( f )
+    {
+        f->printf("%d", idx);
+        delete f;
+    }
+}
+
+int NC_STACK_ypaworld::CampaignPlayerOwner(int idx)
+{
+    switch ( idx )
+    {
+    case 1:  return 6; // Ghorkov
+    case 2:  return 4; // Taerkasten
+    default: return 1; // Resistance
+    }
+}
+
+// The profile out of every campaign (with currentToo also the running one's save dir)
+void NC_STACK_ypaworld::CampaignWipeProfile(const std::string &user, bool currentToo, const std::string &currentEnv)
+{
+    if ( user.empty() )
+        return;
+    const int cur = CampaignIndex(currentEnv);
+    for (int i = 0; i < (int)CAMPAIGN_SAVES.size(); i++)
+    {
+        if ( i == cur && !currentToo )
+            continue;
+        std::string d = fmt::sprintf("%s/%s", CAMPAIGN_SAVES[i], user);
+        FSMgr::DirIter dir = FSMgr::iDir::readDir(d);
+        if ( !dir )
+            continue;
+        sub_46D0F8(d);
+        FSMgr::iDir::deleteDir(d);
+        ypa_log_out("CAMPAIGN: profile %s removed from %s\n", user.c_str(), CAMPAIGN_SAVES[i]);
+    }
+}
+
+void NC_STACK_ypaworld::ListAllProfiles()
+{
+    auto savedStatuses = _playersStats;
+    auto savedCallsign = _GameShell->netPlayerName;
+    auto savedMaxroboenrgy = _maxRoboEnergy;
+    auto savedMaxreloadconst = _maxReloadConst;
+    const int cur = CampaignIndex(_campaignEnv);
+
+    for (int i = 0; i < (int)CAMPAIGN_SAVES.size(); i++)
+    {
+        FSMgr::DirIter dir = FSMgr::iDir::readDir(CAMPAIGN_SAVES[i]);
+        if ( !dir )
+            continue;
+        FSMgr::iNode *dirNode;
+        while ( dir.getNext(&dirNode) )
+        {
+            if ( dirNode->getType() != FSMgr::iNode::NTYPE_DIR || !StriCmp(dirNode->getName(), ".") || !StriCmp(dirNode->getName(), "..") )
+                continue;
+            const std::string name = dirNode->getName();
+            if ( !ProfileIn(i, name) )
+                continue; // e.g. save/<name> with only the campaign files of a Ghorkov-only profile
+            bool dup = false;
+            for (const ProfilesNode &p : _GameShell->profiles)
+                if ( !StriCmp(p.name, name) )
+                    dup = true;
+            if ( dup )
+                continue;
+
+            _GameShell->profiles.emplace_back();
+            ProfilesNode &profile = _GameShell->profiles.back();
+            profile.name = name;
+
+            // Its time from the campaign where it plays (it carries the total)
+            ScriptParser::HandlersList hndls{ new World::Parsers::UserParser(this) };
+            std::string buf = fmt::sprintf("%s/%s/user.txt", CAMPAIGN_SAVES[CampaignOfProfile(name, cur)], name);
+            if ( !ScriptParser::ParseFile(buf, hndls, 0) )
+                ypa_log_out("Warning, cannot parse %s for time scanning\n", buf.c_str());
+            profile.fraction = 1;
+            profile.totalElapsedTime = _playersStats[1].ElapsedTime;
+        }
+    }
+
+    _playersStats = savedStatuses;
+    _maxReloadConst = savedMaxreloadconst;
+    _maxRoboEnergy = savedMaxroboenrgy;
+    _GameShell->netPlayerName = savedCallsign;
+}
+
+// Swap the whole campaign without closing the game (and without dropping the net session):
+// what "UA_source.exe -env <dir>" does at start-up. Only in the shell, between frames.
+bool NC_STACK_ypaworld::SwitchCampaign(const std::string &envArg)
+{
+    UserData *usr = _GameShell;
+    std::string envDir = StriCmp(envArg, "base") ? envArg : std::string();
+
+    // COOP 24-11: the copilot in the host's campaign only for the session (see _campaignSwitchCoop)
+    const int coopSwitch = _campaignSwitchCoop;
+    _campaignSwitchCoop = CAMPSWITCH_NORMAL;
+    if ( coopSwitch == CAMPSWITCH_COOPTOHOST && !_isNetGame )
+    {
+        ypa_log_out("CAMPAIGN: the session is closed, no switch to the host's campaign %s\n", envArg.c_str());
+        return true;
+    }
+    if ( coopSwitch == CAMPSWITCH_COOPTOHOST )
+    {
+        if ( _coopOwnCampaignEnv.empty() )
+            _coopOwnCampaignEnv = _campaignEnv.empty() ? std::string("base") : _campaignEnv;
+        CampaignPinMaxReached(usr->UserName);
+        ypa_log_out("CAMPAIGN: to the host's campaign for the session (mine: %s)\n", _coopOwnCampaignEnv.c_str());
+    }
+    // a switch of mine while in the host's one (the profiles screen, the next campaign after a final level):
+    // that one is where I play now
+    else if ( coopSwitch == CAMPSWITCH_NORMAL && !_coopOwnCampaignEnv.empty() && !_isNetGame )
+        _coopOwnCampaignEnv.clear();
+    ypa_log_out("CAMPAIGN: %s -> %s (profile %s)\n", _campaignEnv.empty() ? "base" : _campaignEnv.c_str(),
+                envDir.empty() ? "base" : envDir.c_str(), usr->UserName.c_str());
+
+    // COOP 10-11: the video mode is this machine's; world.ini of the new campaign (game_default_res)
+    // resets it to 640x480, so it is put back before saving the new profile
+    const GFX::GfxMode keepGfx = _gfxMode;
+    const GFX::GfxMode keepUsrGfx = usr->_gfxMode;
+    const int keepGfxIdx = usr->_gfxModeIndex;
+    const bool keepWindowed = usr->IsWindowedFlag();
+    const std::string keepGfxProfile = usr->gfxModeProfile;
+
+    CoopRestoreOwnMap();   // copilot: its own map, not the host's, goes to its profile
+    if ( !_campaignSwitchNoSave )
+        usr->SaveSettings();   // the profile of the campaign we leave
+    _campaignSwitchNoSave = false;
+
+    // COOP 15-11: the commander's own stats and the playing time go with it to the other campaign
+    const int ownOld = CampaignPlayerOwner(CampaignIndex(_campaignEnv));
+    const int ownNew = CampaignPlayerOwner(CampaignIndex(envDir));
+    World::TPlayerStatus carried = _playersStats[ownOld];
+    bool carry = true;
+    if ( !_campaignSwitchUser.empty() )
+    {
+        // another profile (loaded from the profiles screen, or a new one): its own stats
+        ypa_log_out("CAMPAIGN: profile %s -> %s\n", usr->UserName.c_str(), _campaignSwitchUser.c_str());
+        usr->UserName = _campaignSwitchUser;
+        usr->userNameDir = _campaignSwitchUser;
+        _campaignSwitchUser.clear();
+        carry = false;
+    }
+
+    bool shellOpen = usr->HasInited;
+    if ( shellOpen )
+        CloseGameShell();
+
+    // Assigns as in Init, then the env's own
+    Common::Env.SetPrefix("env", envDir.empty() ? std::string("env") : envDir);
+    Common::Env.SetPrefix("rsrc", "mc2res");
+    Common::Env.SetPrefix("data", "Data");
+    Common::Env.SetPrefix("save", "Save");
+    Common::Env.SetPrefix("help", "Help");
+    Common::Env.SetPrefix("mov", "Data:mov");
+    Common::Env.SetPrefix("levels", "Levels");
+    Common::Env.SetPrefix("mbpix", "levels:mbpix");
+    Common::Env.SetPrefix("locale", "locale");
+    Common::Env.SetPrefix("scripts", "data:scripts");
+    if ( !World::ParseAssignFile("env:assign.txt") )
+        ypa_log_out("Warning, no env:assign.txt script.\n");
+    yw_setInitScriptLoc(this);
+    _campaignEnv = envDir;
+
+    // Remember it for the next start-up (main.cpp). Not the host's one, nor the way back from it (mine is there)
+    if ( coopSwitch == CAMPSWITCH_NORMAL )
+    {
+        FSMgr::FileHandle *cf = FSMgr::iDir::openFileAlloc("env/coop_campaign.txt", "w");
+        if ( cf )
+        {
+            cf->printf("%s", envDir.c_str());
+            delete cf;
+        }
+        CampaignSetMaxReached(usr->UserName, CampaignIndex(envDir));
+        CampaignSetProfile(usr->UserName, CampaignIndex(envDir));
+    }
+
+    // world.ini (map, menu pictures, colours, beam energy) and the levels of this campaign
+    _globalMapRegions.UnloadImages();
+    _globalMapRegions = TMapRegionsNet();
+    if ( !InitMapRegionsNet() )
+        ypa_log_out("CAMPAIGN: InitMapRegionsNet failed\n");
+
+    // Prototypes of this campaign
+    _levelInfo.Buddies.clear();
+    sb_0x47f810(this);
+    Common::DeleteAndNull(&_script);
+    if ( !ProtosInit() )
+        ypa_log_out("CAMPAIGN: ProtosInit failed\n");
+
+    // Same commander name in the new campaign: its profile there, or a new one
+    usr->profiles.clear();
+    ListAllProfiles();
+
+    std::string userTxt = fmt::sprintf("%s/user.txt", usr->UserName);
+    FSMgr::FileHandle *ut = uaOpenFileAlloc("save:" + userTxt, "r");
+    bool hasProfile = ut != NULL;
+    delete ut;
+
+    if ( hasProfile )
+    {
+        ypa_log_out("CAMPAIGN: loading the profile %s of this campaign\n", usr->UserName.c_str());
+        // (LoadSettings takes the name from the callsign.def of this campaign, or "Unnamed": it is the same player)
+        const std::string callsign = usr->netPlayerName;
+        // COOP 10-11: LoadSettings first saves the current data under the profile name, and save:
+        // already points at this campaign while the map is the fresh one from world.ini (every level
+        // "enabled"): it overwrote the progress of this campaign with that
+        usr->IgnoreScoreSaving = true;
+        // COOP 10-11: video, sound and keys are this machine's, not the campaign's: the Ghorkov
+        // profile made at 640x480 switched the game to that resolution
+        LoadSettings(userTxt, usr->UserName, World::SDF_ALL & ~(World::SDF_VIDEO | World::SDF_SOUND | World::SDF_INPUT), false);
+        usr->netPlayerName = callsign;
+    }
+    else
+    {
+        ypa_log_out("CAMPAIGN: new profile %s for this campaign\n", usr->UserName.c_str());
+        uaCreateDir("save:");
+        uaCreateDir(fmt::sprintf("save:%s", usr->UserName));
+        bool listed = false; // COOP 15-11: the list has every campaign's profiles
+        for (const ProfilesNode &p : usr->profiles)
+            if ( !StriCmp(p.name, usr->UserName) )
+                listed = true;
+        if ( !listed )
+        {
+            usr->profiles.emplace_back();
+            usr->profiles.back().name = usr->UserName;
+        }
+
+        for (TMapRegionInfo &mp : _globalMapRegions.MapRegions)
+        {
+            if ( mp.Status != TMapRegionInfo::STATUS_NONE && mp.Status != TMapRegionInfo::STATUS_NETWORK )
+                mp.Status = TMapRegionInfo::STATUS_DISABLED;
+        }
+        sub_44A1FC(this); // first level(s): env:levels.def
+
+        _maxRoboEnergy = 0;
+        _maxReloadConst = 0;
+        _playersStats.fill(World::TPlayerStatus());
+        _beamEnergyCapacity = _beamEnergyStart;
+        _levelInfo.JodieFoster.fill(0);
+        usr->sgmSaveExist = 0;
+    }
+
+    if ( carry )
+    {
+        int32_t before = _playersStats[ownNew].ElapsedTime;
+        _playersStats[ownNew] = carried;
+        for (World::TPlayerStatus &st : _playersStats)
+            st.ElapsedTime = carried.ElapsedTime; // the time is the same for every side
+        ypa_log_out("CAMPAIGN: stats carried (side %d -> %d): time %d s (was %d s here), score %d, kills %d\n", ownOld, ownNew,
+                    carried.ElapsedTime / 1024, before / 1024, carried.Score, carried.DestroyedByUser);
+    }
+
+    usr->diskListActiveElement = 0;
+    int idx = 1;
+    for (const ProfilesNode &p : usr->profiles)
+    {
+        if ( !StriCmp(p.name, usr->UserName) )
+        {
+            usr->diskListActiveElement = idx;
+            break;
+        }
+        idx++;
+    }
+
+    _gfxMode = keepGfx;
+    usr->_gfxMode = keepUsrGfx;
+    usr->_gfxModeIndex = keepGfxIdx;
+    if ( keepWindowed )
+        usr->GFXFlags |= World::GFX_FLAG_WINDOWED;
+    else
+        usr->GFXFlags &= ~World::GFX_FLAG_WINDOWED;
+    usr->gfxModeProfile = keepGfxProfile;
+    ypa_log_out("CAMPAIGN: game video %dx%d%s kept\n", _gfxMode.w, _gfxMode.h, usr->IsWindowedFlag() ? " windowed" : "");
+
+    usr->SaveSettings(); // writes the new profile and env:user.def
+    for (ProfilesNode &p : usr->profiles) // COOP 15-11: the list was read before the carried stats were saved
+        if ( !StriCmp(p.name, usr->UserName) )
+            p.totalElapsedTime = _playersStats[1].ElapsedTime;
+
+    _campaignSwitching = true; // OpenGameShell: keep the net session
+    bool ok = !shellOpen || OpenGameShell();
+    _campaignSwitching = false;
+    if ( !ok )
+    {
+        ypa_log_out("CAMPAIGN: unable to open the shell\n");
+        return false;
+    }
+
+    if ( _isNetGame )
+    {
+        // COOP: the copilot follows the host's campaign; the data checksum changed
+        usr->CoopSendMode();
+        if ( usr->isHost )
+        {
+            for (UserData::TNetPlayerLobbyData &pl : usr->lobbyPlayers)
+                pl.DataChecksum = 0;
+        }
+        SendCRC(usr->netLevelID);
+    }
+    return true;
+}
+
 void UserData::sb_0x46cdf8()
 {
+    // COOP 15-11: a new game (new profile, or starting an old one again) begins at the beginning:
+    // the Resistance, with nothing of the later campaigns. Starting again wipes that
+    // commander in the three campaigns.
+    if ( !p_YW->_isNetGame && !userNameDir.empty() )
+        NC_STACK_ypaworld::CampaignWipeProfile(userNameDir, false, p_YW->_campaignEnv);
+    // In another campaign the switch closes the shell, so it is done between frames (main.cpp):
+    // SwitchCampaign saves the current profile (unless it is this one, just wiped) and then makes
+    // this one new in the Resistance
+    if ( !p_YW->_campaignEnv.empty() && !p_YW->_isNetGame && !userNameDir.empty() )
+    {
+        ypa_log_out("CAMPAIGN: new game %s: in the Resistance\n", userNameDir.c_str());
+        if ( diskListActiveElement )
+        {
+            p_YW->_campaignSwitchNoSave = !StriCmp(userNameDir, UserName);
+            NC_STACK_ypaworld::CampaignWipeProfile(userNameDir, true, p_YW->_campaignEnv);
+        }
+        p_YW->_campaignSwitchUser = userNameDir;
+        p_YW->_campaignNext = "base";
+        diskScreenMode = 0;
+        disk_button->HideScreen();
+        p_YW->GuiWinClose( &disk_listvw );
+        EnvMode = ENVMODE_SINGLEPLAY;
+        sub_bar_button->ShowScreen();
+        return;
+    }
+
     if ( ! p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", UserName), World::SDF_ALL) )
         ypa_log_out("Warning! Error while saving user data for %s\n", UserName.c_str());
 
@@ -1004,6 +1573,14 @@ void UserData::sb_0x46aa8c()
 
     }
 
+    if ( _settingsChangeOptions & 0x10000 ) // COOP: «Intro video»
+    {
+        if ( confNoIntro )
+            p_YW->_preferences |= World::PREF_NOINTRO;
+        else
+            p_YW->_preferences &= ~World::PREF_NOINTRO;
+    }
+
     if ( _settingsChangeOptions & 0x20 )
     {
         enemyIndicator = confEnemyIndicator;
@@ -1072,6 +1649,29 @@ void UserData::sb_0x46aa8c()
         forceChange = true;
     }
 
+    if ( (_settingsChangeOptions & 0x4000) && (confRemaster != 0) != GFX::Engine.Remaster() ) // COOP: Classic / Remastered
+    {
+        GFX::Engine.SetRemaster(confRemaster != 0);
+        forceChange = true; // the shell and its fonts/tiles are loaded again
+    }
+
+    if ( _settingsChangeOptions & 0x8000 ) // COOP: VSync / Max FPS (no reload needed)
+    {
+        const std::vector<int> &st = GFX::GFXEngine::MaxFpsSteps();
+        GFX::Engine.SetFrameRate(confVsync != 0, st.at(std::min((size_t)std::max(0, confMaxFpsIdx), st.size() - 1)));
+    }
+
+    if ( _settingsChangeOptions & 0x20000 ) // COOP: slider of Horizon Depth (no reload needed)
+        GFX::Engine.SetViewStep(confViewStep);
+
+    if ( _settingsChangeOptions & 0x2000 ) // COOP: interface / energy bar size
+    {
+        bool uiChanged = confUiScale != GFX::Engine.UiScalePct();
+        GFX::Engine.SetScalePcts(confUiScale, confBarScale);
+        if ( uiChanged )
+            forceChange = true;
+    }
+
     if ( _settingsChangeOptions & 0x400 )
     {
         if ( confGFXFlags & World::GFX_FLAG_WINDOWED )
@@ -1122,11 +1722,38 @@ void UserData::sb_0x46aa8c()
     video_button->SetState(&v38);
 
     titel_button->ShowScreen();
+
+    SaveSettingsOnOk("Options");
+}
+
+// COOP 24-11: the profile written on OK of Options / Input Settings (before, only when leaving the menu: on Exit,
+// a mission, a load...; a crash or a kill lost the changes). Not inside a net session: the copilot may have the
+// host's map loaded, which must not end up in its profile (it is saved when the session closes, as before)
+void UserData::SaveSettingsOnOk(const char *what)
+{
+    if ( p_YW->_isNetGame )
+    {
+        log_netlog("SETTINGS: %s OK, in a net session: saved later\n", what);
+        return;
+    }
+    SaveSettings();
+    log_netlog("SETTINGS: %s OK, profile %s saved\n", what, UserName.c_str());
 }
 
 
 void UserData::sub_46DC1C()
 {
+    // COOP campaign: the copilot plays with my units/upgrades/buddies (before the load order)
+    CoopSendMode(); // the copilot must know it before loading
+    if ( netCoopMode == NETMODE_COOPCAMPAIGN && p_YW->_globalMapRegions.MapRegions[ netLevelID ].Status != TMapRegionInfo::STATUS_NETWORK )
+        p_YW->CoopSendSettings();
+
+    // COOP: checksum of the level really played (23-11: the host kept the one of the placeholder level 7 of
+    // the lobby; a copilot that joined in progress computed the real one -> "different game files")
+    for (TNetPlayerLobbyData &pl : lobbyPlayers)
+        pl.DataChecksum = 0;
+    p_YW->SendCRC(netLevelID);
+
     uamessage_load lvlMsg;
     lvlMsg.msgID = UAMSG_LOAD;
     lvlMsg.owner = 0;
@@ -1147,6 +1774,185 @@ void UserData::sub_46DC1C()
     yw_NetPrintStartInfo();
 }
 
+
+// ---- COOP campaign: the lobby only connects, the campaign map is shared ----
+
+bool UserData::CoopShell() const
+{
+    return netCoopMode == NETMODE_COOPCAMPAIGN && p_YW->_isNetGame && netSelMode == NETSCREEN_INSESSION;
+}
+
+// COOP difficulty, kept between sessions in env/coop_difficulty.txt (a number 0..2)
+static const char *COOPDIFF_FILE = "coop_difficulty.txt"; // uaOpenMachineFile
+
+bool UserData::CoopDifficultyLoad()
+{
+    static bool loaded = false;
+    if ( loaded )
+        return false;
+    loaded = true;
+    const int before = coopDifficulty;
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPDIFF_FILE, "r") )
+    {
+        std::string line;
+        if ( f->ReadLine(&line) && !line.empty() && line[0] >= '0' && line[0] <= '2' )
+            coopDifficulty = line[0] - '0';
+        delete f;
+    }
+    if ( coopDifficulty != before )
+        ypa_log_out("COOP: difficulty %s (picked last time)\n", CoopDifficultyName(coopDifficulty));
+    return coopDifficulty != before;
+}
+
+void UserData::CoopDifficultySave()
+{
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPDIFF_FILE, "w") )
+    {
+        f->printf("%d\n", coopDifficulty);
+        delete f;
+    }
+}
+
+// COOP: teleport or flight of the Host Station, kept in env/coop_station.txt (0 = teleport, 1 = flies)
+static const char *COOPFLY_FILE = "coop_station.txt"; // uaOpenMachineFile
+
+bool UserData::CoopFlyLoad()
+{
+    static bool loaded = false;
+    if ( loaded )
+        return false;
+    loaded = true;
+    const bool before = coopFly;
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "r") )
+    {
+        std::string line;
+        if ( f->ReadLine(&line) && !line.empty() )
+            coopFly = line[0] == '1';
+        delete f;
+    }
+    if ( const char *t = SDL_getenv("UA_TESTCOOPFLY") ) // test: 0 / 1
+        coopFly = t[0] == '1';
+    if ( coopFly != before )
+        ypa_log_out("COOP: Station: %s (picked last time)\n", CoopFlyName(coopFly));
+    return coopFly != before;
+}
+
+void UserData::CoopFlySave()
+{
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "w") )
+    {
+        f->printf("%d\n", coopFly ? 1 : 0);
+        delete f;
+    }
+}
+
+void UserData::CoopSendMode()
+{
+    if ( !isHost || !p_YW->_isNetGame )
+        return;
+
+    CoopFlyLoad();
+
+    uamessage_coopMode m;
+    m.msgID = UAMSG_COOPMODE;
+    m.owner = 0;
+    m.mode = netCoopMode;
+    m.difficulty = coopDifficulty;
+    m.fly = coopFly ? 1 : 0;
+    strncpy(m.campaign, p_YW->_campaignEnv.c_str(), sizeof(m.campaign) - 1);
+    p_YW->NetBroadcastMessage(&m, sizeof(m), true);
+    p_YW->_netDriver->FlushBroadcastBuffer();
+}
+
+void UserData::CoopHostSession()
+{
+    // The session needs a level: the first campaign level of my profile.
+    // The real one is picked later on the campaign map.
+    netLevelID = 0;
+    for (size_t i = 1; i < p_YW->_globalMapRegions.MapRegions.size(); i++)
+    {
+        const TMapRegionInfo &r = p_YW->_globalMapRegions.MapRegions[i];
+        if ( r.Status == TMapRegionInfo::STATUS_ENABLED || r.Status == TMapRegionInfo::STATUS_COMPLETED )
+        {
+            netLevelID = i;
+            break;
+        }
+    }
+
+    if ( !netLevelID )
+    {
+        // No campaign level found: back to the list, as a normal session
+        netCoopMode = NETMODE_NORMAL;
+        netSel = -1;
+        network_listvw.firstShownEntries = 0;
+        netSelMode = NETSCREEN_CHOOSE_MAP;
+        p_YW->GuiWinOpen( &network_listvw );
+        return;
+    }
+
+    netLevelName = p_YW->GetLevelName(netLevelID);
+    netSel = 0;
+    log_netlog("COOP: session for the campaign (placeholder level %d)\n", netLevelID);
+    AfterMapChoose();
+}
+
+void UserData::CoopOpenMap(bool send)
+{
+    if ( send )
+    {
+        uamessage_coopMap m;
+        m.msgID = UAMSG_COOPMAP;
+        m.owner = 0;
+        m.open = 1;
+        p_YW->NetBroadcastMessage(&m, sizeof(m), true);
+        p_YW->_netDriver->FlushBroadcastBuffer();
+    }
+
+    coopMap = true;
+    coopMapHost = isHost;
+    returnToLobby = false;
+    returnToTitle = false;
+
+    if ( EnvMode == ENVMODE_SINGLEPLAY )
+        return;
+
+    if ( network_listvw.IsOpen() )
+        p_YW->GuiWinClose( &network_listvw );
+
+    network_button->HideScreen();
+    titel_button->HideScreen();
+    sub_bar_button->ShowScreen();
+
+    EnvMode = ENVMODE_SINGLEPLAY;
+    log_netlog("COOP: campaign map opened (%s)\n", isHost ? "host" : "copilot");
+}
+
+void UserData::CoopCloseMap(bool send)
+{
+    if ( send )
+    {
+        uamessage_coopMap m;
+        m.msgID = UAMSG_COOPMAP;
+        m.owner = 0;
+        m.open = 0;
+        p_YW->NetBroadcastMessage(&m, sizeof(m), true);
+        p_YW->_netDriver->FlushBroadcastBuffer();
+    }
+
+    coopMap = false;
+    coopRestartLevel = 0;
+    coopRestartGo = false;
+    p_YW->CoopRestoreOwnMap();
+    if ( !isHost )
+        coopMapLeft = true; // until the host opens the map again or a level starts
+
+    if ( EnvMode != ENVMODE_SINGLEPLAY )
+        return;
+
+    sub_bar_button->HideScreen();
+    GameShellUiOpenNetwork();
+    log_netlog("COOP: back to the lobby from the campaign map\n");
+}
 
 int UserData::ypaworld_func158__sub0__sub7()
 {
@@ -1211,6 +2017,10 @@ void UserData::ShowToolTip(int id)
         p_YW->SetShowingTooltip(Locale::TIP_MENU_NETSCREEN);
         break;
 
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_CAMPAIGN);
+        break;
+
     case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP:
     case 1052:
     case 1107:
@@ -1262,6 +2072,30 @@ void UserData::ShowToolTip(int id)
 
     case 1061:
         p_YW->SetShowingTooltip(Locale::TIP_MENU_ALTJOY);
+        break;
+
+    case 1063:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_INVERTY);
+        break;
+
+    case 1172: // COOP: the old 3D device row is the style now
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_STYLE);
+        break;
+
+    case 1180:
+    case 1182:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_UISCALE);
+        break;
+
+    case 1181:
+    case 1183:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_BARSCALE);
+        break;
+
+    case 1186:
+    case 1187:
+    case 1188:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_FPS);
         break;
 
     case 1101:
@@ -1342,8 +2176,13 @@ void UserData::ShowToolTip(int id)
         p_YW->SetShowingTooltip(Locale::TIP_CONF_RESOLUTION);
         break;
 
-    case 1157:
-        p_YW->SetShowingTooltip(Locale::TIP_CONF_FARDEPTH);
+    case 1236: // COOP: teleport / flight of the Host Station
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_FLYOPT);
+        break;
+
+    case 1174: // COOP: the slider of Horizon Depth
+    case 1175:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_VIEW);
         break;
 
     case 1159:
@@ -1378,8 +2217,8 @@ void UserData::ShowToolTip(int id)
         p_YW->SetShowingTooltip(Locale::TIP_MENU_WINDOWED); // windowed
         break;
 
-    case 1172:
-        p_YW->SetShowingTooltip(Locale::TIP_MENU_SEL3DDEV);
+    case 1173:
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_INTRO);
         break;
 
     case 1201:
@@ -1580,10 +2419,45 @@ void sub_4D0C24(NC_STACK_ypaworld *yw, const std::string &a1, const std::string 
         usr->lastSender = a1;
     }
 
-    if ( usr->msgBuffers.size() >= 31 )
-        usr->msgBuffers.pop_front();
+    // COOP: a long message wraps over several lines, as wide as the list (one line used to be cut)
+    std::vector<std::string> lines;
+    float wdth = usr->network_listvw.entryWidth - 2 * yw->_fontBorderW - 4;
+    std::string line;
+    size_t i = 0;
+    while ( i < a2.size() )
+    {
+        size_t j = a2.find(' ', i);
+        if ( j == std::string::npos )
+            j = a2.size();
+        std::string word = a2.substr(i, j - i);
+        std::string test = line.empty() ? word : line + " " + word;
+        if ( wdth > 0 && !line.empty() && GFX::Engine.MenuTextWidth(test) > wdth )
+        {
+            lines.push_back(line);
+            test = word;
+        }
+        // a single word wider than the list: cut it
+        while ( wdth > 0 && test.size() > 1 && GFX::Engine.MenuTextWidth(test) > wdth )
+        {
+            size_t n = test.size() - 1;
+            while ( n > 1 && GFX::Engine.MenuTextWidth(test.substr(0, n)) > wdth )
+                n--;
+            lines.push_back(test.substr(0, n));
+            test = test.substr(n);
+        }
+        line = test;
+        i = j + 1;
+    }
+    if ( !line.empty() || lines.empty() )
+        lines.push_back(line);
 
-    usr->msgBuffers.push_back( a2 );
+    for (const std::string &l : lines)
+    {
+        if ( usr->msgBuffers.size() >= 60 )
+            usr->msgBuffers.pop_front();
+
+        usr->msgBuffers.push_back( l );
+    }
    
     if ( usr->netSelMode == UserData::NETSCREEN_INSESSION )
     {
@@ -1616,10 +2490,20 @@ void UserData::yw_returnToTitle()
 
     sub_bar_button->HideScreen();
 
+    returnToTitle = false;
+
+    // COOP campaign: the session goes on, back to the lobby
+    if ( returnToLobby )
+    {
+        returnToLobby = false;
+        GameShellUiOpenNetwork();
+        log_netlog("COOP: lobby after the debriefing (mode %d)\n", (int)netSelMode);
+        return;
+    }
+
     titel_button->ShowScreen();
 
     EnvMode = ENVMODE_TITLE;
-    returnToTitle = false;
 }
 
 void UserData::ShowLanguageMenu()
@@ -1759,11 +2643,25 @@ void UserData::InputPageCancel()
     v6.field_4 = ((p_YW->_preferences & World::PREF_FFDISABLE) != 0) + 1;
     button_input_button->SetState(&v6);
 
+    InputInvertSync();
+
     button_input_button->HideScreen();
 
     p_YW->GuiWinClose( &input_listview );
 
     titel_button->ShowScreen();
+}
+
+// COOP: invert-axis boxes = what _preferences holds
+void UserData::InputInvertSync()
+{
+    confInvertX = false;
+    confInvertY = (p_YW->_preferences & World::PREF_INVERTY) != 0;
+
+    NC_STACK_button::button_66arg v6;
+    v6.butID = 1063;
+    v6.field_4 = (confInvertY == false) + 1;
+    button_input_button->SetState(&v6);
 }
 
 void UserData::InputConfCopyToBackup()
@@ -1809,6 +2707,7 @@ void UserData::sub_46C5F0()
     if ( video_listvw.selectedEntry != _gfxModeIndex)
     {
         _gfxModeIndex = video_listvw.selectedEntry;
+        gfxModeProfile.clear(); // chosen by hand: save this one
 
         _gfxMode = GFX::GFXEngine::Instance.GetAvailableModes().at(_gfxModeIndex);
         video_button->SetText(1156, _gfxMode.name);
@@ -1832,7 +2731,13 @@ void UserData::sub_46A3C0()
 
     video_button->SetText(1156, _gfxMode.name);
 
-    video_button->SetText(1172, win3d_name);
+    // COOP: VSync / Max FPS back to what is in use
+    CoopFpsSettingsToScreen();
+
+    // COOP: style back to what is in use
+    confRemaster = GFX::Engine.Remaster() ? 1 : 0;
+    d3d_listvw.selectedEntry = confRemaster;
+    video_button->SetText(1172, confRemaster ? "Remastered" : "Classic");
 
     conf3DGuid = win3d_guid;
     conf3DName = win3d_name;
@@ -1844,10 +2749,6 @@ void UserData::sub_46A3C0()
 
     v10.field_4 = ((soundFlags & World::SF_CDSOUND) == 0) + 1;
     v10.butID = 1164;
-    video_button->SetState(&v10);
-
-    v10.butID = 1157;
-    v10.field_4 = ((GFXFlags & World::GFX_FLAG_FARVIEW) == 0) + 1;
     video_button->SetState(&v10);
 
     v10.field_4 = ((GFXFlags & World::GFX_FLAG_SKYRENDER) == 0) + 1;
@@ -1865,6 +2766,11 @@ void UserData::sub_46A3C0()
     v10.butID = 1165;
     v10.field_4 = ((GFXFlags & World::GFX_FLAG_SOFTMOUSE) == 0) + 1;
     video_button->SetState(&v10);
+
+    v10.butID = 1173; // COOP: «Intro video»
+    v10.field_4 = ((p_YW->_preferences & World::PREF_NOINTRO) != 0) + 1;
+    video_button->SetState(&v10);
+    confNoIntro = (p_YW->_preferences & World::PREF_NOINTRO) != 0;
 
     v10.field_4 = (enemyIndicator == 0) + 1;
     v10.butID = 1163;
@@ -1900,28 +2806,45 @@ void UserData::sub_46A3C0()
     video_button->SetState(&v10);
 }
 
+std::string UserData::CoopMaxFpsText(int idx)
+{
+    const std::vector<int> &st = GFX::GFXEngine::MaxFpsSteps();
+    int v = st.at(std::min((size_t)std::max(0, idx), st.size() - 1));
+    if ( v == 0 )
+        return "Auto";
+    if ( v >= 1000 )
+        return "No limit";
+    return fmt::sprintf("%d", v);
+}
+
+void UserData::CoopFpsSettingsToScreen()
+{
+    confVsync = GFX::Engine.VsyncSetting() ? 1 : 0;
+    const std::vector<int> &st = GFX::GFXEngine::MaxFpsSteps();
+    int set = GFX::Engine.MaxFpsSetting();
+    confMaxFpsIdx = 0;
+    for (size_t i = 0; i < st.size(); i++)
+        if ( st[i] <= set || (set >= 1000 && st[i] >= 1000) )
+            confMaxFpsIdx = i; // the step at or under the saved value
+    NC_STACK_button::Slider *sl = video_button->GetSliderData(1187);
+    if ( sl )
+    {
+        sl->value = confMaxFpsIdx;
+        video_button->Refresh(1187);
+    }
+    video_button->SetText(1188, CoopMaxFpsText(confMaxFpsIdx));
+
+    NC_STACK_button::button_66arg st66;
+    st66.butID = 1186;
+    st66.field_4 = confVsync ? 1 : 2;
+    video_button->SetState(&st66);
+}
+
 void  UserData::UpdateSelected3DDevFromList()
 {
-    std::string name;
-    std::string guid;
-
-    const std::vector<GFX::TGFXDeviceInfo> &devices = GFX::Engine.GetDevices();
-    
-    if ((size_t)d3d_listvw.selectedEntry < devices.size())
-    {
-        const GFX::TGFXDeviceInfo &dev = devices.at(d3d_listvw.selectedEntry);
-        if ( !StriCmp(dev.name, "software") )
-            name = Locale::Text::Advanced(Locale::ADV_SOFTWARE);
-        else
-            name = dev.name;
-
-        guid = dev.guid;
-    }
-
-    conf3DName = name;
-    conf3DGuid = guid;
-
-    video_button->SetText(1172, name);
+    // COOP: the 3D device list is the style list now (Classic / Remastered)
+    confRemaster = d3d_listvw.selectedEntry ? 1 : 0;
+    video_button->SetText(1172, confRemaster ? "Remastered" : "Classic");
 }
 
 void UserData::sub_46C914()
@@ -1934,6 +2857,22 @@ void UserData::sub_46C914()
             it++;
 
         EnvMode = ENVMODE_SINGLEPLAY;
+
+        // COOP 15-11: a commander of another campaign: there, with its profile (between frames, main.cpp)
+        const int cur = NC_STACK_ypaworld::CampaignIndex(p_YW->_campaignEnv);
+        const int its = NC_STACK_ypaworld::CampaignOfProfile(it->name, cur);
+        if ( its != cur && !p_YW->_isNetGame )
+        {
+            ypa_log_out("CAMPAIGN: load profile %s: it plays %s\n", it->name.c_str(), NC_STACK_ypaworld::CampaignTitle(its).c_str());
+            p_YW->_campaignSwitchUser = it->name;
+            p_YW->_campaignNext = NC_STACK_ypaworld::CampaignEnvOf(its);
+            diskScreenMode = 0;
+            sgmSaveExist = 0;
+            disk_button->HideScreen();
+            p_YW->GuiWinClose( &disk_listvw );
+            sub_bar_button->ShowScreen();
+            return;
+        }
 printf("%s, %d\n",__FILE__, __LINE__);
         p_YW->LoadSettings(fmt::sprintf("%s/user.txt", it->name),
                            it->name,
@@ -1999,6 +2938,8 @@ void UserData::sub_46C748()
             sub_46D0F8(a1);
 
             uaDeleteDir(a1);
+            // COOP 15-11: the commander out of the three campaigns
+            NC_STACK_ypaworld::CampaignWipeProfile(it->name, false, p_YW->_campaignEnv);
 
             profiles.erase(it);
 
@@ -2107,9 +3048,191 @@ int ypaworld_func158__sub0__sub6(char a1)
 
 
 
-void UserData::ConnectToServer(std::string connStr){
-    fmt::printf("Connectiong to: %s\n", connStr);
-    if ( p_YW->_netDriver->Connect(connStr) )
+// COOP (01-12): a player name as the network keeps it. netlib takes every byte to 7 bits (CorrectName), so a
+// typed "José" (UTF-8) was "JosC)" for the others and "José" here: the game did not know itself in the kick, the
+// checksum warning and the "not answering" list. Latin letters lose their accent (á -> a, ñ -> n); the rest of
+// what is not ASCII goes. pending: a UTF-8 lead byte typed alone (the box gets one byte a frame)
+static char yw_coopNameAscii(uint8_t lead, uint8_t c)
+{
+    static const char latin[65] = "AAAAAAACEEEEIIIIDNOOOOO\0OUUUUY\0saaaaaaaceeeeiiiidnooooo\0ouuuuy\0y";
+    if ( lead == 0xC3 && c >= 0x80 && c <= 0xBF )
+        return latin[c - 0x80];
+    return 0;
+}
+
+static std::string yw_coopAsciiName(const std::string &name)
+{
+    std::string out;
+    for (size_t i = 0; i < name.size(); i++)
+    {
+        uint8_t c = name[i];
+        if ( c < 0x80 )
+        {
+            out += (char)c;
+            continue;
+        }
+        if ( c >= 0xC0 && i + 1 < name.size() && ((uint8_t)name[i + 1] & 0xC0) == 0x80 ) // UTF-8: lead and the rest
+        {
+            if ( char a = yw_coopNameAscii(c, name[i + 1]) )
+                out += a;
+            i++;
+            while ( i + 1 < name.size() && ((uint8_t)name[i + 1] & 0xC0) == 0x80 )
+                i++;
+        }
+        else if ( c >= 0xC0 ) // a lone Latin-1 byte (Windows ANSI): the same letter
+        {
+            if ( char a = yw_coopNameAscii(0xC3, 0x80 + (c - 0xC0)) )
+                out += a;
+        }
+    }
+    return out;
+}
+
+void UserData::CoopNetPrefsLoad()
+{
+    // COOP: env/coop_network.txt rules (rewritten every time the name or the IP changes);
+    // before, it was read only once and the name only if it was empty, and the profile always
+    // fills it (callsign.def or "Unnamed"), so saving it did nothing
+    coopNetPrefsLoaded = true;
+
+    FSMgr::FileHandle *fil = uaOpenMachineFile("coop_network.txt", "r");
+    if ( !fil )
+        return;
+
+    std::string line;
+    while ( fil->ReadLine(&line) )
+    {
+        while ( !line.empty() && (line.back() == 13 || line.back() == 10) )
+            line.pop_back();
+
+        if ( line.compare(0, 5, "name=") == 0 && line.size() > 5 )
+            netPlayerName = yw_coopAsciiName(line.substr(5)).substr(0, ZNDNET_USER_NAME_MAX); // one saved when 32 could be typed
+        else if ( line.compare(0, 7, "nombre=") == 0 && line.size() > 7 ) // before 27-11
+            netPlayerName = yw_coopAsciiName(line.substr(7)).substr(0, ZNDNET_USER_NAME_MAX);
+        else if ( line.compare(0, 3, "ip=") == 0 )
+            coopLastIP = line.substr(3);
+    }
+    delete fil;
+}
+
+void UserData::CoopNetPrefsSave()
+{
+    FSMgr::FileHandle *fil = uaOpenMachineFile("coop_network.txt", "w");
+    if ( !fil )
+        return;
+
+    fil->printf("name=%s\n", netPlayerName.c_str());
+    fil->printf("ip=%s\n", coopLastIP.c_str());
+    delete fil;
+}
+
+// COOP 24-11: with wait = false (the IP screen) the menu goes on with "Connecting to ..." and a bar, and a
+// failure says why (before: frozen up to 5 s, then nothing on screen)
+void UserData::ConnectToServer(std::string connStr, bool wait){
+    log_netlog("COOP: connecting to %s\n", connStr.c_str());
+    if ( wait )
+    {
+        if ( p_YW->_netDriver->Connect(connStr) )
+            ConnectDone();
+        else
+            log_netlog("COOP: can't connect to %s: %s\n", connStr.c_str(), p_YW->_netDriver->ConnectError().c_str());
+        return;
+    }
+
+    coopConnectIP = connStr;
+    coopConnectSecs = -1;
+    Gui::UAMessageBox *bx = _menuMsgBox ? _menuMsgBox->GetMsgBox() : NULL;
+    if ( !p_YW->_netDriver->ConnectStart(connStr) )
+    {
+        log_netlog("COOP: can't connect to %s: %s\n", connStr.c_str(), p_YW->_netDriver->ConnectError().c_str());
+        if ( bx )
+        {
+            ShowMenuMsgBox(0, "Can't connect to " + connStr, p_YW->_netDriver->ConnectError(), true);
+            bx->Progress = -1.0;
+            bx->SetNoButtons(false);
+        }
+        if ( netSelMode == NETSCREEN_ENTER_IP && netName.empty() )
+        {
+            netName = connStr;
+            netNameCurPos = netName.size();
+        }
+        return;
+    }
+    coopConnecting = true;
+    ConnectFrame();
+}
+
+void UserData::ConnectFrame()
+{
+    if ( !coopConnecting )
+        return;
+
+    Gui::UAMessageBox *bx = _menuMsgBox ? _menuMsgBox->GetMsgBox() : NULL;
+    const int r = p_YW->_netDriver->ConnectPoll();
+    if ( r == 0 )
+    {
+        const int left = p_YW->_netDriver->ConnectMsLeft();
+        const int secs = (left + 999) / 1000;
+        if ( bx && secs != coopConnectSecs )
+        {
+            coopConnectSecs = secs;
+            ShowMenuMsgBox(0, "Connecting to " + coopConnectIP + "...", fmt::sprintf("Giving up in %d s", secs), true);
+            bx->SetNoButtons(true);
+        }
+        if ( bx )
+            bx->Progress = 1.0f - (float)left / (float)NC_STACK_windp::CONF_CONN_WAIT;
+        return;
+    }
+
+    coopConnecting = false;
+    if ( bx )
+    {
+        bx->Progress = -1.0;
+        bx->SetNoButtons(false);
+    }
+    if ( r > 0 )
+    {
+        log_netlog("COOP: connected to %s\n", coopConnectIP.c_str());
+        if ( _menuMsgBox )
+            _menuMsgBox->SetEnable(false);
+        ConnectDone();
+    }
+    else
+    {
+        log_netlog("COOP: can't connect to %s: %s\n", coopConnectIP.c_str(), p_YW->_netDriver->ConnectError().c_str());
+        if ( bx )
+            ShowMenuMsgBox(0, "Can't connect to " + coopConnectIP, p_YW->_netDriver->ConnectError(), true);
+        if ( netSelMode == NETSCREEN_ENTER_IP && netName.empty() ) // to fix it, not type it again
+        {
+            netName = coopConnectIP;
+            netNameCurPos = netName.size();
+        }
+    }
+}
+
+// COOP 27-11: drop a connection in progress (Esc, or the IP screen left)
+void UserData::CoopConnectAbort(const char *why)
+{
+    if ( !coopConnecting )
+        return;
+    log_netlog("COOP: connection to %s cancelled (%s)\n", coopConnectIP.c_str(), why);
+    p_YW->_netDriver->ConnectCancel();
+    coopConnecting = false;
+    if ( _menuMsgBox )
+    {
+        _menuMsgBox->GetMsgBox()->Progress = -1.0;
+        _menuMsgBox->GetMsgBox()->SetNoButtons(false);
+        _menuMsgBox->SetEnable(false);
+    }
+    if ( netSelMode == NETSCREEN_ENTER_IP && netName.empty() ) // to fix it, not type it again
+    {
+        netName = coopConnectIP;
+        netNameCurPos = netName.size();
+    }
+}
+
+void UserData::ConnectDone()
+{
     {
         if (p_YW->_netDriver->HasLobby())
         {
@@ -2124,22 +3247,343 @@ void UserData::ConnectToServer(std::string connStr){
             JoinLobbyLessGame();
         }
     }
-    else
-    {
-        printf("Can't connect: Time OUT\n");
-    }
 }
 
+
+// Test of the coop campaign on one PC without clicks (two game folders):
+//   "-cooptest host [level]": coop campaign session as COOPHOST, then the level alone
+//   "-cooptest join [n]": joins 127.0.0.1 as COOPJOIN (n > 1: COOPJOINn) (join in progress if the host plays)
+//   UA_TESTIP=<host[:port]>: where the join connects (127.0.0.1 with its own net.port)
+//   UA_TESTHOSTWAITN=<players>: with UA_TESTHOSTWAIT, how many to wait for (2)
+void UserData::CoopAutoTestFrame()
+{
+    static int step = -1;
+    static uint32_t t0 = 0;
+    static bool host = false;
+    static int level = 0;
+
+    if ( step == -1 )
+    {
+        int32_t i = System::FindCmdLineArg("-cooptest");
+        std::vector<std::string> &cl = System::GetCmdLineArray();
+        if ( i < 0 || i + 1 >= (int32_t)cl.size() )
+        {
+            step = 99;
+            return;
+        }
+        host = !StriCmp(cl[i + 1], "host");
+        if ( i + 2 < (int32_t)cl.size() )
+            level = std::atoi(cl[i + 2].c_str()); // join: its number
+        step = 0;
+        t0 = SDL_GetTicks();
+        log_netlog("COOPTEST: %s, level %d\n", host ? "host" : "join", level);
+    }
+
+    // UA_TESTLOBBY=<name>: stays in the lobby and after UA_TESTLOBBYMS (10 s) saves env:snaps/<name>.ppm and leaves
+    // (UA_TESTLOBBYQUIT=1: closing the session first, as a normal exit; otherwise as a crash)
+    if ( SDL_getenv("UA_TESTLOBBY") )
+    {
+        const std::string lobbyShot = SDL_getenv("UA_TESTLOBBY");
+        const char *msEnv = SDL_getenv("UA_TESTLOBBYMS");
+        const uint32_t lobbyMs = msEnv ? (uint32_t)atoi(msEnv) : 10000;
+        const bool lobbyQuit = SDL_getenv("UA_TESTLOBBYQUIT") != NULL;
+        static uint32_t inLobby = 0, lastLog = 0;
+        if ( netSelMode == NETSCREEN_INSESSION && p_YW->_isNetGame && !inLobby )
+            inLobby = SDL_GetTicks();
+        if ( inLobby )
+        {
+            // UA_TESTLOBBYMAP=1: the host opens the campaign map when the other one is in
+            if ( SDL_getenv("UA_TESTLOBBYMAP") && isHost && !coopMap && p_YW->_netDriver->GetPlayerCount() > 1 && SDL_GetTicks() - inLobby > 4000 )
+                CoopOpenMap(true);
+
+            // UA_TESTCOOPDIFF=<0..2>: the host sets the difficulty when the other one is in
+            static bool difSet = false;
+            if ( SDL_getenv("UA_TESTCOOPDIFF") && isHost && !difSet && p_YW->_netDriver->GetPlayerCount() > 1 && SDL_GetTicks() - inLobby > 3000 )
+            {
+                difSet = true;
+                coopDifficulty = atoi(SDL_getenv("UA_TESTCOOPDIFF")) % 3;
+                ypa_log_out("COOP: difficulty %s (test)\n", CoopDifficultyName(coopDifficulty));
+                CoopSendMode();
+            }
+
+            // UA_TESTCHAT=<text>: the host says it in the chat; the other one leaves it typed, cursor at the end
+            static bool chatSent = false;
+            if ( SDL_getenv("UA_TESTCHAT") && !chatSent && p_YW->_netDriver->GetPlayerCount() > 1 && SDL_GetTicks() - inLobby > 3000 )
+            {
+                chatSent = true;
+                std::string txt = SDL_getenv("UA_TESTCHAT");
+                if ( isHost )
+                {
+                    uamessage_message msgMsg;
+                    msgMsg.msgID = UAMSG_MESSAGE;
+                    msgMsg.owner = 0;
+                    strncpy(msgMsg.message, txt.c_str(), sizeof(msgMsg.message) - 1);
+                    p_YW->NetBroadcastMessage(&msgMsg, sizeof(msgMsg), true);
+                    sub_4D0C24(p_YW, netPlayerName, msgMsg.message);
+                }
+                else
+                {
+                    netName = txt.substr(0, 200);
+                    netNameCurPos = netName.size();
+                }
+            }
+
+            if ( SDL_GetTicks() - lastLog > 2000 )
+            {
+                lastLog = SDL_GetTicks();
+                log_netlog("TESTLOBBY t=%u mode %d players %d env %d\n", SDL_GetTicks() - inLobby, netSelMode, (int)p_YW->_netDriver->GetPlayerCount(), EnvMode);
+            }
+            if ( SDL_GetTicks() - inLobby > lobbyMs )
+            {
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", lobbyShot.c_str()) );
+                if ( lobbyQuit )
+                    yw_netcleanup();
+                exit(0);
+            }
+            return;
+        }
+    }
+
+    // UA_TESTREADY=1: a copilot says it is ready 2 s after it is in the lobby (also after each debriefing)
+    if ( SDL_getenv("UA_TESTREADY") && !isHost && netSelMode == NETSCREEN_INSESSION && p_YW->_isNetGame && !p_YW->_isNetGameStarted )
+    {
+        static uint32_t seen = 0;
+        if ( rdyStart )
+            seen = 0;
+        else if ( !seen )
+            seen = SDL_GetTicks();
+        else if ( SDL_GetTicks() - seen > 2000 )
+        {
+            seen = 0;
+            rdyStart = true;
+            int myIndex = p_YW->_netDriver->GetMyIndex();
+            if ( myIndex >= 0 )
+                lobbyPlayers[myIndex].Ready = true;
+            uamessage_ready rdyMsg;
+            rdyMsg.msgID = UAMSG_READY;
+            rdyMsg.owner = 0;
+            rdyMsg.rdy = 1;
+            p_YW->NetBroadcastMessage(&rdyMsg, sizeof(rdyMsg), true);
+            p_YW->_netDriver->FlushBroadcastBuffer();
+            log_netlog("COOPTEST: ready (UA_TESTREADY)\n");
+        }
+    }
+
+    // UA_TESTCONNESC=<n>: a join to a dead UA_TESTIP; Esc 1.5 s into "Connecting to...", try again, n times;
+    // then Esc twice (to the main menu) and out
+    if ( const char *ce = SDL_getenv("UA_TESTCONNESC") )
+    {
+        static int done = 0;
+        static uint32_t tc = 0;
+        if ( !tc )
+            tc = SDL_GetTicks();
+        if ( step >= 99 && SDL_GetTicks() - tc > 1500 )
+        {
+            tc = SDL_GetTicks();
+            if ( coopConnecting || done >= atoi(ce) )
+            {
+                if ( !coopConnecting )
+                    done++;
+                log_netlog("COOPTEST: Esc (connecting %d, mode %d, env %d, try %d)\n", (int)coopConnecting, netSelMode, EnvMode, done);
+                Input->KbdLastHit = Input::KC_ESCAPE;
+                if ( coopConnecting )
+                    done++;
+                if ( done >= atoi(ce) + 3 )
+                    exit(0);
+            }
+            else if ( netSelMode == NETSCREEN_ENTER_IP )
+            {
+                log_netlog("COOPTEST: again to %s\n", netName.c_str());
+                ConnectToServer(netName, false);
+                netName = "";
+            }
+        }
+    }
+
+    if ( step >= 99 || SDL_GetTicks() - t0 < 1500 )
+        return;
+
+    t0 = SDL_GetTicks();
+
+    switch ( step )
+    {
+    case 0: // COOP CAMPAIGN button, then host / join
+        coopMenu = true;
+        GameShellUiOpenNetwork();
+        netSel = host ? 0 : 1;
+        yw_NetOKProvider();
+        step = (netSelMode == NETSCREEN_ENTER_NAME) ? 1 : 99;
+        if ( step == 99 )
+            log_netlog("COOPTEST: no name screen, stopped\n");
+        break;
+
+    case 1: // the name, OK
+        if ( SDL_getenv("UA_TESTNAMESTAY") ) // stays in the name screen (what can be typed)
+        {
+            step = 99;
+            break;
+        }
+        netPlayerName = host ? "COOPHOST" : (level > 1 ? fmt::sprintf("COOPJOIN%d", level) : std::string("COOPJOIN"));
+        if ( const char *tn = SDL_getenv("UA_TESTNAME") ) // another name (long ones in the lobby)
+            netPlayerName = yw_coopAsciiName(tn).substr(0, ZNDNET_USER_NAME_MAX);
+        netName = "";
+        netNameCurPos = 0;
+        p_YW->_netDriver->SetWantedName(netPlayerName);
+        if ( host )
+        {
+            isHost = true;
+            netSel = -1;
+            network_listvw.firstShownEntries = 0;
+            netSelMode = NETSCREEN_CHOOSE_MAP;
+            p_YW->GuiWinOpen( &network_listvw );
+            netCoopMode = NETMODE_COOPCAMPAIGN;
+            CoopHostSession();
+            step = 2;
+        }
+        else
+        {
+            netSelMode = NETSCREEN_ENTER_IP;
+            ConnectToServer(SDL_getenv("UA_TESTIP") ? SDL_getenv("UA_TESTIP") : "127.0.0.1", false); // as the OK of the IP screen // e.g. 127.0.0.1:61400
+            step = 99;
+        }
+        log_netlog("COOPTEST: name set, mode %d\n", netSelMode);
+        break;
+
+    case 2: // host in its session: the level, alone
+        // UA_TESTHOSTWAIT=<ms>: starts with the copilot already in the lobby, that long after it arrives (the normal
+        // way into a level, not a join in progress)
+        if ( const char *hw = SDL_getenv("UA_TESTHOSTWAIT") )
+        {
+            static uint32_t both = 0;
+            const char *hwn = SDL_getenv("UA_TESTHOSTWAITN");
+            if ( p_YW->_netDriver->GetPlayerCount() < (uint32_t)(hwn ? atoi(hwn) : 2) )
+                break;
+            if ( !both )
+                both = SDL_GetTicks();
+            if ( SDL_GetTicks() - both < (uint32_t)atoi(hw) )
+                break;
+        }
+        if ( netSelMode == NETSCREEN_INSESSION && p_YW->_isNetGame )
+        {
+            if ( level > 0 )
+            {
+                netLevelID = level;
+                netLevelName = p_YW->GetLevelName(level);
+            }
+            log_netlog("COOPTEST: host starts level %d\n", netLevelID);
+            sub_46DC1C();
+            step = 99;
+        }
+        break;
+
+    default:
+        step = 99;
+        break;
+    }
+}
 
 void UserData::GameShellUiHandleInput()
 {
     int v3 = 0;
 
+    CoopAutoTestFrame();
+
+    // COOP 24-11: a connection from the IP screen in progress (left that screen: dropped)
+    if ( coopConnecting && netSelMode != NETSCREEN_ENTER_IP )
+        CoopConnectAbort("left the IP screen");
+    ConnectFrame();
+
     if ( Input->ClickInf.flag & TClickBoxInf::FLAG_BTN_DOWN )
         SFXEngine::SFXe.startSound(&samples1_info, 3);
 
+    // Tests: UA_TESTNETMENU=1: what yw_HandleNetMsg sends of the station, in the menu after a net level (25-11)
+    static const bool testNetMenu = SDL_getenv("UA_TESTNETMENU") != NULL;
+    if ( testNetMenu && p_YW->_gameWasNetGame )
+    {
+        p_YW->CoopSendState();
+        p_YW->CoopSendTargets();
+    }
     if ( netSelMode != NETSCREEN_MODE_SELECT )
+    {
         yw_HandleNetMsg(p_YW);
+        p_YW->CoopJipShellFrame(); // COOP: the host plays a level, ask to join it
+    }
+
+    // Host: what to tell the other player (public IP, router port), in the lobby chat
+    std::vector<std::string> upnpLines;
+    if ( NetUpnp::Poll(&upnpLines) )
+    {
+        // (Remastered: the glass panel above the chat says it, yw.cpp CoopLobbyNetPanel; Classic: in the chat)
+        if ( !(GFX::Engine.HdText && GFX::Engine.HasHudLayer() && netCoopMode == NETMODE_COOPCAMPAIGN) )
+            for ( const std::string &l : upnpLines )
+                sub_4D0C24(p_YW, "NET", l);
+        NetUpnp::Warning(&coopUpnpWarn1, &coopUpnpWarn2);
+    }
+    // COOP 24-11: a click on the host's net panel copies its internet IP
+    if ( coopNetPanel[2] > 0 && !(_menuMsgBox && _menuMsgBox->IsEnabled()) && (Input->ClickInf.flag & TClickBoxInf::FLAG_LM_DOWN) )
+    {
+        const float mx = Input->ClickInf.move.ScreenPos.x, my = Input->ClickInf.move.ScreenPos.y;
+        if ( mx >= coopNetPanel[0] && mx < coopNetPanel[0] + coopNetPanel[2] && my >= coopNetPanel[1] && my < coopNetPanel[1] + coopNetPanel[3] )
+        {
+            const NetUpnp::Info in = NetUpnp::GetInfo();
+            if ( !in.pubIP.empty() )
+            {
+                const std::string ip = in.pubIP + (in.port == 61234 ? std::string("") : fmt::sprintf(":%d", (int)in.port));
+                SDL_SetClipboardText(ip.c_str());
+                coopNetPanelCopied = SDL_GetTicks();
+                log_netlog("COOP: host IP %s copied to the clipboard\n", ip.c_str());
+            }
+        }
+    }
+
+    // COOP 24-11: internet players will not get in: a box, not only the chat lines (once the box is free)
+    if ( !isHost || netSelMode != NETSCREEN_INSESSION ) // not for another session
+        coopUpnpWarn1.clear();
+    if ( !coopUpnpWarn1.empty() && _menuMsgBox && !_menuMsgBox->IsEnabled() && isHost && netSelMode == NETSCREEN_INSESSION )
+    {
+        ShowMenuMsgBox(0, coopUpnpWarn1, coopUpnpWarn2, true);
+        _menuMsgBox->GetMsgBox()->SetTexts(coopUpnpWarn1, coopUpnpWarn2, NetUpnp::VPN_HINT);
+        coopUpnpWarn1.clear();
+        coopUpnpWarn2.clear();
+    }
+
+    CoopUpdate::Frame(this); // in-game updater (only with update_url.txt)
+
+    // COOP: the host is gone while in the lobby or on the campaign map: to the main menu, saying why
+    // (the list of players does not change when the connection is lost)
+    if ( !isHost && p_YW->_isNetGame && netSelMode == NETSCREEN_INSESSION && p_YW->_netDriver->ConnectionLost() &&
+         p_YW->_levelInfo.State == TLevelInfo::STATE_MENU )
+    {
+        log_netlog("COOP: connection with the host lost, leaving the %s\n", coopMap ? "campaign map" : "lobby");
+        coopLeaveMsg1 = "Host lost.";
+        coopLeaveMsg2 = "It left or its connection dropped.";
+        if ( coopMap )
+        {
+            coopMap = false;
+            sub_bar_button->HideScreen();
+        }
+        ExitFromNetworkToMain();
+    }
+
+    // COOP: the copilot left a level because the host was gone; say why
+    if ( !coopLeaveMsg1.empty() && _menuMsgBox )
+    {
+        ShowMenuMsgBox(0, coopLeaveMsg1, coopLeaveMsg2, true);
+        coopLeaveMsg1.clear();
+        coopLeaveMsg2.clear();
+    }
+
+    // COOP map: the session is over (the host left) -> main menu
+    if ( coopMap && EnvMode == ENVMODE_SINGLEPLAY && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU )
+    {
+        if ( !CoopShell() || (!coopMapHost && p_YW->_netDriver->GetPlayerCount() <= 1) )
+        {
+            log_netlog("COOP: session over, leaving the campaign map\n");
+            coopMap = false;
+            sub_bar_button->HideScreen();
+            ExitFromNetworkToMain();
+        }
+    }
 
     if ( netSelMode == NETSCREEN_SESSION_SELECT )
     {
@@ -2194,6 +3638,8 @@ void UserData::GameShellUiHandleInput()
     titel_button->Disable(&v410);
     v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER;
     titel_button->Disable(&v410);
+    v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN;
+    titel_button->Disable(&v410);
 
     NC_STACK_button::button_arg76 v393;
     v393.ypos = -1;
@@ -2218,7 +3664,8 @@ void UserData::GameShellUiHandleInput()
         if ( p_YW->_levelInfo.State != TLevelInfo::STATE_DEBRIEFING && !GameIsOver )
         {
             v410.butID = 1014;
-            sub_bar_button->Enable(&v410);
+            if ( !(CoopMapActive() && !isHost) ) // COOP map: only the host starts
+                sub_bar_button->Enable(&v410);
 
             v393.butID = 1014;
             v393.xpos = p_YW->_screenSize.x - dword_5A50B6_h;
@@ -2270,10 +3717,7 @@ void UserData::GameShellUiHandleInput()
         titel_button->Enable(&v410);
 
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_LANGUAGE;
-        if ( lang_dlls.size() > 1 )
-            titel_button->Enable(&v410);
-        else
-            titel_button->Disable(&v410);
+        titel_button->Disable(&v410);
 
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_QUIT;
         titel_button->Enable(&v410);
@@ -2286,6 +3730,9 @@ void UserData::GameShellUiHandleInput()
 
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER;
         titel_button->Enable(&v410);
+
+        v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN;
+        titel_button->Enable(&v410);
     }
     else if ( EnvMode == ENVMODE_SINGLEPLAY || EnvMode == ENVMODE_TUTORIAL )
     {
@@ -2297,7 +3744,7 @@ void UserData::GameShellUiHandleInput()
                 sgmSaveExist = 2; // No, and We check it, so do not check it twice
         }
 
-        if ( sgmSaveExist == 1 )
+        if ( sgmSaveExist == 1 && !CoopMapActive() )
         {
             v410.butID = 1015;
             sub_bar_button->Enable(&v410);
@@ -2306,8 +3753,11 @@ void UserData::GameShellUiHandleInput()
         v410.butID = 1019;
         sub_bar_button->Enable(&v410);
 
-        v410.butID = 1020;
-        sub_bar_button->Enable(&v410);
+        if ( !CoopMapActive() ) // COOP map: no saved games
+        {
+            v410.butID = 1020;
+            sub_bar_button->Enable(&v410);
+        }
     }
 
     if ( confirmMode )
@@ -2454,6 +3904,12 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_MULTIPLAYER_UP )
         {
+            coopMenu = false;
+            GameShellUiOpenNetwork();
+        }
+        else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_COOP_CAMPAIGN_UP )
+        {
+            coopMenu = true; // same host/join screens; the host goes straight to the coop campaign
             GameShellUiOpenNetwork();
         }
         else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SINGLE_PLAYER_UP )
@@ -2467,6 +3923,37 @@ void UserData::GameShellUiHandleInput()
         else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_HELP_UP )
         {
             p_YW->_helpURL = Locale::Text::Help(Locale::HELP_MAIN);
+        }
+    }
+
+    // COOP campaign: level over without debriefing, straight on to the lobby (the
+    // shell comes up in the campaign screen as after any net game, then goes there)
+    if ( EnvMode == ENVMODE_SINGLEPLAY && returnToLobby && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU && !p_YW->_prepareDebrief )
+        yw_returnToTitle();
+
+    // COOP campaign: a copilot that left the level out of the session (main.cpp): to the title once its debriefing
+    // (if any) is closed and its own campaign is back (24-11, before it stayed on its campaign map)
+    if ( coopLeftToTitle && EnvMode == ENVMODE_SINGLEPLAY && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU && !p_YW->_prepareDebrief
+         && p_YW->_briefScreen.Stage == TBriefengScreen::STAGE_NONE && p_YW->_campaignNext.empty() )
+    {
+        coopLeftToTitle = false;
+        sub_bar_button->HideScreen();
+        titel_button->ShowScreen();
+        EnvMode = ENVMODE_TITLE;
+        log_netlog("COOP: out of the session, title screen\n");
+    }
+
+    // COOP: a copilot on its own campaign screen while still in the session (19-11: after its debriefing, the
+    // host having gone back to the lobby; from there Esc took it to the title without leaving the session)
+    {
+        static bool s_ownScreen = false;
+        const bool own = EnvMode == ENVMODE_SINGLEPLAY && !isHost && netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION
+                         && !coopMap && !returnToLobby && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU && p_YW->_netDriver->GetPlayerCount() > 1;
+        if ( own != s_ownScreen )
+        {
+            s_ownScreen = own;
+            if ( own )
+                log_netlog("COOP: copilot on its own campaign screen with the session open\n");
         }
     }
 
@@ -2487,13 +3974,40 @@ void UserData::GameShellUiHandleInput()
             if ( returnToTitle )
                 yw_returnToTitle();
         }
+        else if ( CoopMapActive() )
+        {
+            // COOP map: back to the lobby, the session goes on (the host takes the copilot along)
+            CoopCloseMap(isHost);
+        }
         else
         {
+            if ( netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION && p_YW->_netDriver->GetPlayerCount() > 1 )
+                log_netlog("COOP: to the title with the session open (%d players)\n", (int)p_YW->_netDriver->GetPlayerCount());
             sub_bar_button->HideScreen();
 
             titel_button->ShowScreen();
 
             EnvMode = ENVMODE_TITLE;
+        }
+    }
+
+    // Metropolis Dawn: "Campaign: x" on the campaign map once a later campaign was reached
+    // (not for the coop copilot: it follows the host)
+    {
+        bool show = EnvMode == ENVMODE_SINGLEPLAY && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU
+                    && p_YW->_briefScreen.Stage == TBriefengScreen::STAGE_NONE
+                    && NC_STACK_ypaworld::CampaignMaxReached(UserName) > 0
+                    && !(CoopMapActive() && !isHost) && p_YW->_campaignNext.empty();
+        if ( show != p_YW->_campaignBtnShown )
+        {
+            NC_STACK_button::button_66arg a;
+            a.butID = 1027;
+            a.field_4 = 0;
+            if ( show )
+                sub_bar_button->Enable(&a);
+            else
+                sub_bar_button->Disable(&a);
+            p_YW->_campaignBtnShown = show;
         }
     }
 
@@ -2505,6 +4019,19 @@ void UserData::GameShellUiHandleInput()
             ShowToolTip(r.btn);
         switch ( r.code )
         {
+        case 1027:
+            if ( p_YW->_campaignBtnShown )
+            {
+                // Next campaign in the order Resistance -> Ghorkov -> Taerkasten, up to the furthest
+                // one reached, then round to the Resistance again (ProcessMenuFrame switches)
+                int mx = NC_STACK_ypaworld::CampaignMaxReached(UserName);
+                int cur = NC_STACK_ypaworld::CampaignIndex(p_YW->_campaignEnv);
+                int nxt = cur + 1 > mx ? 0 : cur + 1;
+                if ( nxt != cur )
+                    p_YW->_campaignNext = NC_STACK_ypaworld::CampaignEnvOf(nxt);
+            }
+            break;
+
         case 1013:
             if ( p_YW->_levelInfo.State != TLevelInfo::STATE_MENU )
             {
@@ -2521,8 +4048,15 @@ void UserData::GameShellUiHandleInput()
                 if ( returnToTitle )
                     yw_returnToTitle();
             }
+            else if ( CoopMapActive() )
+            {
+                // COOP map: back to the lobby, the session goes on (the host takes the copilot along)
+                CoopCloseMap(isHost);
+            }
             else
             {
+                if ( netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION && p_YW->_netDriver->GetPlayerCount() > 1 )
+                    log_netlog("COOP: to the title with the session open (%d players)\n", (int)p_YW->_netDriver->GetPlayerCount());
                 sub_bar_button->HideScreen();
 
                 titel_button->ShowScreen();
@@ -2534,7 +4068,8 @@ void UserData::GameShellUiHandleInput()
         case 1019:
         {
             sgmSaveExist = 0;
-            p_YW->_isNetGame = false;
+            if ( !CoopMapActive() ) // COOP map: the session goes on
+                p_YW->_isNetGame = false;
 
             sub_bar_button->HideScreen();
 
@@ -2681,6 +4216,15 @@ void UserData::GameShellUiHandleInput()
                     p_YW->_preferences &= ~World::PREF_ALTJOYSTICK;
             }
 
+            if ( inputChangedParts & ICHG_INVERT )
+            {
+                p_YW->_preferences &= ~(World::PREF_INVERTX | World::PREF_INVERTY);
+                if ( confInvertX )
+                    p_YW->_preferences |= World::PREF_INVERTX;
+                if ( confInvertY )
+                    p_YW->_preferences |= World::PREF_INVERTY;
+            }
+
             if ( inputChangedParts & ICHG_FORCEFEEDBACK )
             {
                 if ( confFFEnabled )
@@ -2699,6 +4243,8 @@ void UserData::GameShellUiHandleInput()
 
             p_YW->GuiWinClose( &input_listview );
             EnvMode = ENVMODE_TITLE;
+
+            SaveSettingsOnOk("Input Settings");
         }
         else if (r.code == 1053)
         {
@@ -2731,6 +4277,15 @@ void UserData::GameShellUiHandleInput()
         {
             confAltJoystickEnabled = false;
             inputChangedParts |= ICHG_ALTJOYSTICK;
+        }
+        else if ( r.code >= 1062 && r.code <= 1065 ) // COOP: invert axes
+        {
+            bool on = ((r.code - 1062) % 2) == 0;
+            if ( r.code < 1064 )
+                confInvertX = on;
+            else
+                confInvertY = on;
+            inputChangedParts |= ICHG_INVERT;
         }
         else if ( r.code == 1250 )
         {
@@ -2818,16 +4373,6 @@ void UserData::GameShellUiHandleInput()
         {
             p_YW->GuiWinClose( &video_listvw );
         }
-        else if ( r.code == 1102 )
-        {
-            _settingsChangeOptions |= 0x10;
-            confGFXFlags |= World::GFX_FLAG_FARVIEW;
-        }
-        else if ( r.code == 1103 )
-        {
-            confGFXFlags &= ~World::GFX_FLAG_FARVIEW;
-            _settingsChangeOptions |= 0x10;
-        }
         else if ( r.code == 1106 )
         {
             _settingsChangeOptions |= 8;
@@ -2874,6 +4419,19 @@ void UserData::GameShellUiHandleInput()
         else if ( r.code == 1118 )
         {
             _settingsChangeOptions |= 0x100;
+        }
+        else if ( r.code == 1192 || r.code == 1194 ) // COOP: VSync
+        {
+            confVsync = r.code == 1192 ? 1 : 0;
+            _settingsChangeOptions |= 0x8000;
+        }
+        else if ( r.code == 1193 ) // COOP: Max FPS
+        {
+            _settingsChangeOptions |= 0x8000;
+        }
+        else if ( r.code == 1190 ) // COOP: interface / energy bar size
+        {
+            _settingsChangeOptions |= 0x2000;
         }
         else if ( r.code == 1124 )
         {
@@ -2931,6 +4489,11 @@ void UserData::GameShellUiHandleInput()
             confGFXFlags &= ~World::GFX_FLAG_SOFTMOUSE;
             _settingsChangeOptions |= 0x800;
         }
+        else if ( r.code == 1136 || r.code == 1137 ) // COOP: «Intro video» on / off
+        {
+            confNoIntro = (r.code == 1137);
+            _settingsChangeOptions |= 0x10000;
+        }
         else if ( r.code == 1134 )
         {
             p_YW->GuiWinOpen( &d3d_listvw );
@@ -2975,8 +4538,8 @@ void UserData::GameShellUiHandleInput()
 
         if ( d3d_listvw.listFlags & GuiList::GLIST_FLAG_SEL_DONE )
         {
-            _settingsChangeOptions |= 0x1000;
-            
+            _settingsChangeOptions |= 0x4000; // COOP: the list is the style now
+
             if (!remoteMode)
                 UpdateSelected3DDevFromList();
         }
@@ -3010,6 +4573,57 @@ void UserData::GameShellUiHandleInput()
     confMusicVolume = v67->value;
 
     SFXEngine::SFXe.SetMusicVolume(confMusicVolume);
+
+    // COOP: interface / energy bar size
+    for (int r = 0; r < 2; r++)
+    {
+        int pct = CoopSliderToScale( video_button->GetSliderData(1180 + r)->value );
+        video_button->SetText(1182 + r, pct ? fmt::sprintf("%d%%", pct) : std::string("Auto"));
+        if ( r )
+            confBarScale = pct;
+        else
+            confUiScale = pct;
+    }
+
+    // COOP: how far (Horizon Depth)
+    if ( NC_STACK_button::Slider *vs = video_button->GetSliderData(1174) )
+    {
+        const int top = confRemaster ? GFX::GFXEngine::VIEW_STEPS : 1; // Classic: only the two of the original
+        if ( confViewShown >= 0 && vs->value != confViewShown ) // moved
+        {
+            const int v = std::min((int)vs->value, top);
+            _settingsChangeOptions |= 0x10; // Far view
+            if ( v )
+                confGFXFlags |= World::GFX_FLAG_FARVIEW;
+            else
+                confGFXFlags &= ~World::GFX_FLAG_FARVIEW;
+            if ( v && confRemaster )
+            {
+                confViewStep = v - 1;
+                _settingsChangeOptions |= 0x20000;
+            }
+        }
+        if ( !(_settingsChangeOptions & 0x20000) )
+            confViewStep = GFX::Engine.ViewStep();
+        const bool farView = (((_settingsChangeOptions & 0x10) ? confGFXFlags : GFXFlags) & World::GFX_FLAG_FARVIEW) != 0;
+        const int show = farView ? std::min(top, 1 + confViewStep) : 0;
+        if ( show != vs->value || top != vs->max )
+        {
+            vs->max = top;
+            vs->value = show;
+            video_button->Refresh(1174);
+        }
+        if ( show != confViewShown )
+            ypa_log_out("COOP VIEW: options show %d (far view %d/%d, step %d, changes %x)\n", show, (GFXFlags & World::GFX_FLAG_FARVIEW) ? 1 : 0,
+                        (confGFXFlags & World::GFX_FLAG_FARVIEW) ? 1 : 0, confViewStep, _settingsChangeOptions);
+        confViewShown = show;
+        video_button->SetText(1175, show ? fmt::sprintf("x%g", 0.5 + 0.5 * show) : std::string("Min"));
+    }
+
+    // COOP: Max FPS
+    confMaxFpsIdx = video_button->GetSliderData(1187)->value;
+    video_button->SetText(1188, CoopMaxFpsText(confMaxFpsIdx));
+
 
     if ( EnvMode == ENVMODE_SELPLAYER ) //Load/Save
     {
@@ -3580,6 +5194,25 @@ void UserData::GameShellUiHandleInput()
             fracMsg.owner = 0;
         }
 
+        // COOP campaign: the host changes the difficulty (Easy -> Normal -> Hard)
+        if ( r.code == 1235 && isHost && netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION )
+        {
+            coopDifficulty = (coopDifficulty + 1) % 3;
+            ypa_log_out("COOP: difficulty %s (enemy stations: recharge x%.2f, waits x%.2f, defense %d%% up to %d)\n", CoopDifficultyName(coopDifficulty), CoopDifficultyFactor(coopDifficulty), 1.0f / CoopDelaySpeed(coopDifficulty), (int)(CoopDefenseShare(coopDifficulty) * 100), CoopDefenseCap(coopDifficulty));
+            CoopDifficultySave();
+            CoopSendMode();
+        }
+
+        // COOP campaign: the host changes how the Host Station moves
+        if ( r.code == 1236 && isHost && netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION )
+        {
+            CoopFlyLoad();
+            coopFly = !coopFly;
+            ypa_log_out("COOP: Station: %s\n", CoopFlyName(coopFly));
+            CoopFlySave();
+            CoopSendMode();
+        }
+
         if ( r.code == 103 || r.code == 1202 )
         {
             ExitFromNetworkToMain();
@@ -3657,12 +5290,14 @@ void UserData::GameShellUiHandleInput()
             break;
 
         case NETSCREEN_ENTER_IP:
-            if ( r.code == 1200 ){
+            if ( r.code == 1200 && !coopConnecting ){
                 if ( !netName.empty() )
                 {
                     std::string ip = netName;
                     netName = "";
-                    ConnectToServer(ip);
+                    coopLastIP = ip;
+                    CoopNetPrefsSave();
+                    ConnectToServer(ip, false);
                 }
                 else
                 {
@@ -3679,7 +5314,9 @@ void UserData::GameShellUiHandleInput()
                 {
                     netPlayerName = netName;
                     netName = "";
+                    CoopNetPrefsSave();
                 }
+                netPlayerName = yw_coopAsciiName(netPlayerName); // COOP (01-12): also a callsign from the profile
                 p_YW->_netDriver->SetWantedName(netPlayerName);
                 switch ( p_YW->_netDriver->GetMode() )
                 {
@@ -3689,13 +5326,19 @@ void UserData::GameShellUiHandleInput()
                         network_listvw.firstShownEntries = 0;
                         netSelMode = NETSCREEN_CHOOSE_MAP;
                         p_YW->GuiWinOpen( &network_listvw );
+                        if ( coopMenu )
+                        {
+                            // COOP CAMPAIGN button: no level list, the session is the coop campaign
+                            netCoopMode = NETMODE_COOPCAMPAIGN;
+                            CoopHostSession();
+                        }
                         break;
 
                     case 2:
                     {
                         netSelMode = NETSCREEN_ENTER_IP;
-                        netName = "";
-                        netNameCurPos = 0;
+                        netName = coopLastIP; // COOP: the last IP, ready to press OK
+                        netNameCurPos = netName.size();
                     }
                         break;
 
@@ -3746,7 +5389,11 @@ void UserData::GameShellUiHandleInput()
         case NETSCREEN_INSESSION:
             if ( r.code == 1200 )
             {
-                if ( isHost )
+                if ( isHost && netCoopMode == NETMODE_COOPCAMPAIGN )
+                {
+                    CoopOpenMap(true); // COOP campaign: the level is picked on the map
+                }
+                else if ( isHost )
                 {
                     std::string v425;
                     std::string v425_1;
@@ -3841,7 +5488,7 @@ void UserData::GameShellUiHandleInput()
                     msgMsg.msgID = UAMSG_MESSAGE;
                     msgMsg.owner = 0;
 
-                    strncpy(msgMsg.message, netName.c_str(), 64);
+                    strncpy(msgMsg.message, netName.c_str(), sizeof(msgMsg.message) - 1);
 
                     p_YW->NetBroadcastMessage(&msgMsg, sizeof(msgMsg), true);
 
@@ -3891,7 +5538,7 @@ void UserData::GameShellUiHandleInput()
 
                 for (const UserData::TMapDescription &desc : mapDescriptions)
                 {
-                    if ( playerCount <= 1 || playerCount <= p_YW->_globalMapRegions.MapRegions.at( desc.id ).RoboCount)
+                    if ( desc.id == 0 || playerCount <= 1 || playerCount <= p_YW->_globalMapRegions.MapRegions.at( desc.id ).RoboCount)
                     {
                         if ( filteredID == netSel )
                         {
@@ -3926,19 +5573,39 @@ void UserData::GameShellUiHandleInput()
                 uint32_t v233;
 
                 if ( netSelMode == NETSCREEN_ENTER_NAME )
-                    v233 = 32;
+                    v233 = ZNDNET_USER_NAME_MAX; // COOP: what the network keeps of a name (32 were typed, the others saw 20)
+                else if ( netSelMode == NETSCREEN_INSESSION )
+                    v233 = 200; // COOP: lobby chat (the original 38 cut sentences; long ones wrap in the list)
                 else
                     v233 = 38;
 
                 if ( netName.size() < v233 )
                 {
-                    if ( Input->chr > ' ' && Input->chr != '*' )
+                    // COOP: spaces in the lobby chat (the original took them out everywhere; names and IP keep it)
+                    // COOP (01-12): the name in ASCII, as the network keeps it (yw_coopAsciiName): an accented
+                    // letter comes as two bytes, one a frame; the lead waits for the next one
+                    static uint8_t nameLead = 0;
+                    uint8_t chr = Input->chr;
+                    if ( netSelMode == NETSCREEN_ENTER_NAME && chr >= 0x80 )
+                    {
+                        if ( chr >= 0xC0 )
+                            nameLead = chr, chr = 0;
+                        else
+                        {
+                            chr = (uint8_t)yw_coopNameAscii(nameLead, chr);
+                            nameLead = 0;
+                        }
+                    }
+                    else if ( chr )
+                        nameLead = 0;
+
+                    if ( (chr > ' ' || (chr == ' ' && netSelMode == NETSCREEN_INSESSION && netNameCurPos > 0)) && chr != '*' )
                     {
                         if (netNameCurPos <= (int)netName.size())
                         {
-                            netName.insert(netNameCurPos, 1, Input->chr);
+                            netName.insert(netNameCurPos, 1, (char)chr);
                             netNameCurPos++;
-                        }                           
+                        }
                     }
                 }
 
@@ -3994,6 +5661,7 @@ void UserData::GameShellUiHandleInput()
                     {
                         netPlayerName = netName;
                         netName = "";
+                        CoopNetPrefsSave(); // COOP: Enter did not save it (the OK button did)
 
                         p_YW->_netDriver->SetWantedName(netPlayerName);
                         switch ( p_YW->_netDriver->GetMode() )
@@ -4004,13 +5672,19 @@ void UserData::GameShellUiHandleInput()
                                 network_listvw.firstShownEntries = 0;
                                 netSelMode = NETSCREEN_CHOOSE_MAP;
                                 p_YW->GuiWinOpen( &network_listvw );
+                                if ( coopMenu )
+                                {
+                                    // COOP CAMPAIGN button: as with OK, straight to the coop session
+                                    netCoopMode = NETMODE_COOPCAMPAIGN;
+                                    CoopHostSession();
+                                }
                                 break;
 
                             case 2:
                             {
                                 netSelMode = NETSCREEN_ENTER_IP;
-                                netName = "";
-                                netNameCurPos = 0;
+                                netName = coopLastIP; // COOP: the last IP, as with OK
+                                netNameCurPos = netName.size();
                             }
                                 break;
 
@@ -4022,11 +5696,15 @@ void UserData::GameShellUiHandleInput()
                 
                 case NETSCREEN_ENTER_IP:
                     {
-                        if ( !netName.empty() )
+                        if ( coopConnecting )
+                            ; // (still trying the last one)
+                        else if ( !netName.empty() )
                         {
                             std::string ip = netName;
                             netName = "";
-                            ConnectToServer(ip);
+                            coopLastIP = ip; // COOP: Enter did not save it
+                            CoopNetPrefsSave();
+                            ConnectToServer(ip, false);
                         }
                         else
                         {
@@ -4046,7 +5724,7 @@ void UserData::GameShellUiHandleInput()
                         msgMsg.msgID = UAMSG_MESSAGE;
                         msgMsg.owner = 0;
 
-                        strncpy(msgMsg.message, netName.c_str(), 64);
+                        strncpy(msgMsg.message, netName.c_str(), sizeof(msgMsg.message) - 1);
 
                         p_YW->NetBroadcastMessage(&msgMsg, sizeof(msgMsg), true);
 
@@ -4065,7 +5743,10 @@ void UserData::GameShellUiHandleInput()
             }
             else if ( Input->KbdLastHit == Input::KC_ESCAPE )
             {
-                ExitFromNetworkToMain();
+                if ( coopConnecting ) // COOP 27-11: Esc while "Connecting to..." only cancels it, on the IP screen
+                    CoopConnectAbort("Esc");
+                else
+                    ExitFromNetworkToMain();
             }
 
             if ( Input->HotKeyID == 43 && !nInputMode )
@@ -4119,7 +5800,11 @@ void UserData::GameShellUiHandleInput()
     {
         if ( netSelMode == NETSCREEN_INSESSION && envAction.action != EnvAction::ACTION_NETPLAY )
         {
-            if ( p_YW->_netDriver->GetPlayerCount()   <   p_YW->_globalMapRegions.MapRegions[ netLevelID ].RoboCount )
+            uint32_t maxPlayers = p_YW->_globalMapRegions.MapRegions[ netLevelID ].RoboCount;
+            if ( netCoopMode == NETMODE_COOPCAMPAIGN )
+                maxPlayers = NC_STACK_ypaworld::COOP_MAXPLAYERS; // COOP4: one station player + up to 3 copilots
+
+            if ( p_YW->_netDriver->GetPlayerCount() < maxPlayers )
             {
                 if ( blocked )
                 {
@@ -4143,6 +5828,15 @@ void UserData::GameShellUiHandleInput()
     network_button->Enable(&v410);
 
     v410.butID = 1205;
+    network_button->Disable(&v410);
+
+    v410.butID = 1235; // COOP difficulty: only in the session of a coop campaign (below)
+    network_button->Disable(&v410);
+
+    v410.butID = 1236; // COOP: teleport / flight, the same (and its text)
+    network_button->Disable(&v410);
+
+    v410.butID = 1237;
     network_button->Disable(&v410);
 
     v410.butID = UIWidgets::NETWORK_MENU_WIDGET_IDS::BTN_CREATE_SESSTION;
@@ -4265,9 +5959,24 @@ void UserData::GameShellUiHandleInput()
 
         network_button->setXYWidth(&v393);
 
+        // COOP: the cursor never past the end. With it there the text could stay empty, and SetText ignores an
+        // empty one: the box kept the previous screen's text ("Unnamed" in the IP box, 15-11)
+        if ( netNameCurPos > (int)netName.size() )
+            netNameCurPos = netName.size();
+        if ( netNameCurPos < 0 )
+            netNameCurPos = 0;
         std::string tmp = netName;
-        if (tmp.size() >= (size_t)netNameCurPos)
-            tmp.insert(netNameCurPos, 1, '_');
+        tmp.insert(netNameCurPos, 1, '_');
+
+        // COOP: a long chat line shows the part around the cursor (it was drawn cut on the right)
+        if ( netSelMode == NETSCREEN_INSESSION )
+        {
+            float boxW = v393.width - 2 * p_YW->_fontBorderW - 8;
+            size_t cut = 0;
+            while ( cut < (size_t)netNameCurPos && GFX::Engine.MenuTextWidth(tmp.substr(cut)) > boxW )
+                cut++;
+            tmp = tmp.substr(cut);
+        }
         
         network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXTBOX, tmp);
     }
@@ -4295,7 +6004,10 @@ void UserData::GameShellUiHandleInput()
 
         network_button->Disable(&v410);
 
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_SELPROV));
+        if ( coopMenu )
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, "COOP CAMPAIGN: HOST OR JOIN");
+        else
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_SELPROV));
 
         network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Netdlg(Locale::NETDLG_TXT2));
 
@@ -4375,15 +6087,25 @@ void UserData::GameShellUiHandleInput()
         v410.butID = 1227;
         network_button->Enable(&v410);
 
-        if ( netLevelID )
+        // COOP campaign: no level to show here, the row is the title of the list of players
+        network_button->SetText(1227, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("Players:") : Locale::Text::Get(Locale::LBL_YOUPLAY, Locale::DefaultStrings::YouPlay));
+
+        if ( netCoopMode == NETMODE_COOPCAMPAIGN )
+            network_button->SetText(1226, " ");
+        else if ( netLevelID )
             network_button->SetText(1226, netLevelName);
         else
             network_button->SetText(1226, " ");
+
 
         if ( isHost )
         {  // Change map 
             v410.butID = 1205;
             //network_button->show(&v410);
+
+            // COOP campaign: between levels the host picks the next one here
+            if ( p_YW->_coopBackToLobby && netCoopMode != NETMODE_COOPCAMPAIGN )
+                network_button->Enable(&v410);
         }
 
         if ( rdyStart )
@@ -4396,15 +6118,49 @@ void UserData::GameShellUiHandleInput()
         }
 
         v410.butID = 1220;
-        network_button->Enable(&v410);
+        if ( netCoopMode == NETMODE_COOPCAMPAIGN )
+        {
+            // COOP: no faction to pick; the row is the difficulty (the host changes it, the copilot sees it)
+            if ( isHost && CoopDifficultyLoad() ) // the one picked last time
+                CoopSendMode();
+            network_button->Enable(&v410);
+            network_button->SetText(1220, "Difficulty:");
+            network_button->SetText(1235, CoopDifficultyName(coopDifficulty));
+            NC_STACK_button::button_66arg dif;
+            dif.butID = 1235;
+            dif.field_4 = 1;
+            network_button->Enable(&dif); // the copilot sees it too; only the host's click counts (r.code 1235)
+
+            if ( isHost && CoopFlyLoad() )
+                CoopSendMode();
+            network_button->SetText(1236, CoopFlyName(coopFly));
+            dif.butID = 1236;
+            network_button->Enable(&dif); // (r.code 1236)
+            dif.butID = 1237;
+            network_button->Enable(&dif);
+        }
+        else
+        {
+            network_button->Enable(&v410);
+            network_button->SetText(1220, Locale::Text::Netdlg(Locale::NETDLG_SELRACE));
+        }
 
         if ( netLevelID > 0 && netLevelID < 256 )
         {
 
-            if ( !isHost && rdyStart )
+            if ( !isHost && rdyStart && netCoopMode != NETMODE_COOPCAMPAIGN ) // (COOP: that row is "Difficulty:", it stays)
             {
                 v410.butID = 1220;
                 network_button->Disable(&v410);
+            }
+            else if ( netCoopMode != NETMODE_NORMAL )
+            {
+                // COOP: who creates the session is the station (Resistance); no choice
+                for (int bt = 1206; bt <= 1209; bt++)
+                {
+                    v410.butID = bt;
+                    network_button->Disable(&v410);
+                }
             }
             else
             {
@@ -4478,7 +6234,7 @@ void UserData::GameShellUiHandleInput()
             if ( !p_YW->_globalMapRegions.MapRegions[netLevelID].IsFraction(World::OWNER_TAER) )
                 FractionErrorMask |= World::OWNER_TAER_BIT;
 
-            int FractionPlID[World::CVFractionsCount];
+            int FractionPlID[World::CVFractionsCount] = {0}; // COOP: initialized (read before set on a conflict: index out of bounds)
 
             for ( TDPPlayerData &p : p_YW->_netDriver->GetPlayersData() )
             {
@@ -4489,7 +6245,9 @@ void UserData::GameShellUiHandleInput()
                 else
                     fraction = lobbyPlayers[p.Index].NetFraction;
 
-                if ( fraction & FractionErrorMask )
+                // COOP campaign: everyone commands the same Resistance station, the lobby faction is only filler: two
+                // copilots with the same one got the "!" and held the Start button (19-11, at 3)
+                if ( (fraction & FractionErrorMask) && netCoopMode != NETMODE_COOPCAMPAIGN )
                 {
                     lobbyPlayers[p.Index].IsTrouble = true;
                     netGameCanStart = false;
@@ -4538,6 +6296,20 @@ void UserData::GameShellUiHandleInput()
                 
                 FractionErrorMask |= fraction;
             }
+
+            // COOP: who has the "!" (faction clash) and why; it holds the Start button (game of 19-11, with 3)
+            static std::string s_clashLog;
+            std::string clash;
+            for ( TDPPlayerData &p : p_YW->_netDriver->GetPlayersData() )
+            {
+                if ( lobbyPlayers[p.Index].IsTrouble )
+                    clash += fmt::sprintf(" %s(faction %x)", lobbyPlayers[p.Index].Name, p.IsItMe() ? SelectedFraction : lobbyPlayers[p.Index].NetFraction);
+            }
+            if ( clash != s_clashLog )
+            {
+                s_clashLog = clash;
+                log_netlog("LOBBY: faction clash:%s (level %d, coop %d)\n", clash.empty() ? " none" : clash.c_str(), netLevelID, (int)netCoopMode);
+            }
         }
 
         for ( TDPPlayerData &p : p_YW->_netDriver->GetPlayersData() )
@@ -4554,11 +6326,11 @@ void UserData::GameShellUiHandleInput()
 
         if ( isHost )
         {
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_STARTOR));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("COOP CAMPAIGN") : Locale::Text::Netdlg(Locale::NETDLG_STARTOR));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Netdlg(Locale::NETDLG_TXT14));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("2 to 4 commanders, one Host Station, the same forces for all.") : Locale::Text::Netdlg(Locale::NETDLG_TXT14));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Netdlg(Locale::NETDLG_TXT15));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("You are the host: you pick the missions on the campaign map.") : Locale::Text::Netdlg(Locale::NETDLG_TXT15));
 
             network_button->SetText(1201, Locale::Text::Netdlg(Locale::NETDLG_START));
 
@@ -4571,11 +6343,11 @@ void UserData::GameShellUiHandleInput()
         }
         else
         {
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_WAITOR));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("COOP CAMPAIGN") : Locale::Text::Netdlg(Locale::NETDLG_WAITOR));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Netdlg(Locale::NETDLG_TXT17));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("2 to 4 commanders, one Host Station, the same forces for all.") : Locale::Text::Netdlg(Locale::NETDLG_TXT17));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Netdlg(Locale::NETDLG_TXT18));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, netCoopMode == NETMODE_COOPCAMPAIGN ? std::string("You are the copilot: tick I'm Ready and the host picks the mission.") : Locale::Text::Netdlg(Locale::NETDLG_TXT18));
 
             if ( isWelcmd )
             {
@@ -4612,6 +6384,26 @@ void UserData::GameShellUiHandleInput()
 
         v410.butID = 1217;
         network_button->Enable(&v410);
+
+        // COOP 24-11 (Remastered): icon, tick and name together (so much space between them). The original keeps
+        // a place for the mark of a repeated faction between the two, and two more after the tick
+        bool tightRows; // (no initializer: inside a switch)
+        tightRows = netCoopMode == NETMODE_COOPCAMPAIGN && GFX::Engine.HdText && p_YW->_guiTiles[8];
+        {
+            int nameX = lobbyNameX0;
+            if ( tightRows )
+                nameX = p_YW->_guiTiles[8]->map['P'].w + p_YW->_guiTiles[8]->map['h'].w + 6;
+            for (int id = 1210; id <= 1213; id++)
+            {
+                NC_STACK_button::button_arg76 mv;
+                mv.butID = id;
+                mv.xpos = nameX;
+                mv.ypos = -1;
+                mv.width = -1;
+                network_button->setXYWidth(&mv);
+            }
+            lobbyNameX = lobbyRowX + nameX;
+        }
 
         for (size_t i = 0; i < World::CVMaxNetPlayers; i++)
         {
@@ -4656,6 +6448,25 @@ void UserData::GameShellUiHandleInput()
                 break;
             }
 
+            // COOP campaign: both command the Resistance Host Station, the copilot says so
+            const bool coopRow = v304 && netCoopMode == NETMODE_COOPCAMPAIGN;
+            if ( coopRow )
+            {
+                // COOP4: the host is the first of the session (as NetPlaceRobos). Before: "the one that is not
+                // me", so with 3 or 4 players a copilot saw every other player as host
+                const bool hostRow = isHost ? pData.IsItMe() : (pData.Index == 0 && !pData.IsItMe());
+                const std::string role = hostRow ? " - host" : " - copilot";
+                // a long name went under the host's net panel, with its role: shortened to what fits
+                const float room = coopNetPanel[2] > 0 ? coopNetPanel[0] - lobbyNameX - 8 : 0;
+                if ( room > 0 && GFX::Engine.MenuTextWidth(name + role) > room )
+                {
+                    while ( name.size() > 1 && GFX::Engine.MenuTextWidth(name + ".." + role) > room )
+                        name.pop_back();
+                    name += "..";
+                }
+                name += role;
+            }
+
             network_button->SetText(btID, name);
 
             std::string v339("     "); // 5 spaces
@@ -4672,6 +6483,9 @@ void UserData::GameShellUiHandleInput()
                 {
                     v305 = lobbyPlayers[pData.Index].NetFraction;
                 }
+
+                if ( coopRow )
+                    v305 = World::OWNER_RESIST_BIT;
 
                 switch ( v305 )
                 {
@@ -4695,6 +6509,13 @@ void UserData::GameShellUiHandleInput()
 
                 if ( lobbyPlayers[pData.Index].Ready )
                     v339[2] = 'h';
+
+                if ( tightRows ) // one place for the tick or the mark
+                {
+                    if ( v339[1] == ' ' )
+                        v339[1] = v339[2];
+                    v339[2] = ' ';
+                }
             }
 
             network_button->SetText(v370, v339);
@@ -4730,7 +6551,7 @@ bool UserData::LoadSample(int sampleID, const std::string &file)
 
 bool UserData::SaveBuildProtoState()
 {
-    return p_YW->SaveSettings(this, "settings.tmp", (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER));
+    return p_YW->SaveSettings(this, BuildProtoStateFile(), (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER));
 }
 
 void UserData::SaveSettings()

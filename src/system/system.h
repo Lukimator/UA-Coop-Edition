@@ -41,6 +41,7 @@ namespace System
     
     // Draw content of backbuffer
     void Flip();
+    extern int TestDumpFrames; // COOP test aid (UA_TESTDUMPFRAMES)
     
     void SetVideoMode(const Common::Point &sz, uint32_t full, SDL_DisplayMode *mode);
     void RestoreWindow();

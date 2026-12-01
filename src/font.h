@@ -68,6 +68,9 @@ void set_flag(CmdStream *pos, uint16_t flag);
 void unset_flag(CmdStream *pos, uint16_t flag);
 //Op 22: Set text color
 void set_txtColor(CmdStream *pos, uint8_t r, uint8_t g, uint8_t b);
+//Op 23 (COOP4): the next tile only, its orange pixels in this colour (a player's mark);
+//whites: its white and light grey pixels too (Classic: the white triangle of the Squadron Manager, 30-11)
+void set_tileRecolor(CmdStream *pos, uint8_t r, uint8_t g, uint8_t b, bool whites = false);
 
 
 

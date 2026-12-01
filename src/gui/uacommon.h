@@ -54,6 +54,10 @@ public:
     static NC_STACK_ypaworld *yw;
     
     static void LoadFont(const std::string &fontstr);
+    // COOP: src into the rectangle (px of dst) averaging the source pixels and blending with its alpha
+    static void HdBlit(SDL_Surface *src, SDL_Surface *dst, float x, float y, float w, float h);
+    // COOP: text at native size in dst, in an area in interface px scaled by sc
+    static void HdText(SDL_Surface *dst, const std::string &text, const SDL_Color &color, const Common::PointRect &area, float sc, int ofs = 0);
     
     
     enum TXTFLAG

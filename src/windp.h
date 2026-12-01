@@ -1,6 +1,8 @@
 #ifndef WINDP_H_INCLUDED
 #define WINDP_H_INCLUDED
 
+#include <deque>
+#include <map>
 #include <string>
 #include "nucleas.h"
 #include "network.h"
@@ -63,6 +65,9 @@ struct windp_recvMsg
     uint32_t cast;
     uint32_t msgType;
     std::string senderName;
+    uint64_t from = 0;
+    uint32_t since = 0;
+    int leaveType = -1; // RECVMSG_DESTROYPLAYER: netlib's why (0 left the session, 1 timed out, 2 kicked, 3 disconnected itself, 4 connected again)
 };
 
 struct windp_arg87
@@ -121,7 +126,13 @@ public:
     std::string GetCurrentSessionName();
     
     // Only for client
-    bool Connect(const std::string &connString);
+    bool Connect(const std::string &connString); // waits (ConnectStart + ConnectPoll)
+    // COOP 24-11: without freezing the menu. ConnectPoll: 0 still trying, 1 connected, -1 failed (ConnectError says why)
+    bool ConnectStart(const std::string &connString);
+    int  ConnectPoll();
+    void ConnectCancel();
+    int  ConnectMsLeft() const;
+    const std::string &ConnectError() const { return _connErr; }
     bool IsConnected();
     bool HasLobby();
     bool IsJoined();
@@ -151,6 +162,7 @@ public:
     int32_t GetPlayerIndex(const std::string &name) const;
     std::string GetPlayerName(uint32_t index) const;
     bool IsPlayer(const std::string &name) const;
+    bool ConnectionLost() const { return _connLost; } // COOP: client: the host closed the session or stopped answering
 
     bool Send(void *data, size_t dataSize, const std::string &recvID, bool garantee);
     bool Broadcast(void *data, size_t dataSize, bool garantee);
@@ -162,6 +174,11 @@ public:
     bool Recv(windp_recvMsg *recv);
     
     size_t FlushBroadcastBuffer();
+
+    // COOP join in progress: the host's broadcasts skip this player (it is still
+    // in the shell; it gets the level state with direct messages). "" = nobody.
+    void SetBroadcastExclude(const std::string &name);
+    const std::string &GetBroadcastExclude() const { return _bcExclude; }
 
     virtual size_t GetCaps(IDVPair *stak);
     virtual size_t LockSession(int *);
@@ -213,6 +230,11 @@ public:
     void deinit();
 
 protected:
+    bool _connLost = false;
+    // ConnectStart/ConnectPoll
+    bool _connWaiting = false, _connGotConnected = false, _connGotJoined = false;
+    uint32_t _connDeadTime = 0;
+    std::string _connErr;
     enum
     {
         MAX_PROVIDERS = 2, //64,
@@ -240,6 +262,7 @@ public:
     ZNDNet::ZNDNet    *zcon;
     bool _hasLobby;
     uint64_t    _myID;
+    int         _port = 61234; // net.port: UDP port of the host
     std::string _myName;
     ZNDNet::UserInfoVect _rawUsers;
     int32_t _myIndex = -1;
@@ -269,6 +292,55 @@ public:
     int guaranteed;*/
     std::vector<uint8_t> broadcastBuff;
     int broadcastBuff_off = 0;
+    std::string _bcExclude;
+
+    // COOP: guaranteed messages reach the game in the order they were sent (with two players): each carries its
+    // number for that recipient. zndNet hands each one over when it is complete, whatever came before: a lost
+    // one came back seconds later, after what depended on it (units of a squad before their leader, a dead unit
+    // before it was born), and the game answered by dropping them or asking for the whole level again
+    struct OrderedIn
+    {
+        uint32_t next = 1;
+        std::map<uint32_t, windp_recvMsg> held;
+        uint32_t heldSince = 0;
+        uint32_t holeSince = 0; // something held since then (NETSTAT: how long the hole lasted)
+    };
+    std::map<uint64_t, uint32_t> _orderOut;   // next number per recipient (the client has only the host: key 0)
+    std::map<uint64_t, OrderedIn> _orderIn;   // per sender
+    std::deque<windp_recvMsg> _orderReady;
+
+    uint32_t OrderNext(uint64_t recipient);
+    void OrderSendTo(uint64_t id, void *data, size_t dataSize, bool garantee);
+    void OrderReceive(uint64_t from, windp_recvMsg &&msg);
+    void OrderExpire();
+
+public:
+    // COOP: what comes after the order to load waits for the level: with no level it was thrown away, and among
+    // it the READY of the host, for which this side then waited for ever
+    void HoldGameMessages(bool hold)
+    {
+        _orderHoldLoad = hold;
+        if ( !hold ) // 08-11: what was kept for later goes first, in the order it came
+        {
+            while ( !_orderLater.empty() )
+            {
+                _orderReady.push_front(std::move(_orderLater.back()));
+                _orderLater.pop_back();
+            }
+        }
+    }
+    // COOP 08-11: a packet that came before the level (the copilot still waiting for the host's settings, with
+    // the LOAD already here): kept until HoldGameMessages(false) instead of thrown away
+    bool KeepForLevel(const windp_recvMsg &msg)
+    {
+        if ( _orderLater.size() >= 20000 )
+            return false;
+        _orderLater.push_back(msg);
+        return true;
+    }
+private:
+    bool _orderHoldLoad = false;
+    std::deque<windp_recvMsg> _orderLater;
     
     int guaranteed_md;
     /*nlist recv_list;

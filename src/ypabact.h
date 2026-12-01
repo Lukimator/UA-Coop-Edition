@@ -8,6 +8,10 @@
 #include "types.h"
 #include "world/protos.h"
 
+// COOP: a per-frame factor (speed *= k each frame) made frame-rate independent: the same per second
+// as at 60 fps (17 of the 1/1024 s ticks), so braking feels as before at 60 and the same at 144
+inline float FrameDecay(float k, int frameTime) { return powf(k, frameTime / 17.0f); }
+
 // !!!! if period is small, then this never happen
 #define BACT_MIN_ANGLE 0.0002
 
@@ -18,6 +22,7 @@ class NC_STACK_ypamissile;
 class NC_STACK_ypaworld;
 
 struct yw_arg129;
+struct ypaworld_arg136;
 
 struct cellArea;
 
@@ -349,7 +354,7 @@ struct TBactAttacker
     TBactAttacker(int t = 0, NC_STACK_ypabact *bact = NULL)
     : type(t), attacker(bact) {};
 
-    inline bool operator==(const TBactAttacker &b)
+    inline bool operator==(const TBactAttacker &b) const
     {
         if (type != b.type)
             return false;
@@ -395,6 +400,7 @@ public:
     virtual void EnergyInteract(update_msg *arg);
     virtual void ApplyImpulse(bact_arg83 *arg);
     virtual void ModifyEnergy(bact_arg84 *arg);
+    void CoopFlattenSquads();
     virtual bool ypabact_func85(vec3d *arg);
     virtual size_t CrashOrLand(bact_arg86 *arg);
     virtual size_t CollisionWithBact(int arg);
@@ -427,6 +433,8 @@ public:
     virtual void CorrectPositionOnLand();
     virtual void CorrectPositionInLevelBox(void *);
     virtual void NetUpdate(update_msg *arg);
+    void NetUpdateSelf(update_msg *arg);  // NetUpdate without the subordinates
+    void CoopLeadKids();                   // COOP: owner side, subordinates of a commander the copilot drives
     virtual void ypabact_func117(update_msg *arg);
     virtual void Release();
     virtual size_t SetStateInternal(setState_msg *arg);
@@ -495,6 +503,20 @@ public:
     virtual bool getBACT_inputting() const 
     { return (_oflags & BACT_OFLAG_USERINPT) != 0; }
 
+    // COOP: driven by a player here, or by the copilot on the other machine
+    bool IsUserControlled() const
+    { return (_oflags & BACT_OFLAG_USERINPT) != 0 || _coopDrive == COOPDRIVE_REMOTE; }
+
+    // Takes the reduced damage of a player's unit: the one driven here, the
+    // copilot's, and in coop also the one the other player is in
+    bool IsPlayerUnitForDamage() const;
+
+    // COOP: a shot of one player that reaches the unit another player drives does no damage (25-11)
+    bool CoopNoFriendlyFire(const NC_STACK_ypabact *shooter) const;
+
+    // COOP: still a live vehicle (the copilot only simulates it while this holds)
+    bool CoopAlive() const;
+
     virtual bool getBACT_exactCollisions() const 
     { return (_oflags & BACT_OFLAG_EXACTCOLL) != 0; }
     
@@ -550,6 +572,32 @@ public:
     void CopyTargetOf(NC_STACK_ypabact *commander);
     
     bool IsParentMyRobo() const;
+
+    // COOP: better AI, ONLY in coop games (single player stays as always)
+    bool CoopBetterAI() const;
+    void CoopRetaliate(NC_STACK_ypabact *attacker, int damage);
+    NC_STACK_ypabact *CoopGunThreatTarget(float *pThreat = NULL);
+
+    // COOP: aggro. Threat of each attacker (damage received, in % of max
+    // life; halves every 3 s). The unit switches target when
+    // another attacker threatens 1.5 times more than its current target.
+    struct TCoopThreat
+    {
+        NC_STACK_ypabact *who = NULL;
+        uint32_t gid = 0;
+        float threat = 0.0;
+    };
+    static constexpr int COOP_THREATS = 4;
+    TCoopThreat _coopThreat[COOP_THREATS];
+    int32_t _coopThreatClock = 0;
+
+    void CoopThreatDecay();
+    float CoopThreatOf(const NC_STACK_ypabact *who) const;
+    void CoopAddThreat(NC_STACK_ypabact *attacker, float amount);
+    bool CoopThreatValid(const TCoopThreat &t) const;
+    bool CoopShotBlocked(const vec3d &tgtPos, float tgtRadius) const;
+    float CoopDodgeRays(ypaworld_arg136 &fwd, ypaworld_arg136 &r1, ypaworld_arg136 &r2,
+                        float moved, float frameSec, float targetDist, bool &climb);
     
     void CopyWaypointsStuff(NC_STACK_ypabact *bact);
     
@@ -673,6 +721,7 @@ public:
     float _viewer_radius;
     float _overeof;
     float _viewer_overeof;
+    bool _hdFxHide = false; // COOP (Remastered): a death effect made only of particles (the old red blobs): created as always (ids, network), not drawn
 //    float pos_x_cntr;
 //
 //    float pos_y_cntr;
@@ -720,6 +769,26 @@ public:
     int16_t _reb_count;
     int _atk_ret;
     uint32_t _lastFrmStamp;
+
+    // COOP ("copilot" drives a unit of the shared station)
+    enum
+    {
+        COOPDRIVE_NONE = 0,
+        COOPDRIVE_PENDING,  // copilot: asked the station owner, not granted yet
+        COOPDRIVE_LOCAL,    // copilot: I simulate it
+        COOPDRIVE_REMOTE    // station owner: the copilot simulates it
+    };
+    uint8_t _coopDrive = COOPDRIVE_NONE;
+    float _coopStuckSec = 0.0;      // COOP: plane/helicopter of the AI with something ahead and hardly moving (log COOP STUCK)
+    bool _coopStuckLogged = false;
+    vec3d _coopStuckAt;
+    int _coopGunTime = 0; // COOP: last machine gun feedback (FireMinigun), on this unit's clock
+    // COOP campaign (station machine): who drove it last and when, so a missile
+    // still in flight after the player jumps to another unit counts for him
+    int8_t _coopLastDriver = -1;       // player slot: 0 station player, 1.. copilots (_coopPlayers)
+    int32_t _coopDriverStamp = 0;
+    bool _coopDiedWithHost = false;    // died because its station was destroyed (no one's kill)
+
     mat3x3 _netDRot;
     mat3x3 _netRotation;
     vec3d _netDSpeed;

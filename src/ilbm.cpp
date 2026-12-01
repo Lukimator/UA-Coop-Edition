@@ -3,6 +3,111 @@
 #include "rsrc.h"
 #include "ilbm.h"
 #include "utils.h"
+#include <SDL2/SDL_image.h>
+#include "env.h"
+
+// Remaster HD: if rsrc:hd/<NAME>.png exists (e.g. DATA/SET1/HD/BODEN1.ILBM.png), it is loaded instead
+// of the original texture. RGBA PNG (alpha = colour key already resolved by the upscaling script). The engine's
+// UVs are normalised (/256), so any size works. 3D textures only (convertColor).
+static std::string s_hdSubdir;
+
+void ILBM_SetHDSubdir(const std::string &sub)
+{
+    s_hdSubdir = sub;
+}
+
+static SDL_Surface *LoadHDTexture(const std::string &resName, bool transp = false)
+{
+    if ( !GFX::Engine.Remaster() ) // COOP: Classic / Remastered (Settings)
+        return NULL;
+
+    std::string nm = resName;
+    size_t z = nm.find(char(0)); // embedded names (EMRS) come padded with zeros
+    if (z != std::string::npos)
+        nm.resize(z);
+    for (char &c : nm)
+        if (c == '/' || c == '\\')
+            c = '_';
+
+    // COOP (08-11): .webp (much smaller) if there is one, else .png. UA_HDPNG=1: always the .png (comparisons)
+    // (10-11: not through uaFileExist / uaOpenFileAlloc: their correctSeparatorAndExt cuts the extension to
+    // 3 letters, ".webp" -> ".web", and since 228 the deploy leaves no .png next to a .webp: no HD at all)
+    auto path = [](const std::string &p) { std::string s = Common::Env.ApplyPrefix(p); std::replace(s.begin(), s.end(), '/', '\\'); return s; };
+    const std::string hdBase = "rsrc:hd/" + (s_hdSubdir.empty() ? std::string() : s_hdSubdir + "/") + nm;
+    static const bool forcePng = SDL_getenv("UA_HDPNG") != NULL;
+    std::string hdName = path(hdBase + ".webp");
+    if ( forcePng || !FSMgr::iDir::fileExist(hdName) )
+    {
+        hdName = path(hdBase + ".png");
+        if ( !FSMgr::iDir::fileExist(hdName) ) // no noise in ypa_log for every texture without a replacement
+            return NULL;
+    }
+
+    FSMgr::FileHandle *fil = FSMgr::iDir::openFileAlloc(hdName, "rb");
+    if (!fil)
+        return NULL;
+
+    std::vector<uint8_t> buf;
+    uint8_t tmp[65536];
+    size_t n;
+    while ( (n = fil->read(tmp, sizeof(tmp))) > 0 )
+        buf.insert(buf.end(), tmp, tmp + n);
+    delete fil;
+
+    if (buf.empty())
+        return NULL;
+
+    // COOP (15-11): loading a level on a slow disk takes more than the 15 s of the hang watch without
+    // pumping events (false HANG: on the laptop with two games loading at once): each texture is progress
+    log_main_alive();
+
+    SDL_Surface *loaded = IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
+    if (!loaded)
+    {
+        ypa_log_out("HD: %s: %s\n", nm.c_str(), SDL_GetError());
+        return NULL;
+    }
+
+    // Like ConvAlphaPalette(transp): with SRC_ALPHA blending (no destblend) the fx use alpha = brightness
+    // and the normalised colour; otherwise the HD one is opaque (energy curtains hiding the sky).
+    if ( transp && !GFX::Engine.can_destblend && GFX::Engine.can_srcblend )
+    {
+        SDL_Surface *rgba = SDL_ConvertSurfaceFormat(loaded, SDL_PIXELFORMAT_RGBA32, 0);
+        SDL_FreeSurface(loaded);
+        if (!rgba)
+            return NULL;
+        loaded = rgba;
+        SDL_LockSurface(loaded);
+        for (int y = 0; y < loaded->h; y++)
+        {
+            uint8_t *px = (uint8_t *)loaded->pixels + y * loaded->pitch;
+            for (int x = 0; x < loaded->w; x++, px += 4)
+            {
+                if (px[3] == 0)
+                    continue;
+                int mx = std::max(px[0], std::max(px[1], px[2]));
+                if (mx <= 8)
+                {
+                    px[0] = px[1] = px[2] = px[3] = 0;
+                }
+                else
+                {
+                    px[0] = 255 * px[0] / mx;
+                    px[1] = 255 * px[1] / mx;
+                    px[2] = 255 * px[2] / mx;
+                    px[3] = mx;
+                }
+            }
+        }
+        SDL_UnlockSurface(loaded);
+    }
+
+    SDL_Surface *conv = GFX::Engine.ConvertToScreenFormat(loaded);
+    SDL_FreeSurface(loaded);
+    if (conv)
+        ypa_log_out("HD: %s %dx%d\n", nm.c_str(), conv->w, conv->h);
+    return conv;
+}
 
 
 size_t NC_STACK_ilbm::Init(IDVList &stak)
@@ -462,6 +567,28 @@ rsrc * NC_STACK_ilbm::rsrc_func64(IDVList &stak)
 
     if ( reassignName )
     {
+        SDL_Surface *hd = LoadHDTexture(reassignName, true);
+        if (hd)
+        {
+            if ( mfile )
+            {
+                mfile->parse();
+                mfile->skipChunk();
+            }
+            rsrc *res = NC_STACK_rsrc::rsrc_func64(stak);
+            if (!res)
+            {
+                SDL_FreeSurface(hd);
+                return NULL;
+            }
+            ResBitmap *bitm = new ResBitmap;
+            bitm->width = hd->w;
+            bitm->height = hd->h;
+            bitm->swTex = hd;
+            res->data = bitm;
+            return res;
+        }
+
         if ( mfile )
         {
             stak.Add(BMD_ATT_CONVCOLOR, (int32_t)1);
@@ -479,6 +606,33 @@ rsrc * NC_STACK_ilbm::rsrc_func64(IDVList &stak)
     }
     else
     {
+        if ( mfile || stak.Get<int32_t>(BMD_ATT_CONVCOLOR, 0) )
+        {
+            SDL_Surface *hd = LoadHDTexture(resName);
+            if (hd)
+            {
+                if ( mfile )
+                {
+                    // Skip the embedded texture (as in the fx*.ilbm reassign)
+                    mfile->parse();
+                    mfile->skipChunk();
+                }
+
+                rsrc *res = NC_STACK_rsrc::rsrc_func64(stak);
+                if (!res)
+                {
+                    SDL_FreeSurface(hd);
+                    return NULL;
+                }
+                ResBitmap *bitm = new ResBitmap;
+                bitm->width = hd->w;
+                bitm->height = hd->h;
+                bitm->swTex = hd;
+                res->data = bitm;
+                return res;
+            }
+        }
+
         if ( mfile )
         {
             stak.Add(BMD_ATT_CONVCOLOR, (int32_t)1);

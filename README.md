@@ -1,65 +1,134 @@
-# UA_source
-![icon image](https://github.com/Marisa-Chan/UA_source/blob/master/svg/icon.svg?raw=true)
+# Urban Assault — Coop Edition
 
-Opensource reimplementation of **UrbanAssault** engine. You needed copy of original game files for play.
+A cooperative campaign for **Urban Assault**, built on **OpenUA** (UA_source by Marisa-Chan and contributors).
+2 to 4 players command **the same Host Station** through the whole campaign, including the
+Metropolis Dawn unreleased maps (Ghorkov and Taerkasten).
 
-**License** GPLv2
+It installs as a mod on top of the **OpenUA Standalone Package** and does not change any of the package's files.
 
-<a href="https://scan.coverity.com/projects/marisa-chan-ua_source">
-  <img alt="Coverity Scan Build Status"
-       src="https://scan.coverity.com/projects/8507/badge.svg"/>
-</a>
+---
 
+## Installation
 
-**Dependings**: SDL2, SDL2_ttf, OpenGL, OpenAL, vorbisfile(ogg), ffmpeg
+1. Get the **OpenUA Standalone Package** (full game) and unzip it anywhere.
+2. Unzip this mod into the package folder, so that you end up with `<game>\mods\coop\UA_coop.exe`.
+3. Start **`mods\coop\UA_coop.exe`** (double-click, or make a shortcut to it).
 
+   Do **not** use the package's `UA_source.exe -mod coop`: that is plain OpenUA and has none of the coop.
 
-**Building**:
-- linux native: **make nix**
-- windows msys compile: **make msys**
+What the mod does to your installation:
 
-[**Wiki page with instructions**](https://github.com/Marisa-Chan/UA_source/wiki)
+- Everything lives in `mods\coop\`. 
+- The mod keeps its own profiles, settings and logs (`mods\coop\SAVE`, `ENV`, `Ghorsave`, `Taersave`, ...).
+- To uninstall, delete `mods\coop`.
 
+## Playing coop
 
-**Fonts** directory contains:
-- Liberation Mono, Liberation Sans, Liberation Serif.  Version 2.00.1
-- Xolonium
-- Press Start 2P
-- Textar
+- Main menu → **Coop Campaign**. The host creates the session; the others join over LAN or by IP.
+- The host picks the mission on the campaign map; everyone sees the same map, pointers and names.
+  Briefing and videos play for everyone.
+- Everyone shares **one Host Station**: same energy, same units, same buildings. Anyone can give any order,
+  build, create units and move the station.
+- Each player can **drive any free unit**, including the station's guns. You can't jump into a unit another
+  player is driving; "next unit" skips them.
+- **Progress is saved in the host's profile**: missions won, technology, unlocked units, buddies and gate capacity.
+- End of mission, **Restart** and **pause** are shared. Station messages (text and voice) reach everyone.
+- Players can **join a mission already in progress** and **rejoin after a disconnection**, keeping their name,
+  slot and the unit they were driving.
+- **Metropolis Dawn:** when you win the last mission of a campaign you get *NEW CAMPAIGN UNLOCKED* and continue
+  with the next one (Resistance → Ghorkov → Taerkasten) without leaving the session. One commander profile for
+  all three; you can go back to earlier campaigns from the map.
+- **Player colours:** host cyan, 2nd orange, 3rd green, 4th magenta. Each player's unit gets a marker and name in
+  3D, corners and name on the map, and a blinking mark in the Squadron Manager.
+- **No friendly fire** between units driven by players.
 
+### Lobby options (host)
 
-**Licenses of used fonts**:
-- The Liberation(tm) version 2.00.0 onward are Licensed under the SIL Open Font License, Version 1.1.
-- Xolonium by Severin Meyer. License: SIL Open Font License (OFL)
-- Press Start 2P by Cody 'CodeMan38' Boisclair. License: SIL Open Font License (OFL)
-- Textar (https://github.com/yamacraft/textar-font) License: IPA-1
+- **Difficulty: Easy / Normal / Hard.** Changes the enemy stations' energy recharge and how their AI behaves
+  (time between attacks, size of defence forces).
+- **Station: Teleports / Flies.** *Teleports* is the original behaviour. With *Flies* the station physically
+  flies to the chosen sector, like the AI stations do, for free; the teleport energy stays as a reserve.
+- Enemy forces scale with the number of players.
 
+### Enemy AI (coop games only)
 
-**Additional keys (nucleus.ini)**:
-- gfx.blending   0(default)/1/2 - blending mode for transparent things. 0 - default multiply, 1 - additive, 2 - sharp edged
-- gfx.solidfont   on/off(default) - enable(on) pointy font rasterizing without of pixel blending
-- gfx.vsync 0/1(default)/2 - vertical sync type. 0 - disable, 1 - default sync, 2 - adaptive(if you've already missed the vertical retrace for a given frame, it swaps buffers immediately)
-- gfx.maxfps 60(default) - maximal fps. Strongly recommended do not up it more than 60 - currently it will break helicopters rotations and AI
-- gfx.newsky on/off(default) - enable new fade effect of far grounds
-- gfx.skydistance 3000(default) - start distance of sky fade effect (do not rise it too strong, because of limits of sky sphere)
-- gfx.skylength 500(default) - length of sky fade effect
-- gfx.color_effects 0(default)/1/2 - emulate color effects like in original game in software rendering. 0 - disable, 1 - affects all, 2 - do not affect GUI
-- gfx.color_eff_pwr[1] 0-100(default) - power of red color effect
-- gfx.color_eff_pwr[2] 0-100(default) - power of blue color effect
-- gfx.color_eff_pwr[3] 0-100(default) - power of green color effect
-- gfx.color_eff_pwr[4] 0-100(default) - power of inverse color effect
-- gfx.color_eff_pwr[5] 0-100(default) - power of invdark color effect
-- gfx.color_eff_pwr[6] 0-100(default) - power of sw color effect
-- gfx.color_eff_pwr[7] 0-100(default) - power of invtuerk color effect
-- particles.limit 5000(default) - limit amount of particles 
-- menu.windowed on/off(default) - always open game menu in windowed mode
-- gfx.vbo on(default)/off - disable modern VBO(upload vertex data into video card)
+With two or more players the original AI was too easy, so in coop games it gets a few upgrades:
 
+- **Aggro:** a unit that gets hit, and its whole squad, turn on whoever is damaging them. Guns and flak switch to
+  whoever is attacking them or their station.
+- **Enemy stations defend themselves** with a separate force against each group attacking them.
+- Better avoidance of buildings for tanks, planes, helicopters and UFOs.
+- Machine guns no longer hit through buildings.
 
+### Internet
 
-- world.ini : begin_misc : fix_weapon_radius - on/off(default) - enable(on) fix of original bug that prevent working of different weapon radius
-- world.ini : begin_misc : hidden_fractions - mask for hidden fractions for whole world
-- levelfile : begin_level : hidden_fractions - mask for hidden fractions for this level
-- vehicle : hidden (yes/no) - hide this unit type
-- vehicle : unhide_radar (0 disable) - unhide number of sectors
+- The game tries to open the port on your router by itself (UPnP). The lobby shows the host's public IP
+  (click to copy) and port.
+- If others won't be able to reach you (CGNAT, no UPnP), the lobby warns you. A VPN such as Radmin VPN,
+  Tailscale or ZeroTier works as a fallback: join using the host's VPN IP.
 
+### Fair play
+
+Everyone must run the **same version of the mod**, and, as in the original game, the scripts
+(`DATA\SCRIPTS\*.scr`) are checked: if anyone's files differ, the game tells you.
+
+## Style: Classic or Remastered (Options → Style)
+
+- **Classic** keeps the original look.
+- **Remastered**: HD textures (×4) and skies, a redrawn HUD, map, radar and Squadron Manager at native
+  resolution, HD menus, briefing, a new debriefing, new explosions and effects, scalable interface.
+
+It is purely visual: it doesn't affect the network, and each player can pick their own.
+
+## New options
+
+- **Interface size** and **Energy bar size** (Auto, 100–250 %).
+- **VSync** and **Max FPS** (Auto = your monitor's refresh rate).
+- **Horizon Depth:** Min / x1 (original) / x1.5 / x2. x1.5 and x2 are Remastered only and never in normal
+  multiplayer.
+- **Intro video** on/off, **invert vertical axis**, **FPS counter** with F11.
+
+## Changes that also apply outside coop
+
+Most of the mod only does something in coop games, but these apply to every game, single player included:
+
+- The game speed no longer depends on the frame rate (gun reload, dodging and braking behave the same at any FPS).
+- **Rock sled** damages in every direction up to its range (the original only checked its own
+  sector and one neighbour).
+- Shots at big stations (like the Mykonian one) now also hit when the station's model overlaps a neighbouring
+  sector.
+- Sectors are handed over correctly when two stations of the same faction die one right after the other.
+- Wider field of view to the sides on ultrawide screens; menus keep 4:3 instead of stretching.
+- Correct Windows DPI scaling, starting without an audio device, starting with a missing profile.
+- Profile names that Windows would alter (ending in a dot or a space, `CON`, `NUL`, ...) are refused.
+- Many crash fixes found with sanitizers.
+
+## Known issues
+
+- In Classic, some terrain very close to the camera can flicker. 
+- Short stutters on the host have been reported a couple of times when units die; not reproduced yet.
+- Texts added by the mod are English only (the language button was removed).
+
+## Reporting bugs
+
+Open an issue on GitHub and attach the logs from `mods\coop\ENV\`: `ypa_log.txt` and the `logs\` folder
+(the host also keeps the copilots' logs for each mission).
+
+## Building
+
+Windows, MSYS2 UCRT64: gcc, CMake, Ninja, SDL2 (+ image, net, ttf), OpenAL, FFmpeg, Lua, libcurl, miniupnpc.
+
+```
+mkdir build && cd build
+cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ../src
+ninja
+```
+
+## Credits and licence
+
+- Based on **OpenUA / UA_source** by Marisa-Chan and contributors: https://github.com/Marisa-Chan/UA_source (its original README is in `README_OpenUA.md`)
+- This mod is licensed under the **GNU GPL v2**, like OpenUA.
+- Urban Assault © Terratools / Microsoft. **No original game files are included**; you need the OpenUA
+  Standalone Package.
+- The code of this mod was written with an AI assistant, directed and tested by
+  me in real games and with automated runs of the whole campaign.

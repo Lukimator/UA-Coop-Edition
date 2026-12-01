@@ -339,6 +339,7 @@ void sub_47DB04(NC_STACK_ypaworld *yw, char a2);
 void ypaworld_func151__sub1(NC_STACK_ypaworld *yw);
 
 NC_STACK_bitmap * loadDisk_screen(NC_STACK_ypaworld *yw);
+void freeDisk_screen(NC_STACK_bitmap *disk); // COOP: also the HD picture
 void draw_splashScreen(NC_STACK_ypaworld *yw, NC_STACK_bitmap *splashScreen);
 
 void yw_RenderVector2D(NC_STACK_ypaworld *yw, UAskeleton::Data *wire, float a3, float a4, float a5, float a6, float a7, float a8, float a9, float a10, SDL_Color coloooor, wis_color_func color_func, wis_color_func color_func2, bool aspectCorrection = false);

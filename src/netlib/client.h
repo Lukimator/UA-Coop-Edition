@@ -70,6 +70,7 @@ protected:
     NetUser     cME;
     bool        cLeader;
     std::string cJoinedSessionName;
+    uint64_t    cConnectRetry = 0;
     uint64_t    cTimeOut;
 
     SessionInfoVect cSessions;

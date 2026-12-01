@@ -27,6 +27,10 @@ struct VBMP_type
     uint16_t flags;
 };
 
+// Remaster HD: subfolder of hd/ for the textures loaded next (e.g. "sky/1998_03":
+// the skies repeat names like NEWSKY1.ILBM with different pictures). Empty = hd/ itself.
+void ILBM_SetHDSubdir(const std::string &sub);
+
 class NC_STACK_ilbm: public NC_STACK_bitmap
 {
 public:

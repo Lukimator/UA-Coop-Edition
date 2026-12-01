@@ -222,7 +222,10 @@ bool SaveBact::SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b,
     }
     else if ( !StriCmp(p1, "extrastate") )
     {
-        b->_status_flg = parser.stoi(p2);
+        // COOP (30-11): never the "another machine looks through it" mark: it only lives while that player is in
+        // it (UAMSG_VIEWER). A coop .fin saved with the copilot in the station brought it back with nobody there
+        // (the station marked as taken by the other player when the host left it)
+        b->_status_flg = parser.stoi(p2) & ~BACT_STFLAG_ISVIEW;
     }
     else if ( !StriCmp(p1, "killerowner") )
     {
@@ -816,6 +819,53 @@ int SaveSuperBombParser::Handle(ScriptParser::Parser &parser, const std::string 
     else if ( !StriCmp(p1, "last_radius") )
     {
         _o._levelInfo.SuperItems[_id].LastRadius = parser.stoi(p2);
+    }
+    else
+        return ScriptParser::RESULT_UNKNOWN;
+    return ScriptParser::RESULT_OK;
+}
+
+
+int CoopJipParser::Handle(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2)
+{
+    if ( !StriCmp(p1, "end") )
+        return ScriptParser::RESULT_SCOPE_END;
+
+    std::vector<int64_t> v;
+    {
+        Stok stok(p2, " \t_\r\n");
+        std::string tmp;
+        while ( stok.GetNext(&tmp) )
+            v.push_back( std::strtoll(tmp.c_str(), NULL, 10) );
+    }
+
+    if ( !StriCmp(p1, "bactid") )
+    {
+        if ( v.size() >= 1 )
+            _o._coopJipBactId = (uint32_t)v[0];
+    }
+    else if ( !StriCmp(p1, "commcount") )
+    {
+        if ( v.size() >= 1 ) // after the units: the host's value, as the ids
+            dword_5A7A80 = (uint32_t)v[0];
+    }
+    else if ( !StriCmp(p1, "robogun") )
+    {
+        if ( v.size() >= 3 )
+            _o._coopJipGuns.push_back( {(uint32_t)v[0], (int)v[1], (uint32_t)v[2]} );
+    }
+    else if ( !StriCmp(p1, "build") )
+    {
+        if ( v.size() >= 6 )
+        {
+            NC_STACK_ypaworld::TConstructInfo b;
+            b.CellID = Common::Point((int)v[0], (int)v[1]);
+            b.BuildID = (uint8_t)v[2];
+            b.Owner = (int)v[3];
+            b.Time = (int)v[4];
+            b.EndTime = (int)v[5];
+            _o._coopJipBuilds.push_back(b);
+        }
     }
     else
         return ScriptParser::RESULT_UNKNOWN;

@@ -186,10 +186,15 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
     int collisionCount = 0;
     float collisionSumRadius = 0.0;
 
-    bool a5 = _mislEmitter->getBACT_inputting();
+    bool a5 = _mislEmitter->IsUserControlled();
 
     if ( !a5 )
         a5 = getBACT_viewer();
+
+    // COOP: the missile of a player on another machine also explodes on our side here (25-11: on the copilot's
+    // screen those of the host went through its unit)
+    if ( !a5 && _netMirror && _world->_isCoop )
+        a5 = (_mislEmitter->_status_flg & BACT_STFLAG_ISVIEW) != 0;
 
     yw_130arg arg130;
     arg130.pos_x = _old_pos.x;
@@ -219,14 +224,32 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
         pCells[1] = arg130.pcell;
     }
 
+    // the units of the sectors on the way and, COOP (08-11), the stations of the sectors next to them: a
+    // station is listed only in the sector of its centre, but its collision spheres (Mykonian: 400 + 100)
+    // reach into the next ones; a shot through that part was never tested and went through it
+    std::vector<NC_STACK_ypabact *> cands;
     for (int i = 0; i < 3; i++)
     {
         if ( i == 0 || pCells[i] != pCells[i - 1] )
         {
             if (pCells[i] == NULL)
                 ypa_log_out("ypamissile_func70__sub0 NULL sector i = %d, 621: %f %f 62D: %f %f \n", i, _position.x, _position.z, _old_pos.x, _old_pos.z);
+            else
+                for ( NC_STACK_ypabact* &bct : pCells[i]->unitsList )
+                    cands.push_back(bct);
+        }
+    }
+    for ( NC_STACK_ypabact *robo : _world->_unitsList )
+    {
+        if ( robo->_bact_type != BACT_TYPES_ROBO || robo->_pSector == pCells[0] || robo->_pSector == pCells[1] || robo->_pSector == pCells[2] )
+            continue;
+        if ( (robo->_position.XZ() - _position.XZ()).length() < 2.0 * World::CVSectorLength )
+            cands.push_back(robo);
+    }
 
-            for ( NC_STACK_ypabact* &bct : pCells[i]->unitsList )
+    {
+        {
+            for ( NC_STACK_ypabact *bct : cands )
             {
                 if ( bct == this || bct == _mislEmitter || bct->_bact_type == BACT_TYPES_MISSLE || bct->_status == BACT_STATUS_DEAD )
                     continue;
@@ -355,7 +378,7 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
 
                                     
 
-                                    int v83 = bct->getBACT_inputting();
+                                    int v83 = bct->IsPlayerUnitForDamage();
 
                                     int v92 = 0;
 
@@ -405,7 +428,9 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                                         arg84.energy = -v92;
                                         arg84.unit = _mislEmitter;
 
-                                        if ( a1->_owner == _owner || !_world->_isNetGame )
+                                        // COOP: a missile copied from another machine does no damage here
+                                        if ( (a1->_owner == _owner || _world->NetHitIsMine(_owner)) && !_netMirror
+                                             && !bct->CoopNoFriendlyFire(_mislEmitter) )
                                             bct->ModifyEnergy(&arg84);
                                     }
 
@@ -489,7 +514,7 @@ void NC_STACK_ypamissile::AI_layer3(update_msg *arg)
 
             if ( !(_mislFlags & FLAG_MISL_IGNOREBUILDS) || _pSector->PurposeType == cellArea::PT_NONE )
             {
-                if ( _world->_userRobo->_owner == _owner || !_world->_isNetGame )
+                if ( _world->NetHitIsMine(_owner) && !_netMirror )
                 {
                     yw_arg129 v25;
 
@@ -591,7 +616,7 @@ void NC_STACK_ypamissile::AI_layer3(update_msg *arg)
 
                     if ( !(_mislFlags & FLAG_MISL_IGNOREBUILDS) || _pSector->PurposeType == cellArea::PT_NONE )
                     {
-                        if ( _world->_userRobo->_owner == _owner || !_world->_isNetGame )
+                        if ( _world->NetHitIsMine(_owner) && !_netMirror )
                         {
                             yw_arg129 v25;
 
@@ -605,7 +630,7 @@ void NC_STACK_ypamissile::AI_layer3(update_msg *arg)
                     }
                 }
 
-                int a4 = _mislEmitter->getBACT_inputting();
+                int a4 = _mislEmitter->IsUserControlled();
 
                 if ( a4 )
                 {
@@ -714,6 +739,7 @@ void NC_STACK_ypamissile::Renew()
 {
     NC_STACK_ypabact::Renew();
 
+    _netMirror = false;
     _mislFlags  = 0;
     _mislDelayTime = 0;
 
@@ -826,7 +852,7 @@ void NC_STACK_ypamissile::Impact()
 
             if ( _world->_isNetGame )
             {
-                if ( _owner != bct->_owner )
+                if ( _owner != bct->_owner && !_world->NetSimulatesOwner(bct->_owner) )
                     v10 = 0;
             }
 
@@ -846,6 +872,14 @@ void NC_STACK_ypamissile::Impact()
         impMsg.dir = _fly_dir;
         impMsg.dir_len = _fly_dir_length;
         impMsg.mass = _mass;
+
+        // COOP: with the same limit (max_impulse) as the push here. Without it the flak threw the copilot's
+        // aircraft up to 6 sectors away, and never the ones of this machine (normal net games: as they were)
+        if ( _world->_isCoop )
+        {
+            impMsg.dir_len = arg83.force;
+            impMsg.mass = arg83.mass;
+        }
 
         _world->NetBroadcastMessage(&impMsg, sizeof(impMsg), true);
     }

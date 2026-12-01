@@ -143,10 +143,17 @@ public:
     bool SetText(int butID, const std::string &field_4, const std::string &field_8);
     bool SetText(int butID, const std::string &field_4);
     int GetIndexByID(int butid);
+    int GetPressedID() const; // COOP: the button held down (0 = none)
+    int TestPressed = 0; // COOP tests (UA_TESTPRESS): drawn as held down
     virtual void SetState(button_66arg *arg);
     Slider * GetSliderData(int butid);
     size_t Refresh(int butid);
     virtual size_t setXYWidth(button_arg76 *arg);
+
+    // COOP: text buttons drawn without their tile background (the picture behind has them)
+    bool TextOnly = false;
+    // COOP menu: the text of the button under the mouse lifts a little and lights up
+    uint8_t HoverR = 255, HoverG = 255, HoverB = 255;
 
     NC_STACK_button() {
         field_d8.reserve(ClickBox::RESERVED);

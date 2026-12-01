@@ -1,9 +1,17 @@
+#include "hdfx.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
 #include <stack>
+#include <set>
+#include <functional>
+#include "fmtlib/core.h"
+#include "fmtlib/printf.h"
+#include "skeleton.h"
+#include "ade.h"
+#include "base.h"
 #include "yw.h"
 #include "ypabact.h"
 #include "yparobo.h"
@@ -561,12 +569,55 @@ void sub_481F94(NC_STACK_ypabact *bact)
 }
 
 
+// Camera of the unit the player looks through (set every frame by its update)
+static TF::TForm3D s_bactCam;
+
+static void ypabact_SetViewerCam(NC_STACK_ypabact *bact)
+{
+    if ( bact->_oflags & BACT_OFLAG_EXTRAVIEW )
+    {
+        s_bactCam.Pos = bact->_position + bact->_rotation.Transpose().Transform(bact->_viewer_position);
+        s_bactCam.SclRot = bact->_viewer_rotation;
+    }
+    else
+    {
+        s_bactCam.Pos = bact->_position;
+        s_bactCam.SclRot = bact->_rotation;
+    }
+
+    GFX::Engine.matrixAspectCorrection(s_bactCam.SclRot, false);
+}
+
 void NC_STACK_ypabact::Update(update_msg *arg)
 {
     if ( _kidRef.IsListType(World::BLIST_CACHE) ) // Do not update units in dead list
         return;
+
+    // COOP: the copilot drives this unit; here it is only a mirror, but its
+    // subordinates are still ours
+    if ( _world->CoopIsRemoteSim(this) )
+    {
+        NetUpdateSelf(arg);
+        CoopLeadKids();
+
+        int cnt = arg->units_count;
+        arg->units_count = 0;
+
+        for ( NC_STACK_ypabact *bnod : Utils::SnapList<NC_STACK_ypabact *>(_kidList) )
+        {
+            bnod->Update(arg);
+            arg->units_count++;
+        }
+
+        arg->units_count = cnt;
+
+        _soundcarrier.Position = _position;
+        _soundcarrier.Vector = _fly_dir * _fly_dir_length;
+        SFXEngine::SFXe.UpdateSoundCarrier(&_soundcarrier);
+        return;
+    }
         
-    static TF::TForm3D bact_cam;
+    TF::TForm3D &bact_cam = s_bactCam;
     TF::Engine.SetViewPoint(&bact_cam);
 
     yw_130arg sect_info;
@@ -607,7 +658,8 @@ void NC_STACK_ypabact::Update(update_msg *arg)
     if ( _pSector->PurposeType == cellArea::PT_GATEOPENED && _bact_type == BACT_TYPES_ROBO && this == roboHost )
         ((NC_STACK_yparobo *)roboHost)->ypabact_func65__sub0();
 
-    if ( !(_status_flg & BACT_STFLAG_DEATH1) && _energy <= 0 && _bact_type != BACT_TYPES_MISSLE )
+    // COOP: the copilot never kills the unit it drives, the station owner does
+    if ( !(_status_flg & BACT_STFLAG_DEATH1) && _energy <= 0 && _bact_type != BACT_TYPES_MISSLE && _coopDrive != COOPDRIVE_LOCAL )
     {
         Die();
 
@@ -629,7 +681,7 @@ void NC_STACK_ypabact::Update(update_msg *arg)
 
     AI_layer1(arg);
 
-    for( NC_STACK_ypamissile *misl : Utils::IterateListCopy<NC_STACK_ypamissile *>(_missiles_list))
+    for( NC_STACK_ypamissile *misl : Utils::SnapList<NC_STACK_ypamissile *>(_missiles_list))
         misl->Update(arg);
 
     sub_481F94(this);
@@ -666,9 +718,13 @@ void NC_STACK_ypabact::Update(update_msg *arg)
      * iteration. So we just needs to get safe copy of list for modify without
      * worry of lists modify.
      **/
-    for ( NC_STACK_ypabact *bnod : _kidList.safe_iter() )
+    for ( NC_STACK_ypabact *bnod : Utils::SnapList<NC_STACK_ypabact *>(_kidList) )
     {
-        bnod->Update(arg);
+        // COOP: the copilot simulates only the unit it drives, not its subordinates
+        if ( _coopDrive == COOPDRIVE_LOCAL && _world->_coopCopilot )
+            bnod->NetUpdate(arg);
+        else
+            bnod->Update(arg);
 
         arg->units_count++;
     }
@@ -689,7 +745,7 @@ void NC_STACK_ypabact::Render(baseRender_msg *arg)
 {
     if ( _current_vp )
     {
-        if ( !(_status_flg & BACT_STFLAG_NORENDER) )
+        if ( !(_status_flg & BACT_STFLAG_NORENDER) && !(_hdFxHide && GFX::Engine.Remaster()) )
         {
             if ( !(_oflags & BACT_OFLAG_VIEWER) || _oflags & BACT_OFLAG_ALWAYSREND )
             {
@@ -717,6 +773,23 @@ void NC_STACK_ypabact::Render(baseRender_msg *arg)
                     bd->vp->Bas->TForm().SclRot = bd->rotate.Transpose();
 
                 bd->vp->Bas->Render(arg, bd->vp);
+
+                // COOP (08-11): the plasma a dead unit leaves (its genesis model, a few thin rays) could
+                // hardly be seen; drawn 4 more times, turned and at other sizes, it is denser and brighter (Remastered only)
+                if ( GFX::Engine.Remaster() && i == 0 && _status == BACT_STATUS_DEAD && (bd->flags & EVPROTO_FLAG_SCALE) && bd->vp->Bas == _vp_genesis )
+                {
+                    // small turns and sizes: the shape of the unit stays, with more rays that shimmer
+                    static const float turn[4] = {0.10f, -0.10f, 0.05f, -0.05f};
+                    static const float size[4] = {0.96f, 1.04f, 0.92f, 1.08f};
+                    const float t = arg->globTime * 0.001f;
+                    for ( int k = 0; k < 4; k++ )
+                    {
+                        const float a = turn[k] + 0.06f * sinf(t * (1.3f + 0.7f * k) + k);
+                        const float s = bd->scale * size[k];
+                        bd->vp->Bas->TForm().SclRot = (mat3x3::RotateY(a) * bd->rotate).Transpose() * mat3x3::Scale( vec3d(s, s, s) );
+                        bd->vp->Bas->Render(arg, bd->vp);
+                    }
+                }
             }
         }
     }
@@ -1133,6 +1206,29 @@ void NC_STACK_ypabact::AI_layer2(update_msg *arg)
             _search_time1 = _clock;
 
             NC_STACK_ypabact *enemy = GetSectorTarget(_cellId);
+
+            // COOP (aggro): a gun drops the bait for whoever is hitting it or its
+            // station, if it has it in range (before, it never let go of its target)
+            float hitThreat = 0.0;
+            if ( NC_STACK_ypabact *hitter = CoopGunThreatTarget(&hitThreat) )
+            {
+                enemy = hitter;
+
+                if ( _secndTtype != BACT_TGT_TYPE_UNIT || _secndT.pbact != hitter )
+                {
+                    ypa_log_out("COOP GUNAGGRO: gun %d (owner %d) -> unit %d (owner %d), threat %.1f\n", (int)_gid, (int)_owner, (int)hitter->_gid, (int)hitter->_owner, hitThreat);
+
+                    _secndT_cmdID = hitter->_commandID;
+
+                    setTarget_msg arg67;
+                    arg67.tgt_type = BACT_TGT_TYPE_UNIT;
+                    arg67.priority = 1;
+                    arg67.tgt.pbact = hitter;
+
+                    SetTarget(&arg67);
+                }
+            }
+
             if ( enemy )
             {
                 if ( enemy->_bact_type != BACT_TYPES_ROBO && IsParentMyRobo() && _host_station == wee && enemy->_commandID != _fe_cmdID && _clock - _fe_time > 45000 )
@@ -1436,36 +1532,52 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
         arg136.isect = false;
         arg136.flags = 0;
 
+        // COOP: better dodging only in coop games (CoopDodgeRays); single player keeps the original
+        bool coopAI = !v82 && CoopBetterAI();
+        bool coopClimb = false;
+        float coopRay = 300.0;
+        float coopSide = 300.0;
+
         ypaworld_arg136 arg136_1;
-        arg136_1.isect = false;
+        arg136_1.isect = 0;
         arg136_1.flags = 0;
 
-        if ( v82 || (_status_flg & BACT_STFLAG_DODGE_RIGHT) || (v80 && v70) )
-        {
-            arg136_1.stPos = _old_pos;
-            arg136_1.vect.x = arg136.vect.x * 0.93969 - arg136.vect.z * 0.34202;
-            arg136_1.vect.y = arg136.vect.y;
-            arg136_1.vect.z = arg136.vect.z * 0.93969 + arg136.vect.x * 0.34202;
-
-            _world->ypaworld_func136(&arg136_1);
-        }
-
         ypaworld_arg136 arg136_2;
-        arg136_2.isect = false;
+        arg136_2.isect = 0;
         arg136_2.flags = 0;
 
-        if ( v82 || (_status_flg & BACT_STFLAG_DODGE_LEFT) || (v80 && v70) )
+        if ( coopAI )
         {
-            arg136_2.stPos = _old_pos;
-            arg136_2.vect.x = arg136.vect.x * 0.93969 + arg136.vect.z * 0.34202;
-            arg136_2.vect.y = arg136.vect.y;
-            arg136_2.vect.z = arg136.vect.z * 0.93969 - arg136.vect.x * 0.34202;
-
-            _world->ypaworld_func136(&arg136_2);
+            coopRay = CoopDodgeRays(arg136, arg136_1, arg136_2, len, v75, v77, coopClimb);
+            coopSide = coopRay * 0.75;
         }
+        else
+        {
 
-        if ( v82 || !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) || (v80 && v70) )
-            _world->ypaworld_func136(&arg136);
+            if ( v82 || (_status_flg & BACT_STFLAG_DODGE_RIGHT) || (v80 && v70) )
+            {
+                arg136_1.stPos = _old_pos;
+                arg136_1.vect.x = arg136.vect.x * 0.93969 - arg136.vect.z * 0.34202;
+                arg136_1.vect.y = arg136.vect.y;
+                arg136_1.vect.z = arg136.vect.z * 0.93969 + arg136.vect.x * 0.34202;
+
+                _world->ypaworld_func136(&arg136_1);
+            }
+
+
+            if ( v82 || (_status_flg & BACT_STFLAG_DODGE_LEFT) || (v80 && v70) )
+            {
+                arg136_2.stPos = _old_pos;
+                arg136_2.vect.x = arg136.vect.x * 0.93969 + arg136.vect.z * 0.34202;
+                arg136_2.vect.y = arg136.vect.y;
+                arg136_2.vect.z = arg136.vect.z * 0.93969 - arg136.vect.x * 0.34202;
+
+                _world->ypaworld_func136(&arg136_2);
+            }
+
+            if ( v82 || !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) || (v80 && v70) )
+                _world->ypaworld_func136(&arg136);
+        }
 
         int v18 = 0;
 
@@ -1474,7 +1586,7 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
 
         if ( arg136.isect )
         {
-            if ( len + v79 > arg136.tVal * 300.0 )
+            if ( len + v79 > arg136.tVal * coopRay )
             {
                 arg88.pos1 = arg136.skel->polygons[arg136.polyID].Normal();
                 v18++;
@@ -1483,7 +1595,7 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
 
         if ( arg136_1.isect )
         {
-            if ( len + v79 > arg136_1.tVal * 300.0 )
+            if ( len + v79 > arg136_1.tVal * coopSide )
             {
                 arg88.pos1 += arg136_1.skel->polygons[arg136_1.polyID].Normal();
                 v18++;
@@ -1492,38 +1604,41 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
 
         if ( arg136_2.isect )
         {
-            if ( len + v79 > arg136_2.tVal * 300.0 )
+            if ( len + v79 > arg136_2.tVal * coopSide )
             {
                 arg88.pos1 += arg136_2.skel->polygons[arg136_2.polyID].Normal();
                 v18++;
             }
         }
 
-        if ( !arg136.isect && !arg136_1.isect && !arg136_2.isect )
+        if ( !coopAI )
         {
-            _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT | BACT_STFLAG_MOVE);
-            _status_flg |= BACT_STFLAG_MOVE;
-        }
-
-        if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
-        {
-
-            if ( arg136_1.isect == 1 && arg136_2.isect == 1 )
+            if ( !arg136.isect && !arg136_1.isect && !arg136_2.isect )
             {
-                if ( arg136_1.tVal >= arg136_2.tVal )
-                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
-                else
-                    _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+                _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT | BACT_STFLAG_MOVE);
+                _status_flg |= BACT_STFLAG_MOVE;
             }
 
-            if ( arg136_1.isect == 1 && !arg136_2.isect )
-                _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+            if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
+            {
 
-            if ( !arg136_1.isect && arg136_2.isect == 1 )
-                _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                if ( arg136_1.isect == 1 && arg136_2.isect == 1 )
+                {
+                    if ( arg136_1.tVal >= arg136_2.tVal )
+                        _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                    else
+                        _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+                }
 
-            if ( !arg136_1.isect && !arg136_2.isect && arg136.isect == 1 )
-                _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                if ( arg136_1.isect == 1 && !arg136_2.isect )
+                    _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+
+                if ( !arg136_1.isect && arg136_2.isect == 1 )
+                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
+
+                if ( !arg136_1.isect && !arg136_2.isect && arg136.isect == 1 )
+                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
+            }
         }
 
         float v21 = _mass * 9.80665;
@@ -1583,6 +1698,9 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
 
         if ( _status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT) )
             _target_dir.y = -0.2;
+
+        if ( coopClimb ) // COOP: boxed in on both sides, climb (negative y = up)
+            _target_dir.y = -0.8;
 
         if ( arg136_3.isect )
         {
@@ -2930,6 +3048,11 @@ void NC_STACK_ypabact::Die()
 {
     if ( _status_flg & BACT_STFLAG_DEATH1 )
         return;
+
+    // COOP: the copilot never kills the unit it drives; the station owner does
+    // and tells it with UAMSG_DEAD
+    if ( _coopDrive == COOPDRIVE_LOCAL && _world->_coopCopilot )
+        return;
     
     int maxy = _world->getYW_mapSizeY();
     int maxx = _world->getYW_mapSizeX();
@@ -3386,6 +3509,9 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
 
         if ( _world->_isNetGame )
         {
+            if ( _world->_coopCopilot ) // COOP: own counter, keep away from the owner's ids
+                wobj->_gid |= 0x00800000;
+
             wobj->_gid |= _owner << 24;
 
             wpnMsg.msgID = UAMSG_NEWWEAPON;
@@ -3413,8 +3539,13 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
             {
                 if ( _oflags & BACT_OFLAG_VIEWER )
                 {
-                    setBACT_viewer(false);
-                    wobj->setBACT_viewer(true);
+                    if ( GFX::Engine.Remaster() && GFX::Engine.HasHudLayer() )
+                        _world->_pipMissile = wobj; // COOP (Remastered): in a small window, the unit keeps the screen
+                    else
+                    {
+                        setBACT_viewer(false);
+                        wobj->setBACT_viewer(true);
+                    }
                 }
             }
         }
@@ -3518,6 +3649,16 @@ void NC_STACK_ypabact::EnergyInteract(update_msg *arg)
     {
         int v16 = _clock - _energy_time;
 
+        // COOP: a unit that was only a mirror (NetUpdateSelf: the clock runs, this does not) comes back with
+        // its whole mirrored time to settle at once. The copilot entering a unit in an enemy sector with
+        // power drained all its energy in the first frame and the station owner killed it (15-11: five units
+        // of one squad in a row, 2 s each); the same on the owner's side when the copilot leaves a unit
+        if ( v16 < 0 || v16 > 5000 )
+        {
+            _energy_time = _clock;
+            return;
+        }
+
         if ( v16 >= 1500 )
         {
             _energy_time = _clock;
@@ -3530,6 +3671,10 @@ void NC_STACK_ypabact::EnergyInteract(update_msg *arg)
             float v14 = v16 / 1000.0;
 
             float denerg = _energy_max * v14 * _pSector->energy_power * arg176.field_4 / 7000.0;
+
+            static const bool testDmg = SDL_getenv("UA_TESTDMG") != NULL; // (see ModifyEnergy)
+            if ( testDmg && _owner != _pSector->owner && denerg >= 1.0 && IsPlayerUnitForDamage() )
+                ypa_log_out("TESTDMG: %x vehicle %d energy %d, sector of owner %d takes %.0f\n", _gid, _vehicleID, _energy, _pSector->owner, denerg);
 
             if ( _owner == _pSector->owner )
                 _energy += denerg;
@@ -3604,6 +3749,7 @@ void NC_STACK_ypabact::ApplyImpulse(bact_arg83 *arg)
     }
 }
 
+extern "C" const char __ImageBase; // (MinGW) start of the exe, for the logs of ModifyEnergy and SetStateInternal
 void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
 {
     if (_world && (_oflags & BACT_OFLAG_VIEWER))
@@ -3615,12 +3761,52 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
     bool isNetGame = false;
     if (_world && _world->_isNetGame)
         isNetGame = true;
+
+    // UA_TESTDMG=1: who takes energy from the units the players drive
+    static const bool testDmg = SDL_getenv("UA_TESTDMG") != NULL;
+    if ( testDmg && isNetGame && arg->energy < 0 && _bact_type != BACT_TYPES_ROBO && IsPlayerUnitForDamage() )
+        ypa_log_out("TESTDMG: %x vehicle %d energy %d, hit %d by %x owner %d vehicle %d, from exe+0x%x, scope %d\n", _gid, _vehicleID, _energy, arg->energy,
+                    arg->unit ? arg->unit->_gid : 0, arg->unit ? arg->unit->_owner : 0, arg->unit ? arg->unit->_vehicleID : 0,
+                    (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase), _world->_coopDriveScope);
+
+    // COOP: the copilot never applies energy; the station owner (or the enemy)
+    // does. It only reports what the unit it drives does.
+    if ( _world && _world->_coopCopilot )
+    {
+        if ( _world->_coopDriveScope > 0 )
+        {
+            uamessage_vhclEnergy vhclEnrgy;
+            vhclEnrgy.msgID = UAMSG_VHCLENERGY;
+            vhclEnrgy.owner = _owner;
+            vhclEnrgy.id = _gid;
+            vhclEnrgy.energy = arg->energy;
+            vhclEnrgy.killer = arg->unit ? arg->unit->_gid : 0;
+            vhclEnrgy.killerOwner = arg->unit ? arg->unit->_owner : 0;
+
+            _world->NetBroadcastMessage(&vhclEnrgy, sizeof(vhclEnrgy), true);
+        }
+        return;
+    }
     
+    // (18-11) who hits a station gun (shield 100: nothing should)
+    if ( _bact_type == BACT_TYPES_GUN && arg->energy < 0 )
+    {
+        NC_STACK_ypagun *g = dynamic_cast<NC_STACK_ypagun *>(this);
+        if ( g && g->IsRoboGun() )
+        {
+            static int logged = 0;
+            if ( logged++ < 40 )
+                ypa_log_out("COOP GUNS: station gun %x energy %d by %x, called from exe+0x%x\n", _gid, arg->energy,
+                            arg->unit ? arg->unit->_gid : 0, (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+        }
+    }
+
     bool friendlyFire = false;
     if (!arg->unit || _owner == arg->unit->_owner)
         friendlyFire = true;
 
-    if ( isNetGame && friendlyFire == false )
+    // COOP campaign: the station machine simulates every station, so it applies all hits
+    if ( isNetGame && friendlyFire == false && !_world->_coopCampaign )
     {
         uamessage_vhclEnergy vhclEnrgy;
         vhclEnrgy.msgID = UAMSG_VHCLENERGY;
@@ -3645,6 +3831,16 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
     {
         _energy += arg->energy;
 
+        if ( _energy > 0 && arg->energy < 0 )
+            CoopRetaliate(arg->unit, -arg->energy); // COOP: only in coop games
+
+        // COOP (HUD): an enemy hit the player station: its gauge flashes (not when it only pays for units)
+        if ( arg->energy < 0 && this == _world->_userRobo && arg->unit && arg->unit->_owner != _owner )
+        {
+            _world->_coopRoboHitTime = _world->_timeStamp;
+            _world->_coopRoboHits++;
+        }
+
         if ( _energy <= 0 )
         {
             if ( arg->unit )
@@ -3654,6 +3850,23 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
 
             _killer = arg->unit;
             _status_flg &= ~BACT_STFLAG_LAND;
+
+            // COOP (26-11): kills that go to a host station (it has no weapon of its own) came with hitches in level
+            // 47: from where (5 lines at most per level)
+            if ( arg->unit && arg->unit->_bact_type == BACT_TYPES_ROBO && _world->_isNetGame )
+            {
+                static int robokillLogs = 0;
+                static uint32_t robokillLevelStamp = 0;
+                if ( _world->_timeStamp < robokillLevelStamp )
+                    robokillLogs = 0;
+                robokillLevelStamp = _world->_timeStamp;
+                if ( robokillLogs < 5 )
+                {
+                    robokillLogs++;
+                    ypa_log_out("COOP ROBOKILL: unit %x (type %d vhcl %d owner %d) killed by station %x with %d, called from exe+0x%x\n", _gid, _bact_type, _vehicleID, _owner,
+                                arg->unit->_gid, arg->energy, (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+                }
+            }
 
             setState_msg v16;
             v16.newStatus = BACT_STATUS_DEAD;
@@ -3890,7 +4103,11 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
 
                         if ( arg->field_one & 1 )
                         {
-                            _energy -= fabs(_fly_dir_length) * 10.0;
+                            {
+                                if ( SDL_getenv("UA_TESTDMG") && IsPlayerUnitForDamage() )
+                                    ypa_log_out("TESTDMG: %x vehicle %d energy %d, crash takes %.0f\n", _gid, _vehicleID, _energy, fabs(_fly_dir_length) * 10.0);
+                                _energy -= fabs(_fly_dir_length) * 10.0;
+                            }
 
                             if ( _energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD) )
                             {
@@ -3979,7 +4196,11 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
 
                         if ( arg->field_one & 1 )
                         {
-                            _energy -= fabs(_fly_dir_length) * 10.0;
+                            {
+                                if ( SDL_getenv("UA_TESTDMG") && IsPlayerUnitForDamage() )
+                                    ypa_log_out("TESTDMG: %x vehicle %d energy %d, crash takes %.0f\n", _gid, _vehicleID, _energy, fabs(_fly_dir_length) * 10.0);
+                                _energy -= fabs(_fly_dir_length) * 10.0;
+                            }
 
                             if ( _energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD) )
                             {
@@ -4074,6 +4295,11 @@ void CollisionWithBact__sub0(NC_STACK_ypabact *bact, NC_STACK_ypabact *a2)
 
     int v3 = (float)a2->_scale_time * 0.2 / (float)v2 * (float)a2->_energy_max;
 
+    if ( bact->_host_station && v3 > bact->_host_station->_energy_max / 20 )
+        log_netlog("COOP: plasma of %x (owner %d, vehicle %d, max %d, left %d ms) absorbed by %x (vehicle %d): %d, station %d/%d\n",
+                   a2->_gid, a2->_owner, a2->_vehicleID, a2->_energy_max, a2->_scale_time, bact->_gid, bact->_vehicleID, v3,
+                   bact->_host_station->_energy, bact->_host_station->_energy_max);
+
     if ( bact->_energy + v3 > bact->_energy_max )
     {
         NC_STACK_yparobo *robo = bact->_host_station;
@@ -4139,7 +4365,7 @@ size_t NC_STACK_ypabact::CollisionWithBact(int arg)
 
     for ( NC_STACK_ypabact* &bnode : _pSector->unitsList )
     {
-        int v53 = bnode->_status == BACT_STATUS_DEAD && (bnode->_vp_extra[0].flags & 1) && (_oflags & BACT_OFLAG_USERINPT) && bnode->_scale_time > 0 ;
+        int v53 = bnode->_status == BACT_STATUS_DEAD && (bnode->_vp_extra[0].flags & 1) && (_oflags & BACT_OFLAG_USERINPT) && bnode->_scale_time > 0 && _bact_type != BACT_TYPES_ROBO; // (COOP: a station that flies has no host station to give the plasma to)
 
         if ( bnode != this && bnode->_bact_type != BACT_TYPES_MISSLE && (!bnode->IsDestroyed() || v53) )
         {
@@ -4205,7 +4431,9 @@ size_t NC_STACK_ypabact::CollisionWithBact(int arg)
 
                             _world->NetBroadcastMessage(&epMsg, sizeof(epMsg), true);
 
-                            if ( bnode->_owner != _owner )
+                            // COOP: not where the dead unit is simulated: with the flag off, its next
+                            // update starts the plasma again, at full value, every frame
+                            if ( bnode->_owner != _owner && !(_world->_isCoop && !_world->_coopCopilot) )
                             {
                                 bnode->_vp_extra[0].flags = 0;
                                 bnode->_vp_extra[0].SetVP((NC_STACK_base::Instance *)NULL);// = NULL;
@@ -4362,7 +4590,19 @@ NC_STACK_ypabact * NC_STACK_ypabact::GetEnemyCandidateInSector(const cellArea &c
         float radivs = (_position - cel_unit->_position).length();
         
         // do not target if distance more than for old selected unit
-        if ( radivs > *radius && !cel_unit->getBACT_viewer() )
+        // COOP: the unit the copilot drives attracts enemies like the player's own
+        bool driven = cel_unit->getBACT_viewer() || cel_unit->_coopDrive == COOPDRIVE_REMOTE;
+
+        if ( driven && CoopBetterAI() )
+        {
+            // COOP (aggro): driven units attract as if they were at half the distance,
+            // but between two driven ones the closer wins (before, the last one in
+            // the list). Damage received weighs more (CoopRetaliate).
+            radivs *= 0.5;
+            if ( radivs > *radius )
+                continue;
+        }
+        else if ( radivs > *radius && !driven )
             continue;
 
         // If own unit is not gun or robo do additional checks for distance
@@ -4815,7 +5055,15 @@ void NC_STACK_ypabact::ypabact_func95(IDVPair *arg)
 // Reset
 void NC_STACK_ypabact::Renew()
 {
+    for ( TCoopThreat &t : _coopThreat )
+        t = TCoopThreat();
+    _coopThreatClock = 0;
+
     _oflags = BACT_OFLAG_EXACTCOLL;
+    _coopDrive = COOPDRIVE_NONE;
+    _coopLastDriver = -1;
+    _coopDriverStamp = 0;
+    _coopDiedWithHost = false;
     _status_flg = 0;
     _host_station = NULL;
     _yls_time = 3000;
@@ -4927,7 +5175,7 @@ void NC_STACK_ypabact::HandBrake(update_msg *arg)
         }
     }
 
-    _fly_dir_length *= 0.8;
+    _fly_dir_length *= FrameDecay(0.8, arg->frameTime);
 }
 
 void NC_STACK_ypabact::ypabact_func98(IDVPair *arg)
@@ -5297,6 +5545,9 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
     float v123 = 0.0;
     float v121 = 0.0;
     vec3d v66;
+    bool coopHitEnemy = false, coopHitAlly = false; // COOP: what this burst reached
+    vec3d coopHitAt; // the part of the enemy that was hit
+    float coopHitR = 0.0, coopHitDist = 0.0;
 
     yw_130arg arg130;
     arg130.pos_x = _position.x;
@@ -5409,13 +5660,13 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
 
                                         if ( v37 > v110 )
                                         {
-                                            if ( sqrt( POW2(v110) + 1000000.0 ) > v111 )
+                                            if ( sqrt( POW2(v110) + 1000000.0 ) > v111 && !CoopShotBlocked(v77, v27) )
                                             {
                                                 if ( !v22 )
                                                 {
                                                     int energ;
 
-                                                    if ( cellUnit->getBACT_inputting() || cellUnit->getBACT_viewer() )
+                                                    if ( cellUnit->IsPlayerUnitForDamage() )
                                                     {
                                                         float v39 = (_gun_power * arg->field_C) * (100.0 - (float)cellUnit->_shield);
                                                         energ = (v39 * 0.004);
@@ -5431,7 +5682,7 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                                                     v86.unit = this;
                                                     v86.energy = -energ;
 
-                                                    if ( energ )
+                                                    if ( energ && !cellUnit->CoopNoFriendlyFire(this) )
                                                         cellUnit->ModifyEnergy(&v86);
                                                 }
 
@@ -5443,6 +5694,17 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                                                     v123 = v111;
 
                                                     v66 = cellUnit->_position;
+                                                }
+
+                                                // COOP: bullets hit everything in line: the nearest enemy, whatever is in front of it
+                                                if ( cellUnit->_owner == _owner )
+                                                    coopHitAlly = true;
+                                                else if ( !coopHitEnemy || coopHitDist > v111 )
+                                                {
+                                                    coopHitEnemy = true;
+                                                    coopHitDist = v111;
+                                                    coopHitAt = v77;
+                                                    coopHitR = v27;
                                                 }
                                             }
                                         }
@@ -5551,6 +5813,7 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                     v69.setFlags = 0;
                     v69.unsetFlags = 0;
 
+                    _world->_hdFxBullet = true;
                     gunFireBact->SetStateInternal(&v69);
 
                     if ( v96 )
@@ -5562,10 +5825,63 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
 
                         gunFireBact->AlignMissileByNormal( v59.skel->polygons[ v59.polyID ].Normal() );
                     }
+                    _world->_hdFxBullet = false;
                 }
             }
         }
     }
+
+    // COOP: what my bullets reach, only for my eyes: no game object and nothing over the network.
+    // (The original draws no impact at all in a network game: a5.)
+    if ( _world->_userUnit == this )
+    {
+        // not slower than ~11 a second: a slow gun (the station's) left the spark blinking
+        int every = std::min(90, (int)_world->GetWeaponsProtos().at(_mgun).shot_time_user);
+        if ( arg->field_10 - _coopGunTime >= every || arg->field_10 < _coopGunTime )
+        {
+            _coopGunTime = arg->field_10;
+
+            if ( coopHitAlly )
+                _world->_coopGunAllyAt = _world->_timeStamp;
+
+            if ( coopHitEnemy )
+            {
+                _world->_coopGunHitAt = _world->_timeStamp;
+                // where the line of fire crosses the enemy, scattered a bit, not always the side facing me
+                vec3d dir = arg->field_0;
+                float dl = dir.length();
+                if ( dl > 0.001 )
+                {
+                    dir = dir * (1.0 / dl);
+                    float along = (coopHitAt - _position).dot(dir);
+                    vec3d nearest = _position + dir * along;
+                    float off = (nearest - coopHitAt).length();
+                    float r = std::max(10.0f, coopHitR);
+                    float in = off < r ? sqrt(r * r - off * off) : 0.0f;
+                    float back = std::min(in + 10.0f, std::max(0.0f, along * 0.9f));
+                    float jx = ((_world->_timeStamp * 37 + _coopGunTime * 13) % 101) / 100.0f - 0.5f;
+                    float jy = ((_world->_timeStamp * 53 + _coopGunTime * 7) % 97) / 96.0f - 0.5f;
+                    vec3d side = _rotation.AxisX() * (jx * r * 0.6f) + _rotation.AxisY() * (jy * r * 0.6f);
+                    HdFx::Spawn(nearest - dir * back + side, 0.0, 3, _world->_timeStamp);
+                }
+            }
+            else if ( !coopHitAlly )
+            {
+                ypaworld_arg136 ray;
+                ray.stPos = _position;
+                ray.vect = arg->field_0 * 1000.0;
+                ray.flags = 0;
+                ray.isect = 0;
+                _world->ypaworld_func149(&ray);
+
+                if ( !ray.isect )
+                    _world->_coopGunMissAt = _world->_timeStamp;
+                else
+                    HdFx::Spawn(ray.isectPos - arg->field_0 * 10.0, 0.0, 4, _world->_timeStamp);
+            }
+        }
+    }
+
     return 1;
 }
 
@@ -5864,7 +6180,7 @@ NC_STACK_ypabact *sb_0x493984__sub1(NC_STACK_ypabact *bact)
     {
         if ( kid_unit->_status != BACT_STATUS_DEAD )
         {
-            int a4 = kid_unit->getBACT_inputting();
+            int a4 = kid_unit->IsUserControlled();
 
             if ( !a4 )
             {
@@ -5975,6 +6291,33 @@ void NC_STACK_ypabact::sub_493480(NC_STACK_ypabact *bact2, int mode)
         ordMsg.msgID = UAMSG_REORDER;
 
         _world->NetBroadcastMessage(&ordMsg, ordMsg.sz, true);
+    }
+}
+
+// COOP: the copilot reorganizes with its copy of the tree, that may be late: a unit ordered under a
+// slave leaves a third level. Nothing in the network knows it: the messages do not find those units
+// and the Update does not carry them. They go up to the commander.
+void NC_STACK_ypabact::CoopFlattenSquads()
+{
+    for ( NC_STACK_ypabact *comm : Utils::SnapList<NC_STACK_ypabact *>(_kidList) )
+    {
+        bool moved = false;
+
+        for ( NC_STACK_ypabact *slave : Utils::SnapList<NC_STACK_ypabact *>(comm->_kidList) )
+        {
+            for ( NC_STACK_ypabact *deep : Utils::SnapList<NC_STACK_ypabact *>(slave->_kidList) )
+            {
+                log_netlog("COOP: unit %x was below the slave %x of %x, moved up\n", deep->_gid, slave->_gid, comm->_gid);
+                comm->AddSubject(deep);
+                deep->_commandID = comm->_commandID;
+                deep->_aggr = comm->_aggr;
+                deep->CopyTargetOf(comm);
+                moved = true;
+            }
+        }
+
+        if ( moved )
+            sub_493480(comm, 4);
     }
 }
 
@@ -6114,7 +6457,7 @@ void NC_STACK_ypabact::ReorganizeGroup(bact_arg109 *arg)
 
     case 6:
     {
-        int a4 = getBACT_inputting();
+        int a4 = IsUserControlled();
 
         if ( !a4 )
         {
@@ -6500,8 +6843,54 @@ void NC_STACK_ypabact::StartDestFX(const World::DestFX &fx)
 
     NC_STACK_ypabact *bah = _world->ypaworld_func146(&arg146);
 
+    if ( bah && SDL_getenv("UA_TESTFXLOG") ) // COOP test: what each death effect is made of
+    {
+        static std::set<int> seen;
+        if ( seen.insert(fx.ModelID).second )
+        {
+            std::function<std::string(NC_STACK_base *, int)> desc = [&](NC_STACK_base *b, int depth) -> std::string
+            {
+                if ( !b || depth > 3 )
+                    return "";
+                std::string s = "[";
+                NC_STACK_skeleton *sk = b->GetSkeleton();
+                if ( sk )
+                    s += fmt::sprintf("pt %d pol %d", sk->getSKEL_pntCount(), sk->getSKEL_polyCount());
+                if ( AdeList *al = b->GetAdeList() )
+                    for (NC_STACK_ade *a : *al)
+                        s += " " + a->ClassName();
+                for (NC_STACK_base *k : b->GetKidList())
+                    s += " " + desc(k, depth + 1);
+                return s + "]";
+            };
+            ypa_log_out("TESTFXLOG vhcl %d from %d: normal %s dead %s\n", fx.ModelID, _vehicleID, desc(bah->_vp_normal, 0).c_str(), desc(bah->_vp_dead, 0).c_str());
+        }
+    }
+
     if ( bah )
     {
+        // COOP (Remastered): the effects made only of particles (no polygons: fire/smoke blobs) are not drawn,
+        // hdfx.cpp draws the new explosion; the debris (with polygons) stays. Only the drawing: the object is
+        // created as always, so the unit ids are the same on both machines whatever their Classic/Remastered
+        auto particlesOnly = [](NC_STACK_base *b)
+        {
+            if ( !b )
+                return false;
+            NC_STACK_skeleton *sk = b->GetSkeleton();
+            if ( sk && sk->getSKEL_polyCount() > 0 )
+                return false;
+            if ( !b->GetKidList().empty() )
+                return false;
+            AdeList *al = b->GetAdeList();
+            if ( !al || al->empty() )
+                return false;
+            for (NC_STACK_ade *a : *al)
+                if ( a->ClassName() != "particle.class" )
+                    return false;
+            return true;
+        };
+        bah->_hdFxHide = particlesOnly(bah->_vp_dead) && particlesOnly(bah->_vp_normal);
+
         _world->ypaworld_func134(bah);
 
         setState_msg v18;
@@ -6531,6 +6920,17 @@ void NC_STACK_ypabact::StartDestFXByType(uint8_t type)
 {
     if ( _world->ypaworld_func145(this) )
     {
+        // COOP (Remastered): the animated explosion on top (only looks; hdfx.cpp)
+        // Owner 0: the blasts a breaking building throws (sub_44FD6C): several each, and again when they land
+        // (megadeth). 08-11: far too wide and late: only a shot-sized one when they appear
+        if ( !_world->_hdFxBullet && _owner == 0 )
+        {
+            if ( type == World::DestFX::FX_DEATH )
+                HdFx::Spawn(_position, 30.0, 2, _world->_timeStamp);
+        }
+        else if ( !_world->_hdFxBullet && (type == World::DestFX::FX_DEATH || type == World::DestFX::FX_MEGADETH) )
+            HdFx::Spawn(_position, _viewer_radius, _bact_type == BACT_TYPES_MISSLE ? 2 : (type == World::DestFX::FX_MEGADETH ? 1 : 0), _world->_timeStamp);
+
         size_t a4 = _world->getYW_destroyFX();
 
         if (a4 > _destroyFX.size())
@@ -6765,6 +7165,37 @@ void ypabact_NetUpdate_VPHACKS(NC_STACK_ypabact *bact, update_msg *upd)
 
 void NC_STACK_ypabact::NetUpdate(update_msg *upd)
 {
+    // COOP: the copilot simulates the unit it drives
+    if ( _world->CoopIsLocalSim(this) )
+    {
+        _world->CoopDriveSimBegin(this);
+        Update(upd);
+        _world->CoopDriveSimEnd(this);
+        return;
+    }
+
+    NetUpdateSelf(upd);
+
+    int units_cnt = upd->units_count;
+
+    upd->units_count = 0;
+
+    for (NC_STACK_ypabact* bct : _kidList.safe_iter())
+    {
+        bct->NetUpdate(upd);
+        upd->units_count++;
+    }
+
+    upd->units_count = units_cnt;
+
+    _soundcarrier.Position = _position;
+    _soundcarrier.Vector = _fly_dir * _fly_dir_length;
+
+    SFXEngine::SFXe.UpdateSoundCarrier(&_soundcarrier);
+}
+
+void NC_STACK_ypabact::NetUpdateSelf(update_msg *upd)
+{
     ypabact_NetUpdate_VPHACKS(this, upd);
 
     yw_130arg arg130;
@@ -6797,10 +7228,33 @@ void NC_STACK_ypabact::NetUpdate(update_msg *upd)
     for ( NC_STACK_ypamissile* misl : Utils::IterateListCopy<NC_STACK_ypamissile *>(_missiles_list) )
     {
         misl->SetLauncherBact(this);
+
+        // COOP: missiles the copilot fired keep doing damage after it leaves the unit
+        bool own = _world->_coopCopilot && !misl->_netMirror;
+        if ( own )
+            _world->_coopDriveScope++;
+
         misl->Update(upd);
+
+        if ( own )
+            _world->_coopDriveScope--;
     }
 
     sub_481F94(this);
+
+    if ( _world->_coopCopilot && _bact_type == BACT_TYPES_ROBO && this == _world->_userRobo && _status == BACT_STATUS_NORMAL )
+        static_cast<NC_STACK_yparobo *>(this)->CoopFollowYaw();
+
+    // COOP: the copilot never runs Update() on the shared station, so the
+    // camera must follow the viewer here too
+    if ( _world->_coopCopilot && (_oflags & BACT_OFLAG_USERINPT) && _bact_type == BACT_TYPES_ROBO )
+        static_cast<NC_STACK_yparobo *>(this)->CoopCopilotViewUpdate(upd);
+
+    if ( _world->_coopCopilot && (_oflags & BACT_OFLAG_VIEWER) )
+    {
+        TF::Engine.SetViewPoint(&s_bactCam);
+        ypabact_SetViewerCam(this);
+    }
 
     _tForm.Pos = _position;
 
@@ -6808,23 +7262,85 @@ void NC_STACK_ypabact::NetUpdate(update_msg *upd)
         _tForm.SclRot = _rotation.Transpose() * mat3x3::Scale(_scale);
     else
         _tForm.SclRot = _rotation.Transpose();
+}
 
-    int units_cnt = upd->units_count;
+bool NC_STACK_ypabact::IsPlayerUnitForDamage() const
+{
+    // BACT_STFLAG_ISVIEW = another machine looks through it (UAMSG_VIEWER). Without
+    // it each player took full damage from the other one's shots, but reduced
+    // damage the other way round.
+    return IsUserControlled() || getBACT_viewer() || (_world->_isCoop && (_status_flg & BACT_STFLAG_ISVIEW));
+}
 
-    upd->units_count = 0;
+bool NC_STACK_ypabact::CoopNoFriendlyFire(const NC_STACK_ypabact *shooter) const
+{
+    // Only what a player fires reaches its own side (as in the original), so the owner is enough. Not the station
+    static const bool testOff = SDL_getenv("UA_TESTFFOFF") != NULL; // UA_TESTFFOFF=1: as before this rule (control of the tests)
+    if ( testOff )
+        return false;
 
-    for (NC_STACK_ypabact* bct : _kidList.safe_iter())
+    return _world->_isCoop && _world->_isNetGame && shooter && shooter != this && shooter->_owner == _owner
+           && _bact_type != BACT_TYPES_ROBO && IsPlayerUnitForDamage();
+}
+
+bool NC_STACK_ypabact::CoopAlive() const
+{
+    return _status != BACT_STATUS_DEAD && _status != BACT_STATUS_CREATE && _status != BACT_STATUS_BEAM
+           && !(_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) && _energy > 0;
+}
+
+// COOP, station owner: what AI_layer1 does for the subordinates of a commander
+// the player drives (follow in formation or attack its target)
+void NC_STACK_ypabact::CoopLeadKids()
+{
+    if ( _clock - _AI_time1 < 250 )
+        return;
+
+    _AI_time1 = _clock;
+
+    if ( _kidList.empty() || !IsParentMyRobo() || _primTtype == BACT_TGT_TYPE_NONE || _primTtype == BACT_TGT_TYPE_DRCT )
+        return;
+
+    vec3d tvec;
+    if ( _primTtype == BACT_TGT_TYPE_UNIT && _primT.pbact )
+        tvec = _primT.pbact->_position - _position;
+    else
+        tvec = _primTpos - _position;
+
+    if ( tvec.length() > 2000.0 )
+        tvec.y = 0;
+
+    bool doFight = tvec.length() < 800.0;
+
+    int unitId = 0;
+    for (NC_STACK_ypabact* &node : _kidList)
     {
-        bct->NetUpdate(upd);
-        upd->units_count++;
+        if ( node->_status != BACT_STATUS_DEAD )
+        {
+            setTarget_msg v36;
+
+            if ( doFight )
+            {
+                v36.tgt_type = _primTtype;
+                v36.priority = 0;
+                v36.tgt.pbact = _primT.pbact;
+                v36.tgt_pos = _primTpos;
+            }
+            else
+            {
+                bact_arg94 v35;
+                v35.field_0 = unitId;
+                GetFormationPosition(&v35);
+
+                v36.tgt_type = BACT_TGT_TYPE_FRMT;
+                v36.priority = 0;
+                v36.tgt_pos = v35.pos1;
+            }
+
+            node->SetTarget(&v36);
+        }
+        unitId++;
     }
-
-    upd->units_count = units_cnt;
-
-    _soundcarrier.Position = _position;
-    _soundcarrier.Vector = _fly_dir * _fly_dir_length;
-
-    SFXEngine::SFXe.UpdateSoundCarrier(&_soundcarrier);
 }
 
 void NC_STACK_ypabact::ypabact_func117(update_msg *upd)
@@ -6861,6 +7377,19 @@ void NC_STACK_ypabact::Release()
 size_t NC_STACK_ypabact::SetStateInternal(setState_msg *arg)
 {
     int result = 0;
+
+    // COOP (18-11): a unit already dead here (the station machine said so) does not come back to life. Guns the
+    // copilot had got the death of turned up IDLE half a second later (DESYNC "extra", bat4 18-11). (CREATE is let
+    // through: the original sets it on purpose on units that die with their station, for the effect, and then DEAD)
+    if ( _world->_isNetGame && _status == BACT_STATUS_DEAD && (_status_flg & BACT_STFLAG_DEATH1) &&
+         (arg->newStatus == BACT_STATUS_NORMAL || arg->newStatus == BACT_STATUS_IDLE) )
+    {
+        static int logged = 0;
+        if ( logged++ < 30 )
+            ypa_log_out("COOP: dead unit %x (type %d owner %d) not set to state %d, called from exe+0x%x\n", _gid, _bact_type, _owner, arg->newStatus,
+                        (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+        return 0;
+    }
 
     if ( arg->newStatus )
         _status = arg->newStatus;
@@ -7263,7 +7792,7 @@ void NC_STACK_ypabact::DeadTimeUpdate(update_msg *arg)
                     if ( _yls_time <= 0 )
                     {
 
-                        if ( _oflags & BACT_OFLAG_USERINPT )
+                        if ( _oflags & BACT_OFLAG_USERINPT || _coopDrive == COOPDRIVE_REMOTE )
                             _status_flg |= BACT_STFLAG_NORENDER;
                         else
                             Release();
@@ -7304,7 +7833,7 @@ void NC_STACK_ypabact::DeadTimeUpdate(update_msg *arg)
         }
         else if ( _yls_time <= 0 )
         {
-            if ( _oflags & BACT_OFLAG_USERINPT )
+            if ( _oflags & BACT_OFLAG_USERINPT || _coopDrive == COOPDRIVE_REMOTE ) // COOP: the copilot still looks at it
                 _status_flg |= BACT_STFLAG_NORENDER;
             else
                 Release();
@@ -7442,6 +7971,17 @@ size_t NC_STACK_ypabact::PathFinder(bact_arg124 *arg)
 
     cellArea *target_pcell = _world->GetSector( World::PositionToSectorID( arg->to ) );
     cellArea *start_pcell = _world->GetSector( World::PositionToSectorID( arg->from ) );
+
+    // COOP (18-11): a point off the map gave a NULL sector and the copilot crashed (bat4 long game, a unit
+    // left by its driver copying its leader's target). No path then
+    if ( !target_pcell || !start_pcell )
+    {
+        static int logged = 0;
+        if ( logged++ < 20 )
+            ypa_log_out("PATH: point off the map, unit %x owner %d from %.0f,%.0f to %.0f,%.0f (target type %d)\n", _gid, _owner,
+                        arg->from.x, arg->from.y, arg->to.x, arg->to.y, (int)_primTtype);
+        return 0;
+    }
 
     if ( target_pcell == start_pcell )
     {
@@ -7929,6 +8469,333 @@ void NC_STACK_ypabact::DeleteAttacker(NC_STACK_ypabact *bact, int tgtType)
 void NC_STACK_ypabact::AddAttacker(NC_STACK_ypabact *bact, int tgtType)
 {
     _attackersList.push_back(TBactAttacker(tgtType, bact));
+}
+
+// COOP: better AI only in coop games; the machine that runs it is the host's
+// (the copilot does not simulate AI). In single player everything stays as in the original.
+bool NC_STACK_ypabact::CoopBetterAI() const
+{
+    return _world && _world->_isNetGame && _world->_isCoop && !_world->_coopCopilot;
+}
+
+bool NC_STACK_ypabact::CoopThreatValid(const TCoopThreat &t) const
+{
+    return t.who && t.gid && t.who->_gid == t.gid && t.who->_owner != _owner &&
+           t.who->_status != BACT_STATUS_DEAD && t.who->_status != BACT_STATUS_CREATE &&
+           t.who->_status != BACT_STATUS_BEAM && !(t.who->_status_flg & BACT_STFLAG_DEATH1);
+}
+
+void NC_STACK_ypabact::CoopThreatDecay()
+{
+    int32_t dt = _clock - _coopThreatClock;
+    if ( dt <= 0 )
+        return;
+    _coopThreatClock = _clock;
+
+    float k = pow(0.5, dt / 3000.0); // half every 3 s
+
+    for ( TCoopThreat &t : _coopThreat )
+    {
+        t.threat *= k;
+        if ( t.threat < 1.0 || !CoopThreatValid(t) )
+            t = TCoopThreat();
+    }
+}
+
+float NC_STACK_ypabact::CoopThreatOf(const NC_STACK_ypabact *who) const
+{
+    for ( const TCoopThreat &t : _coopThreat )
+        if ( t.who == who && CoopThreatValid(t) )
+            return t.threat;
+    return 0.0;
+}
+
+void NC_STACK_ypabact::CoopAddThreat(NC_STACK_ypabact *attacker, float amount)
+{
+    CoopThreatDecay();
+
+    TCoopThreat *slot = NULL;
+    for ( TCoopThreat &t : _coopThreat )
+        if ( t.who == attacker && t.gid == attacker->_gid )
+            slot = &t;
+
+    if ( !slot ) // a free slot or the least threatening one
+    {
+        slot = &_coopThreat[0];
+        for ( TCoopThreat &t : _coopThreat )
+            if ( t.threat < slot->threat )
+                slot = &t;
+
+        *slot = TCoopThreat();
+        slot->who = attacker;
+        slot->gid = attacker->_gid;
+    }
+
+    slot->threat += amount;
+}
+
+// COOP: aggro. When hit by an enemy, the unit and ALL its squad (leader
+// and mates, at half) add threat against the attacker (the shooter, not the
+// missile) and turn on it if they have no unit target or if it threatens 1.5
+// times more than their current target (the one tearing them apart beats the one
+// that only distracts them). They fight back with aggression >= 25 (the player's, >= 50:
+// it is their order), and not when fleeing or driven by a player.
+void NC_STACK_ypabact::CoopRetaliate(NC_STACK_ypabact *attacker, int damage)
+{
+    if ( !CoopBetterAI() || !attacker || attacker == this || attacker->_owner == _owner )
+        return;
+
+    if ( attacker->_status == BACT_STATUS_DEAD || attacker->_status == BACT_STATUS_CREATE ||
+         attacker->_status == BACT_STATUS_BEAM || attacker->_bact_type == BACT_TYPES_MISSLE )
+        return;
+
+    float pct = 100.0 * damage / (_energy_max > 0 ? _energy_max : 1);
+
+    // A station has so much life that every hit stayed at the minimum of 1 and
+    // threat counted hits (a machine gun beat a cannon shot). Against a station
+    // threat goes by damage: 1 point per 50 (a weak hit ~1).
+    if ( _bact_type == BACT_TYPES_ROBO )
+        pct = damage / 50.0;
+
+    if ( pct < 1.0 )
+        pct = 1.0;
+
+    NC_STACK_ypabact *leader = IsParentMyRobo() ? this : _parent;
+
+    std::vector<NC_STACK_ypabact *> squad;
+    squad.push_back(this);
+    if ( leader && leader->_owner == _owner && leader->_bact_type != BACT_TYPES_ROBO )
+    {
+        if ( leader != this )
+            squad.push_back(leader);
+        for ( NC_STACK_ypabact *k : leader->_kidList )
+            if ( k != this )
+                squad.push_back(k);
+    }
+
+    bool playerSide = _world->_userRobo && _owner == _world->_userRobo->_owner;
+
+    for ( NC_STACK_ypabact *b : squad )
+    {
+        if ( !b || b->_owner != _owner )
+            continue;
+
+        b->CoopAddThreat(attacker, (b == this) ? pct : pct * 0.5);
+
+        if ( b->_status != BACT_STATUS_NORMAL && b->_status != BACT_STATUS_IDLE )
+            continue;
+
+        if ( b->_bact_type == BACT_TYPES_ROBO || b->_bact_type == BACT_TYPES_GUN || b->_bact_type == BACT_TYPES_MISSLE )
+            continue;
+
+        if ( (b->_oflags & BACT_OFLAG_USERINPT) || b->_coopDrive != COOPDRIVE_NONE ) // driven by a player
+            continue;
+
+        if ( b->_aggr < (playerSide ? 50 : 25) || (b->_status_flg & BACT_STFLAG_ESCAPE) )
+            continue;
+
+        if ( b->_secndTtype == BACT_TGT_TYPE_UNIT && b->_secndT.pbact )
+        {
+            if ( b->_secndT.pbact == attacker )
+                continue;
+
+            // switch only if this one clearly threatens more (no dancing between two)
+            float cur = b->CoopThreatOf(b->_secndT.pbact);
+            if ( b->CoopThreatOf(attacker) < cur * 1.5 + 10.0 )
+                continue;
+        }
+
+        b->_secndT_cmdID = attacker->_commandID;
+
+        setTarget_msg arg67;
+        arg67.tgt_type = BACT_TGT_TYPE_UNIT;
+        arg67.priority = 1;
+        arg67.tgt.pbact = attacker;
+        b->SetTarget(&arg67);
+    }
+}
+
+// COOP (gun aggro): guns (station guns and flaks) do not go through
+// CoopRetaliate and only dropped their target when it left their arc, so a
+// driven unit kept them busy while the rest wrecked the station. Here:
+// the attacker that threatens the gun or its station most (>= 3, like the station's
+// defence) and that the gun has in range. It keeps the current one if that one
+// is hitting it too and the new one does not threaten 1.5 times more. With no attackers,
+// NULL: business as usual (the bait counts until someone really hits).
+NC_STACK_ypabact *NC_STACK_ypabact::CoopGunThreatTarget(float *pThreat)
+{
+    if ( _bact_type != BACT_TYPES_GUN || !CoopBetterAI() )
+        return NULL;
+
+    NC_STACK_ypabact *host = _host_station;
+    if ( host && (host->_owner != _owner || host->_status == BACT_STATUS_DEAD) )
+        host = NULL;
+
+    NC_STACK_ypabact *best = NULL;
+    float bestThreat = 0.0;
+
+    for ( NC_STACK_ypabact *src : {(NC_STACK_ypabact *)this, host} )
+    {
+        if ( !src )
+            continue;
+
+        src->CoopThreatDecay();
+
+        for ( const TCoopThreat &t : src->_coopThreat )
+        {
+            if ( !src->CoopThreatValid(t) || t.threat < 3.0 || t.threat <= bestThreat )
+                continue;
+
+            if ( !TestTargetSector(t.who) )
+                continue;
+
+            best = t.who;
+            bestThreat = t.threat;
+        }
+    }
+
+    if ( !best )
+        return NULL;
+
+    if ( pThreat )
+        *pThreat = bestThreat;
+
+    if ( _secndTtype == BACT_TGT_TYPE_UNIT && _secndT.pbact && _secndT.pbact != best )
+    {
+        NC_STACK_ypabact *cur = _secndT.pbact;
+        float curThreat = CoopThreatOf(cur);
+        if ( host && host->CoopThreatOf(cur) > curThreat )
+            curThreat = host->CoopThreatOf(cur);
+
+        if ( curThreat >= 3.0 && bestThreat < curThreat * 1.5 && TestTargetSector(cur) )
+            return cur;
+    }
+
+    return best;
+}
+
+// COOP: the machine gun hit through buildings (it only checked whether the unit
+// was on the line of fire). In coop games, a ray against the scenery:
+// if it hits before reaching the unit, no damage. For everyone (enemies and players).
+bool NC_STACK_ypabact::CoopShotBlocked(const vec3d &tgtPos, float tgtRadius) const
+{
+    if ( !_world || !_world->_isNetGame || !_world->_isCoop )
+        return false;
+
+    ypaworld_arg136 ray;
+    ray.stPos = _old_pos;
+    ray.vect = tgtPos - _old_pos;
+    ray.flags = 0;
+    ray.isect = 0;
+
+    float dist = ray.vect.length();
+    if ( dist < 1.0 )
+        return false;
+
+    _world->ypaworld_func136(&ray);
+
+    return ray.isect && ray.tVal * dist < dist - tgtRadius;
+}
+
+// COOP: dodge rays of planes and helicopters. The original always looked
+// 300 u ahead (little at high speed) and the side rays (+-20) only when already
+// dodging. Here: ray = what it covers in ~0.65 s (300..1200, not past the
+// target), side rays always at +-40, and if both sides are blocked, climb.
+// fwd comes with stPos and vect (300 u in the direction of travel). Returns the
+// length of the front ray (the side ones are 0.75 of it).
+float NC_STACK_ypabact::CoopDodgeRays(ypaworld_arg136 &fwd, ypaworld_arg136 &r1, ypaworld_arg136 &r2,
+                                      float moved, float frameSec, float targetDist, bool &climb)
+{
+    float len = (frameSec > 0.0) ? moved / frameSec * 0.65 : 0.0;
+
+    if ( len > 1200.0 )
+        len = 1200.0;
+    if ( len > targetDist + _radius ) // what is behind the target does not get in the way
+        len = targetDist + _radius;
+    if ( len < 300.0 )
+        len = 300.0;
+
+    vec3d dir = fwd.vect * (len / 300.0);
+    fwd.vect = dir;
+    fwd.isect = 0;
+    fwd.flags = 0;
+
+    const float c = 0.76604; // cos 40
+    const float s = 0.64279; // sin 40
+
+    r1.stPos = fwd.stPos;
+    r1.flags = 0;
+    r1.isect = 0;
+    r1.vect = vec3d(dir.x * c - dir.z * s, dir.y, dir.z * c + dir.x * s) * 0.75;
+
+    r2.stPos = fwd.stPos;
+    r2.flags = 0;
+    r2.isect = 0;
+    r2.vect = vec3d(dir.x * c + dir.z * s, dir.y, dir.z * c - dir.x * s) * 0.75;
+
+    _world->ypaworld_func136(&fwd);
+    _world->ypaworld_func136(&r1);
+    _world->ypaworld_func136(&r2);
+
+    climb = false;
+
+    // 28-11: stuck against a building or a mountain (target far, and less than 150 from where it was 4 s ago): once per time, in the log
+    float speed = (frameSec > 0.0) ? moved / frameSec : 0.0;
+    if ( _coopStuckSec == 0.0 || (_position - _coopStuckAt).length() > 150.0 || targetDist < 800.0 )
+    {
+        if ( _coopStuckLogged )
+            log_netlog("COOP STUCK: %x free after %.1f s\n", _gid, _coopStuckSec);
+        _coopStuckAt = _position;
+        _coopStuckSec = frameSec > 0.0 ? frameSec : 0.001;
+        _coopStuckLogged = false;
+    }
+    else
+    {
+        _coopStuckSec += frameSec;
+        static int stuckLogs = 0;
+        if ( _coopStuckSec > 4.0 && !_coopStuckLogged && stuckLogs < 200 )
+        {
+            _coopStuckLogged = true;
+            stuckLogs++;
+            log_netlog("COOP STUCK: %x (owner %d, vehicle %d) at %d,%d,%d, speed %.0f, ahead %.0f, sides %.0f %.0f, dodge %s%s at %ds\n",
+                       _gid, _owner, _vehicleID, (int)_position.x, (int)_position.y, (int)_position.z, speed, fwd.isect ? fwd.tVal * len : -1.0,
+                       r1.isect ? r1.tVal * len * 0.75 : -1.0, r2.isect ? r2.tVal * len * 0.75 : -1.0,
+                       (_status_flg & BACT_STFLAG_DODGE_LEFT) ? "L" : "", (_status_flg & BACT_STFLAG_DODGE_RIGHT) ? "R" : "",
+                       _world->_timeStamp / 1000);
+        }
+    }
+
+    if ( !fwd.isect )
+    {
+        _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+        _status_flg |= BACT_STFLAG_MOVE;
+    }
+    else if ( r1.isect && r2.isect )
+    {
+        // boxed in on both sides: climb, and turn towards the side that is more open (as the original;
+        // 28-11: it only climbed and went on straight, and a heavy plane -Warhammer- stuck to the wall)
+        climb = true;
+        static const bool oldWay = SDL_getenv("UA_TESTOLDDODGE") != NULL; // (tests: as before the 28-11)
+        if ( oldWay )
+            _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+        else if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
+        {
+            if ( r1.tVal >= r2.tVal )
+                _status_flg |= BACT_STFLAG_DODGE_LEFT;
+            else
+                _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+        }
+    }
+    else if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
+    {
+        // turn towards the free side (same direction as the original)
+        if ( r1.isect )
+            _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+        else
+            _status_flg |= BACT_STFLAG_DODGE_LEFT;
+    }
+
+    return len;
 }
 
 bool NC_STACK_ypabact::IsParentMyRobo() const

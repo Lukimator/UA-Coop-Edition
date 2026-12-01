@@ -529,7 +529,10 @@ void NC_STACK_button::button_func70__sub1(button_str2 *sbt, CmdStream *pbuf)
 
     FontUA::set_center_xpos(pbuf, sbt->xpos + x - (screen_width / 2));
 
-    FontUA::set_center_ypos(pbuf, sbt->ypos + y - (screen_height / 2));
+    // COOP main menu: pressed = lighter text, pushed in 1 px
+    bool pressedText = TextOnly && ((sbt->flags & FLAG_PRESSED) || sbt->button_id == TestPressed) && !(sbt->flags & FLAG_DISABLED);
+
+    FontUA::set_center_ypos(pbuf, sbt->ypos + (pressedText ? 1 : 0) + y - (screen_height / 2));
 
     int tmp = sbt->width;
 
@@ -537,22 +540,28 @@ void NC_STACK_button::button_func70__sub1(button_str2 *sbt, CmdStream *pbuf)
     {
         if ( sbt->flags & FLAG_BORDER )
         {
-            FontUA::store_u8(pbuf, field_19c); //Padding gfx
+            if ( TextOnly )
+                FontUA::add_xpos(pbuf, v7->map[field_19c].w);
+            else
+                FontUA::store_u8(pbuf, field_19c); //Padding gfx
             tmp += -v7->map[field_19c].w - v7->map[field_19D].w;
         }
     }
 
     FontUA::copy_position(pbuf);
 
-    FontUA::op17(pbuf, tmp);
-
-    FontUA::store_u8(pbuf, field_19E); //Padding gfx
-
-    if ( sbt->button_type != TYPE_CAPTION )
+    if ( !TextOnly )
     {
-        if ( sbt->flags & FLAG_BORDER )
+        FontUA::op17(pbuf, tmp);
+
+        FontUA::store_u8(pbuf, field_19E); //Padding gfx
+
+        if ( sbt->button_type != TYPE_CAPTION )
         {
-            FontUA::store_u8(pbuf, field_19D); //Padding gfx
+            if ( sbt->flags & FLAG_BORDER )
+            {
+                FontUA::store_u8(pbuf, field_19D); //Padding gfx
+            }
         }
     }
 
@@ -587,7 +596,10 @@ void NC_STACK_button::button_func70__sub1(button_str2 *sbt, CmdStream *pbuf)
         v17 |= 1;
     }
 
-    FontUA::set_txtColor(pbuf, sbt->txt_r, sbt->txt_g, sbt->txt_b);
+    if ( pressedText )
+        FontUA::set_txtColor(pbuf, HoverR, HoverG, HoverB);
+    else
+        FontUA::set_txtColor(pbuf, sbt->txt_r, sbt->txt_g, sbt->txt_b);
 
     FontUA::add_txt(pbuf, tmp, v17, v18);
 }
@@ -734,6 +746,9 @@ size_t NC_STACK_button::Draw()
     {
         for (WidgetArr::iterator it = field_d8.begin(); it != field_d8.end(); it++)
         {
+            if ( TextOnly && (it->flags & FLAG_DISABLED) )
+                continue; // COOP menu: no picture for it (the language button with one language)
+
             if ( it->flags & FLAG_DRAW )
             {
                 if ( it->flags & FLAG_TEXT )
@@ -744,7 +759,9 @@ size_t NC_STACK_button::Draw()
         }
         FontUA::set_end(&button_tmpbuf);
 
+        GFX::Engine.HdTextTitle = TextOnly;
         GFX::Engine.ProcessDrawSeq(button_tmpbuf);
+        GFX::Engine.HdTextTitle = false;
     }
 
     return 1;
@@ -786,6 +803,18 @@ bool NC_STACK_button::SetText(int butID, const std::string &field_4)
     }
 
     return false;
+}
+
+int NC_STACK_button::GetPressedID() const
+{
+    if ( TestPressed )
+        return TestPressed;
+    for (const button_str2 &b : field_d8)
+    {
+        if ( (b.flags & FLAG_PRESSED) && !(b.flags & FLAG_DISABLED) )
+            return b.button_id;
+    }
+    return 0;
 }
 
 int NC_STACK_button::GetIndexByID(int butid)

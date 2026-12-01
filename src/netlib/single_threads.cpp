@@ -1,4 +1,6 @@
 #include "zndNet.h"
+#include "../log.h"
+#include "../netdiag.h"
 
 namespace ZNDNet
 {
@@ -29,6 +31,8 @@ int ZNDSingle::_RecvThread(void *data)
             {
                 for(int i = 0; i < numrecv; i++)
                 {
+                    NetDiag::C.bytesIn += inpkt[i]->len;
+                    NetDiag::C.pktsIn++;
                     InRawPkt *pkt = new InRawPkt(inpkt[i]);
                     _this->Recv_PushInRaw(pkt);
                 }
@@ -103,6 +107,7 @@ int ZNDSingle::_SendThread(void *data)
                         {
                             sendedBytes += pkt.len;
                             SDLNet_UDP_Send(_this->sock, -1, &pkt);
+                            NetDiag::C.bytesOut += pkt.len; NetDiag::C.pktsOut++;
                         }
 
                         if ( SDL_LockMutex(_this->sendPktListMutex) == 0 )
@@ -132,6 +137,7 @@ int ZNDSingle::_SendThread(void *data)
                             {
                                 sendedBytes += pkt.len;
                                 SDLNet_UDP_Send(_this->sock, -1, &pkt);
+                            NetDiag::C.bytesOut += pkt.len; NetDiag::C.pktsOut++;
 
                                 if (res == 1) //All data send
                                 {
@@ -145,7 +151,7 @@ int ZNDSingle::_SendThread(void *data)
                                     {
                                         if (dta->tr_cnt)
                                         {
-                                            dta->timeout = TIMEOUT_GARANT + _this->ttime.GetTicks();
+                                            dta->sentAt = _this->ttime.GetTicks(); dta->timeout = dta->sentAt + dta->ConfirmWait();
 
                                             if ( SDL_LockMutex(_this->confirmQueueMutex) == 0 )
                                             {
@@ -154,7 +160,11 @@ int ZNDSingle::_SendThread(void *data)
                                             }
                                         }
                                         else
+                                        {
+                                            log_netlog("NETDBG: seq %u (%d bytes) GIVEN UP: not acknowledged after all the attempts\n", dta->addr.seq, (int)dta->pdata->size());
+                                            NetDiag::C.lostPkts++;
                                             delete dta;
+                                        }
                                     }
                                     else
                                         delete dta;
@@ -226,6 +236,8 @@ int ZNDSingle::_UpdateThread(void *data)
                 Pkt * pkt = _this->Recv_PreparePacket(ipkt);
                 if (pkt)
                 {
+                    if (pkt->user) // COOP: anything from the copilot says it is alive, not only its answer to the ping
+                        pkt->user->pongTime = _this->ttime.GetTicks();
 
                     if (pkt->flags & PKT_FLAG_SYSTEM)
                         _this->ProcessSystemPkt(pkt);
@@ -234,7 +246,11 @@ int ZNDSingle::_UpdateThread(void *data)
                         if (pkt->flags & PKT_FLAG_GARANT)
                             _this->SendDelivered(pkt->seqid, pkt->addr);
 
-                        _this->ProcessRegularPkt(pkt);
+                        _this->DbgCheckOrder(pkt->addr, pkt->seqid);
+
+                        // COOP: a resent copy of a packet the game already has (lost DELIVERED)
+                        if ( !(pkt->flags & PKT_FLAG_GARANT) || !_this->AlreadyDelivered(pkt->addr, pkt->seqid) )
+                            _this->ProcessRegularPkt(pkt);
                     }
 
                     delete pkt;

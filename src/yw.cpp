@@ -2,6 +2,7 @@
 #include <string.h>
 #include <math.h>
 #include <string>
+#include <functional>
 #include "includes.h"
 #include "yw.h"
 
@@ -12,12 +13,16 @@
 #include "font.h"
 #include "yparobo.h"
 #include "windp.h"
+#include "netupnp.h"
 #include "yw_net.h"
 #include "gui/uacommon.h"
 #include "gui/uamsgbox.h"
 #include "env.h"
 #include "system/inivals.h"
 #include "locale/locale.h"
+
+void yw_testTakeGems(NC_STACK_ypaworld *yw); // tests (yw_game.cpp)
+
 
 extern yw_infolog info_log;
 
@@ -36,6 +41,55 @@ int dword_5A50B6_h;
 
 int scaledFontHeight;
 int bottomButtonsY;
+
+// COOP: the explanation of a submenu in three justified lines (the last one is not), as wide as the menu
+// or a bit more if it does not fit. '\x01' at the start of a line = justified (GFXEngine::DrawTextEntry)
+static std::array<std::string, 3> MenuHeaderLines(const std::string &txt, int menuWidth, int maxWidth, int *width)
+{
+    std::vector<std::string> words;
+    std::string word;
+    for (size_t i = 0; i <= txt.size(); i++)
+    {
+        if ( i == txt.size() || txt[i] == ' ' || txt[i] == '\n' )
+        {
+            if ( !word.empty() )
+                words.push_back(word);
+            word.clear();
+        }
+        else
+            word += txt[i];
+    }
+
+    std::array<std::string, 3> out;
+    for (*width = menuWidth; ; *width += 4)
+    {
+        out.fill(std::string());
+        size_t line = 0;
+        for (const std::string &w : words)
+        {
+            std::string test = out[line].empty() ? w : out[line] + " " + w;
+            if ( GFX::Engine.MenuTextWidth(test) > *width && !out[line].empty() )
+            {
+                line++;
+                if ( line >= out.size() )
+                    break;
+                test = w;
+            }
+            out[line] = test;
+        }
+        if ( line < out.size() || *width >= maxWidth )
+        {
+            if ( line >= out.size() ) // it does not fit: the original three lines would be cut as well
+                return out;
+            for (size_t i = 0; i < line; i++)
+                out[i] = "\x01" + out[i];
+            for (std::string &s : out)
+                if ( s.empty() )
+                    s = " ";
+            return out;
+        }
+    }
+}
 int button1LineWidth;
 int bottomSecondBtnPosX;
 int bottomThirdBtnPosX;
@@ -301,6 +355,45 @@ void sub_445230(NC_STACK_ypaworld *yw)
 
         yw->_viewerRotation = yw->_viewerBact->_rotation;
     }
+
+    // Tests (UA_TESTLOOKMARK=1, coop): the camera looks at the units the other players are in (their marks in 3D)
+    static const bool lookMark = SDL_getenv("UA_TESTLOOKMARK") != NULL;
+    if ( lookMark && yw->_isCoop && yw->_isNetGame && yw->_userRobo )
+    {
+        vec3d sum(0.0, 0.0, 0.0);
+        int n = 0;
+        auto check = [&](NC_STACK_ypabact *b)
+        {
+            if ( (b->_status_flg & BACT_STFLAG_ISVIEW) && b != yw->_userUnit && b->_status != BACT_STATUS_DEAD
+                 && b->_owner == yw->_userRobo->_owner )
+            {
+                sum += b->_position;
+                n++;
+            }
+        };
+        for ( NC_STACK_ypabact *station : yw->_unitsList )
+        {
+            check(station);
+            for ( NC_STACK_ypabact *comm : station->_kidList )
+            {
+                check(comm);
+                for ( NC_STACK_ypabact *unit : comm->_kidList )
+                    check(unit);
+            }
+        }
+        if ( n )
+        {
+            vec3d f = sum * (1.0 / n) - yw->_viewerPosition;
+            if ( f.normalise() > 1.0 && (f.x * f.x + f.z * f.z) > 0.0001 )
+            {
+                // y grows downwards: right = down x forward, down = forward x right
+                vec3d r(f.z, 0.0, -f.x);
+                r.normalise();
+                vec3d d(f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x);
+                yw->_viewerRotation = mat3x3(r.x, r.y, r.z, d.x, d.y, d.z, f.x, f.y, f.z);
+            }
+        }
+    }
 }
 
 size_t NC_STACK_ypaworld::Process(base_64arg *arg)
@@ -395,7 +488,7 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
         _updateMessage.frameTime = arg->DTime;
         _updateMessage.units_count = 0;
         _updateMessage.inpt = arg->field_8;
-        _FPS = 1024 / arg->DTime;
+        _FPS = 1024 / std::max(1, (int)arg->DTime); // COOP: over 1000 fps the period can be 0
         _profileVals[PFID_FPS] = _FPS;
 
         HistoryEventAdd(World::History::Frame(_timeStamp));
@@ -472,17 +565,61 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                     ((NC_STACK_yparobo *)_userRobo)->HandleUserCommands(&_updateMessage);
             }
 
+            if ( _isNetGame )
+                CoopDriveFrame(); // COOP: who simulates the unit the copilot drives
+
+            // COOP (26-11, hitches of 0.4-1.9 s in level 47 when a kill went to the station): the slowest station
+            // (each one updates its units) is told in COOP SLOW PARTS
+            uint32_t slowRoboT = 0, slowRoboID = 0;
             for ( NC_STACK_ypabact *unit : _unitsList.safe_iter() )
             {
-                if (_isNetGame && unit != _userRobo && unit->_bact_type == BACT_TYPES_ROBO)
+                const uint32_t ut0 = profiler_begin();
+                const uint32_t uid = unit->_gid;
+                if (_isNetGame && !IsLocalAuthority(unit) && unit->_bact_type == BACT_TYPES_ROBO)
                     unit->NetUpdate(&_updateMessage);
                 else
                     unit->Update(&_updateMessage);
+                // UA_TESTSLOWUNIT=<ms>: once, at 20 s, the update of the player's station takes that long (COOP SLOW PARTS)
+                static int testSlowUnit = SDL_getenv("UA_TESTSLOWUNIT") ? atoi(SDL_getenv("UA_TESTSLOWUNIT")) : 0;
+                if ( testSlowUnit > 0 && unit == _userRobo && _timeStamp > 20000 )
+                {
+                    SDL_Delay(testSlowUnit);
+                    testSlowUnit = 0;
+                }
+                const uint32_t ut = profiler_end(ut0);
+                if ( ut > slowRoboT )
+                {
+                    slowRoboT = ut;
+                    slowRoboID = uid;
+                }
 
                 _updateMessage.units_count++;
             }
+            _coopSlowRoboT = slowRoboT;
+            _coopSlowRoboID = slowRoboID;
 
             _profileVals[PFID_UPDATETIME] = profiler_end(v37);
+
+            // COOP campaign: the station machine ended the level (copilot), or the
+            // copilots confirmed it / did not answer in 3 s (station machine; one that left the
+            // session meanwhile is not waited for)
+            if ( _coopEndState && _levelInfo.State != TLevelInfo::STATE_COMPLETED && _levelInfo.State != TLevelInfo::STATE_ABORTED &&
+                 (_coopCopilot || _coopEndAcked || CoopEndAllAcked() || _timeStamp - _coopEndTime > 3000) )
+            {
+                if ( _coopCopilot && SDL_getenv("UA_TESTGEMS") )
+                    yw_testTakeGems(this);
+                _levelInfo.State = _coopEndState;
+                _levelInfo.GateCompleteID = _coopEndGate;
+                _coopEndState = 0;
+
+                // Copilot: the debriefing replays the station's history, not its own
+                if ( _coopCopilot && _coopHistoryDone )
+                {
+                    _history.Clear();
+                    _history.Write(_coopHistoryIn);
+                    _historyLastIsTimeStamp = false;
+                }
+            }
 
             sub_445230(this);
 
@@ -571,6 +708,20 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
             _profileVals[PFID_FRAMETIME] = profiler_end(v92);
             _profileVals[PFID_POLYGONS] = _polysDraw;
 
+            // COOP: where the time of a slow frame went (0.1 ms units of the profiler)
+            if ( _profileVals[PFID_FRAMETIME] > 800 )
+            {
+                static uint32_t lastPartsLog = 0;
+                const uint32_t nowMs = SDL_GetTicks();
+                if ( nowMs - lastPartsLog > 1000 )
+                {
+                    lastPartsLog = nowMs;
+                    ypa_log_out("COOP SLOW PARTS: frame %d ms = units %d (slowest station %x: %d), render %d, gui %d, net %d, view mask %d (ms)\n",
+                                _profileVals[PFID_FRAMETIME] / 10, _profileVals[PFID_UPDATETIME] / 10, _coopSlowRoboID, _coopSlowRoboT / 10,
+                                _profileVals[PFID_RENDERTIME] / 10, _profileVals[PFID_GUITIME] / 10, _profileVals[PFID_NETTIME] / 10, _profileVals[PFID_MARKTIME] / 10);
+                }
+            }
+
             ProfileCalcValues();
 
             if ( !_doNotRender )
@@ -623,7 +774,8 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
 
 void sub_47C1EC(NC_STACK_ypaworld *yw, TMapGem *gemProt, int *a3, int *a4)
 {
-    switch ( yw->_GameShell->netPlayerOwner )
+    // COOP: the copilot plays for the shared station, not for its network identity
+    switch ( yw->_coopCopilot && yw->_userRobo ? yw->_userRobo->_owner : yw->_GameShell->netPlayerOwner )
     {
     case 1:
         *a3 = gemProt->NwVprotoNum1;
@@ -668,13 +820,13 @@ void sub_47C29C(NC_STACK_ypaworld *yw, cellArea *cell, int a3)
     if ( a3a )
     {
         yw->_vhclProtos[a3a].disable_enable_bitmask = 0;
-        yw->_vhclProtos[a3a].disable_enable_bitmask |= 1 << yw->_GameShell->netPlayerOwner;
+        yw->_vhclProtos[a3a].disable_enable_bitmask |= 1 << (yw->_coopCopilot && yw->_userRobo ? yw->_userRobo->_owner : yw->_GameShell->netPlayerOwner);
     }
 
     if ( a4 )
     {
         yw->_buildProtos[a4].EnableMask = 0;
-        yw->_buildProtos[a4].EnableMask |= 1 << yw->_GameShell->netPlayerOwner;
+        yw->_buildProtos[a4].EnableMask |= 1 << (yw->_coopCopilot && yw->_userRobo ? yw->_userRobo->_owner : yw->_GameShell->netPlayerOwner);
     }
 
     yw_arg159 v14;
@@ -786,6 +938,11 @@ void NC_STACK_ypaworld::yw_ActivateWunderstein(cellArea *cell, int gemid)
     ypaworld_func159(&arg159);
 
     cell->PurposeType = cellArea::PT_TECHDEACTIVE;
+
+    ypa_log_out("TECH: upgrade %d at %d,%d (type %d): vhcl %d weapon %d bld %d -> weapon energy %d, vhcl shield %d\n", gemid,
+                cell->CellId.x, cell->CellId.y, gem.Type, _upgradeVehicleId, _upgradeWeaponId, _upgradeBuildId,
+                (_upgradeWeaponId > 0 && _upgradeWeaponId < (int)_weaponProtos.size()) ? _weaponProtos[_upgradeWeaponId].energy : -1,
+                (_upgradeVehicleId > 0 && _upgradeVehicleId < (int)_vhclProtos.size()) ? _vhclProtos[_upgradeVehicleId].shield : -1);
 }
 
 void sub_44FD6C(NC_STACK_ypaworld *yw, const cellArea &cell, int bldX, int bldY)
@@ -961,7 +1118,7 @@ void NC_STACK_ypaworld::ypaworld_func129(yw_arg129 *arg)
             {
                 if ( _userRobo && _userRobo->_owner == cell.owner )
                 {
-                    if ( _isNetGame )
+                    if ( NetRules() )
                         sub_47C29C(this, &cell, cell.PurposeIndex);
                     else
                         yw_ActivateWunderstein(&cell, cell.PurposeIndex);                  
@@ -971,7 +1128,7 @@ void NC_STACK_ypaworld::ypaworld_func129(yw_arg129 *arg)
             }
             else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE )
             {
-                if ( _isNetGame )
+                if ( NetRules() )
                 {
                     int v27 = 0;
 
@@ -1269,36 +1426,34 @@ size_t NC_STACK_ypaworld::ypaworld_func145(NC_STACK_ypabact *bact)
             return 1;
     }
 
-    for ( NC_STACK_ypabact* &station : _unitsList ) //Robos
+    // COOP: the units with the viewer flag (one or two: who is being driven) are gathered once per frame
+    // instead of walking all the units for every unit that asks (O(n²): with 500 units it was most of the AI time)
+    if ( _viewCellsFrame != _framesElapsed )
     {
-        if ( station->_status_flg & BACT_STFLAG_ISVIEW )
+        _viewCellsFrame = _framesElapsed;
+        _viewCells.clear();
+        for ( NC_STACK_ypabact* &station : _unitsList ) //Robos
         {
-            Common::Point dist = station->_cellId.AbsDistance( bact->_cellId );
-            if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
-                return 1;
-        }
+            if ( station->_status_flg & BACT_STFLAG_ISVIEW )
+                _viewCells.push_back(station->_cellId);
 
-        
-        for ( NC_STACK_ypabact* &comm : station->_kidList ) // Squad comms
-        {
-            if ( comm->_status_flg & BACT_STFLAG_ISVIEW )
+            for ( NC_STACK_ypabact* &comm : station->_kidList ) // Squad comms
             {
-                Common::Point dist = comm->_cellId.AbsDistance( bact->_cellId );
-                if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
-                    return 1;
-            }
+                if ( comm->_status_flg & BACT_STFLAG_ISVIEW )
+                    _viewCells.push_back(comm->_cellId);
 
-
-            for ( NC_STACK_ypabact* &unit : comm->_kidList ) // Squad units
-            {
-                if ( unit->_status_flg & BACT_STFLAG_ISVIEW )
-                {
-                    Common::Point dist = unit->_cellId.AbsDistance( bact->_cellId );
-                    if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
-                        return 1;
-                }
+                for ( NC_STACK_ypabact* &unit : comm->_kidList ) // Squad units
+                    if ( unit->_status_flg & BACT_STFLAG_ISVIEW )
+                        _viewCells.push_back(unit->_cellId);
             }
         }
+    }
+
+    for ( const Common::Point &c : _viewCells )
+    {
+        Common::Point dist = c.AbsDistance( bact->_cellId );
+        if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
+            return 1;
     }
 
     return 0;
@@ -1625,8 +1780,12 @@ NC_STACK_ypamissile * NC_STACK_ypaworld::ypaworld_func147(ypaworld_arg146 *arg)
 
 size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
 {
-    if (  !arg->field_C 
-       && !_allowMultiBuildLevel 
+    // A build that comes from the network is the sender's: its own building may
+    // still be going on here (this machine started it a bit later), and my own
+    // unit in that sector is no reason to skip it (the copilot lost buildings)
+    if (  !arg->field_C
+       && !arg->fromNet
+       && !_allowMultiBuildLevel
        && IsAnyBuildingProcess(arg->owner))
             return false;
         
@@ -1637,7 +1796,8 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
     for ( NC_STACK_ypabact* &node : cell.unitsList )
     {
         
-        if ( _userUnit == node || node->_bact_type == BACT_TYPES_ROBO)
+        // COOP: the unit the copilot drives counts as a player's too
+        if ( _userUnit == node || node->_bact_type == BACT_TYPES_ROBO || CoopIsRemoteSim(node) )
         {
             UserInSec = true;
             break;
@@ -1649,16 +1809,33 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
 
     if (cell.IsBorder())
         return 0;
-    
+
+    // COOP: on a copilot every build comes from the host, which is ahead: there the building that is still going
+    // up here has already finished and the new one goes on top of it. Refused here, each machine ended with a
+    // different building for good (bat4lag 17-11, with lag). The one going up finishes now, as at its end time
+    if ( cell.PurposeType == cellArea::PT_CONSTRUCTING && arg->fromNet && !arg->field_C && _coopCopilot )
+    {
+        auto it = _inBuildProcess.find(cell.Id);
+        if ( it != _inBuildProcess.end() )
+        {
+            const TConstructInfo bp = it->second;
+            _inBuildProcess.erase(it);
+            cell.PurposeType = cellArea::PT_NONE;
+            cell.PurposeIndex = 0;
+            sb_0x456384(bp.CellID, bp.Owner, bp.BuildID, 0);
+            log_netlog("COOP: building %d at %d,%d finished early, the host already builds %d there\n", bp.BuildID, bp.CellID.x, bp.CellID.y, arg->blg_ID);
+        }
+    }
+
     if ( cell.PurposeType == cellArea::PT_CONSTRUCTING )
         return 0;
-    else if ( UserInSec  && !arg->field_C )
+    else if ( UserInSec  && !arg->field_C && !arg->fromNet )
         return 0;
     else if ( cell.PurposeType == cellArea::PT_POWERSTATION )
         PowerStationErase(&cell);
     else if ( (cell.PurposeType == cellArea::PT_TECHUPGRADE || cell.PurposeType == cellArea::PT_GATECLOSED || cell.PurposeType == cellArea::PT_GATEOPENED) && !arg->field_C )
         return 0;
-    else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE && _isNetGame )
+    else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE && NetRules() )
         return 0;
 
     if ( arg->field_C )
@@ -1669,7 +1846,9 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
     {        
         DestroyAllGunsInSector(&cell);
 
-        if ( !BuildingConstructBegin(&cell, arg->blg_ID, arg->owner, World::CVBuildConstructTime) )
+        // Tests: UA_TESTSLOWBUILD=<ms> (copilot): its buildings take that much longer, as when it is far behind
+        static const int slowBuild = SDL_getenv("UA_TESTSLOWBUILD") ? atoi(SDL_getenv("UA_TESTSLOWBUILD")) : 0;
+        if ( !BuildingConstructBegin(&cell, arg->blg_ID, arg->owner, World::CVBuildConstructTime + (_coopCopilot ? slowBuild : 0)) )
             return 0;
     }
 
@@ -1893,6 +2072,31 @@ void NC_STACK_ypaworld::ypaworld_func150(yw_arg150 *arg)
 
 void NC_STACK_ypaworld::DeleteLevel()
 {
+    // COOP campaign: the copilot ends the level with the station machine
+    // (normally already sent when the level ended, see ypaworld_func168)
+    CoopSendEnd();
+
+    // The debriefing shows the values of the upgrades as they were when the level ended: after this
+    // a net game reloads the protos of the script and the coop copilot those of its own profile
+    // (its Warhammer upgraded twice showed the plain 400 of the script instead of 550)
+    _debriefWeaponEnergy.clear();
+    for (const World::TWeapProto &w : _weaponProtos)
+        _debriefWeaponEnergy.push_back(w.energy);
+    _debriefVhclShield.clear();
+    for (const World::TVhclProto &v : _vhclProtos)
+        _debriefVhclShield.push_back(v.shield);
+
+    // COOP copilot: back to the beam gate capacity of its own profile (it played with the host's)
+    if ( _coopOwnBeamEnergy >= 0 )
+    {
+        _beamEnergyCapacity = _coopOwnBeamEnergy;
+        _coopOwnBeamEnergy = -1;
+    }
+
+    // COOP join in progress: a copilot still joining stays in the lobby
+    CoopJipAbort("the level ended");
+    _coopJipRelease = false;
+
     EnableLevelPasses();
 
     if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
@@ -1906,7 +2110,8 @@ void NC_STACK_ypaworld::DeleteLevel()
         _prepareDebrief = false;
     }
 
-    if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
+    // COOP campaign: the progress belongs to the station player, not to the copilot
+    if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED && !(_coopCampaign && _coopCopilot) && !SDL_getenv("UA_TESTDEBRIEF") ) // (the test does not touch the profile)
     {
         if ( _GameShell )
         {
@@ -1929,14 +2134,40 @@ void NC_STACK_ypaworld::DeleteLevel()
 
     if ( _isNetGame )
     {
-        if ( !_GameShell->sentAQ )
-            NetSendExitMsg(0);
+        if ( _coopCampaign ) // names for the debriefing, before the session data goes
+        {
+            CoopFillNames();
+        }
 
-        _GameShell->ypaworld_func151__sub7();
-        _GameShell->yw_netcleanup();
+        // COOP campaign: the station machine ended the level -> both stay in the
+        // session and go back to the lobby. A copilot that left by itself leaves it. The host also when it is alone
+        // (25-11: the session closed and it went on in single player without noticing, also with Restart)
+        _coopBackToLobby = _coopCampaign && (!_coopCopilot || _coopEndFromStation)
+                           && (_netDriver->GetPlayerCount() > 1 || (!_coopCopilot && _GameShell->isHost));
 
-        _prepareDebrief = true;
+        // COOP: this level's log, kept (and the copilot's sent to the host) however the level ended
+        if ( _isCoop || _coopCampaign )
+            CoopArchiveLevelLog();
+
+        if ( _coopBackToLobby )
+        {
+            _GameShell->ypaworld_func151__sub7();
+            CoopKeepSession();
+        }
+        else
+        {
+            if ( !_GameShell->sentAQ )
+                NetSendExitMsg(0);
+
+            _GameShell->ypaworld_func151__sub7();
+            _GameShell->yw_netcleanup();
+        }
+
+        // COOP campaign: like the campaign, the debriefing only after a victory
+        if ( !_coopCampaign || _levelInfo.State == TLevelInfo::STATE_COMPLETED )
+            _prepareDebrief = true;
         _gameWasNetGame = true;
+        _gameWasCoopCampaign = _coopCampaign;
 
         if ( _userUnit )
             _userOwnerIdWasInNetGame = _userUnit->_owner;
@@ -1945,6 +2176,7 @@ void NC_STACK_ypaworld::DeleteLevel()
     {
         _userOwnerIdWasInNetGame = 0;
         _gameWasNetGame = false;
+        _gameWasCoopCampaign = false;
     }
 
     if ( _replayRecorder->do_record )
@@ -1958,7 +2190,7 @@ void NC_STACK_ypaworld::DeleteLevel()
     if ( disk )
     {
         draw_splashScreen(this, disk);
-        disk->Delete();
+        freeDisk_screen(disk);
     }
 
     //ypaworld_func151__sub5(this); Free map events
@@ -1979,6 +2211,40 @@ void NC_STACK_ypaworld::DeleteLevel()
         plowner = _userRobo->_owner;
     else
         plowner = 0;
+
+    // COOP: no game logic (Die) while tearing the level down. A station gun of the
+    // copilot could be deleted after its station and write into it (crash at level end).
+    if ( (_gameWasNetGame && _isCoop) || !_userRobo || !_userUnit ) // also a half loaded save without the player's station
+    {
+        std::function<void(NC_STACK_ypabact *)> markDead = [&markDead](NC_STACK_ypabact *b)
+        {
+            b->_status_flg |= BACT_STFLAG_DEATH1;
+            for ( NC_STACK_ypabact *k : b->_kidList )
+                markDead(k);
+        };
+
+        for ( NC_STACK_ypabact *b : _deadCacheList )
+            markDead(b);
+        for ( NC_STACK_ypabact *b : _unitsList )
+            markDead(b);
+    }
+
+    // COOP 08-11 (ASan, copilot at level end): everything goes away, so nobody has to be told it is no longer
+    // attacked. A unit deleted early (dead cache) stayed in the attackers list of another one, and NetRemove
+    // read it after it was freed (CleanAttackersTarget)
+    if ( _gameWasNetGame )
+    {
+        std::function<void(NC_STACK_ypabact *)> forget = [&forget](NC_STACK_ypabact *b)
+        {
+            b->_attackersList.clear();
+            for ( NC_STACK_ypabact *k : b->_kidList )
+                forget(k);
+        };
+        for ( NC_STACK_ypabact *b : _deadCacheList )
+            forget(b);
+        for ( NC_STACK_ypabact *b : _unitsList )
+            forget(b);
+    }
 
     while ( !_deadCacheList.empty() )
     {
@@ -2025,10 +2291,21 @@ void NC_STACK_ypaworld::DeleteLevel()
     if ( _GameShell )
         _GameShell->samples1_info.Position = vec3d();
 
+    // COOP campaign: the station player keeps what the level gave (as in the campaign)
     if ( _gameWasNetGame )
+        ypa_log_out("DELETELEVEL: net %d coop %d copilot %d state %d -> protos %s\n", (int)_gameWasNetGame, (int)_gameWasCoopCampaign,
+                    (int)_coopCopilot, (int)_levelInfo.State,
+                    !(_gameWasCoopCampaign && !_coopCopilot && _levelInfo.State == TLevelInfo::STATE_COMPLETED) ? "reloaded from the script" : "kept");
+    if ( _gameWasNetGame && !(_gameWasCoopCampaign && !_coopCopilot && _levelInfo.State == TLevelInfo::STATE_COMPLETED) )
     {
         LoadProtosScript(_initScriptFilePath);
     }
+
+    // nothing of the level may be used: the menu may run a session (25-11: after a coop level and a solo one the
+    // host crashed in the network menu, CoopSendTargets read the station of the deleted level)
+    _userRobo = NULL;
+    _userUnit = NULL;
+    _viewerBact = NULL;
 }
 
 
@@ -2071,7 +2348,7 @@ bool NC_STACK_ypaworld::InitGameShell(UserData *usr)
 
     LoadKeyNames();
 
-    listSaveDir("save:");
+    ListAllProfiles(); // COOP 15-11: the profiles of the three campaigns
     listLocaleDir(usr, "locale:");
 
 
@@ -2224,6 +2501,13 @@ void NC_STACK_ypaworld::DeinitGameShell()
 
 void TMapRegionsNet::UnloadImages()
 {
+    GFX::Engine.ShellBkgForget(); // COOP: GPU copies of these pictures (keyed by surface)
+    for (SDL_Surface **hd : {&HdMenu, &HdRollover, &HdFinished, &HdEnabled})
+    {
+        if ( *hd )
+            SDL_FreeSurface(*hd);
+        *hd = NULL;
+    }
     if ( MenuImage )
     {
         MenuImage->Delete();
@@ -2301,6 +2585,55 @@ void sb_0x4e75e8__sub1(NC_STACK_ypaworld *yw, int mode)
         case ENVMODE_HELP:
             menu_map  = yw->_globalMapRegions.menu_map[v38].PicName;
             rollover_map = yw->_globalMapRegions.settings_map[v38].PicName;
+            // COOP: the main menu has one more button; same picture with one more slot
+            // (bg/startup.iff -> bg/startup_coop.png, put there by deploy.sh)
+            if ( !menu_map.empty() )
+            {
+                size_t dot = menu_map.rfind('.');
+                std::string coopPic = menu_map.substr(0, dot) + "_coop.png";
+                // Classic: the original scene with the eight slots (res/coop/startup_classic.png)
+                std::string classicPic = menu_map.substr(0, dot) + "_classic.png";
+                if ( !GFX::Engine.Remaster() && uaFileExist("rsrc:" + classicPic) )
+                    menu_map = classicPic;
+                if ( GFX::Engine.Remaster() && uaFileExist("rsrc:" + coopPic) )
+                {
+                    menu_map = coopPic;
+
+                    // Submenus: the same new scene, darkened in the middle (res/coop/submenu_coop.py)
+                    if ( !rollover_map.empty() )
+                    {
+                        std::string coopSub = rollover_map.substr(0, rollover_map.rfind('.')) + "_coop.png";
+                        if ( uaFileExist("rsrc:" + coopSub) )
+                            rollover_map = coopSub;
+                    }
+
+                    // Lit version of each bar: the UA buttons are drawn as text only on top
+                    if ( !yw->_GameShell->coopMenuHiLoaded )
+                    {
+                        yw->_GameShell->coopMenuHiLoaded = true;
+                        bool all = true;
+                        for (size_t i = 0; i < yw->_GameShell->coopMenuHi.size(); i++)
+                        {
+                            std::string hi = fmt::sprintf("%s_coop_hi%d.jpg", menu_map.substr(0, menu_map.rfind("_coop")), (int)i);
+                            yw->_GameShell->coopMenuHi[i] = Utils::ProxyLoadImage({
+                                {NC_STACK_rsrc::RSRC_ATT_NAME, hi},
+                                {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1} });
+                            if ( !yw->_GameShell->coopMenuHi[i] )
+                            {
+                                ypa_log_out("COOP menu: could not load %s\n", hi.c_str());
+                                all = false;
+                            }
+                        }
+                        if ( !all )
+                            for (NC_STACK_bitmap *&b : yw->_GameShell->coopMenuHi)
+                            {
+                                if ( b )
+                                    b->Delete();
+                                b = NULL;
+                            }
+                    }
+                }
+            }
             break;
         case ENVMODE_TUTORIAL:
             menu_map  = yw->_globalMapRegions.tut_background_map[v38].PicName;
@@ -2313,6 +2646,20 @@ void sb_0x4e75e8__sub1(NC_STACK_ypaworld *yw, int mode)
             finished_map = yw->_globalMapRegions.finished_map[v38].PicName;
             mask_map = yw->_globalMapRegions.mask_map[v38].PicName;
             enabled_map = yw->_globalMapRegions.enabled_map[v38].PicName;
+
+            // COOP campaign map: same map, "hologram" look (bg/normal.iff -> bg/normal_coop.png,
+            // made by our asset scripts, put there on install). The mask stays.
+            if ( yw->_GameShell && yw->_GameShell->coopMap && GFX::Engine.Remaster() )
+            {
+                for (std::string *pic : {&menu_map, &rollover_map, &finished_map, &enabled_map})
+                {
+                    if ( pic->empty() )
+                        continue;
+                    std::string coopPic = pic->substr(0, pic->rfind('.')) + "_coop.png";
+                    if ( uaFileExist("rsrc:" + coopPic) )
+                        *pic = coopPic;
+                }
+            }
             break;
         default:
             break;
@@ -2375,6 +2722,20 @@ void sb_0x4e75e8__sub1(NC_STACK_ypaworld *yw, int mode)
             }
         }
 
+        // COOP (Remastered): HD versions (bg/normal_coop.png -> bg/normal_coop_hd.jpg, bg/normal.iff -> bg/normal_hd.jpg)
+        SDL_Surface *hdPic[4] = {NULL, NULL, NULL, NULL};
+        if ( v37 && GFX::Engine.Remaster() && (mode == ENVMODE_SINGLEPLAY || mode == ENVMODE_TUTORIAL) )
+        {
+            const std::string *names[4] = {&menu_map, &rollover_map, &finished_map, &enabled_map};
+            for (int i = 0; i < 4; i++)
+            {
+                if ( names[i]->empty() )
+                    continue;
+                hdPic[i] = GFX::Engine.LoadHdPicture("rsrc:" + names[i]->substr(0, names[i]->rfind('.')) + "_hd.jpg");
+                ypa_log_out("COOP map HD %s: %s\n", names[i]->c_str(), hdPic[i] ? "yes" : "no");
+            }
+        }
+
         Common::Env.SetPrefix("rsrc", oldRsrc);
 
         if ( !v37 )
@@ -2411,6 +2772,10 @@ void sb_0x4e75e8__sub1(NC_STACK_ypaworld *yw, int mode)
         yw->_globalMapRegions.RolloverImage = ilbm_rollover_map;
         yw->_globalMapRegions.FinishedImage = ilbm_finished_map;
         yw->_globalMapRegions.EnabledImage = ilbm_enabled_map;
+        yw->_globalMapRegions.HdMenu = hdPic[0];
+        yw->_globalMapRegions.HdRollover = hdPic[1];
+        yw->_globalMapRegions.HdFinished = hdPic[2];
+        yw->_globalMapRegions.HdEnabled = hdPic[3];
     }
 }
 
@@ -2516,12 +2881,15 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
     int v70 = 0;
     NC_STACK_button::button_64_arg btn_64arg;
 
+    // COOP: "COOP CAMPAIGN" goes between Single player and Multiplayer; everything below moves down one slot
+    const float coopShift = 0.0791666666666667;
+    const float coopNudge = 1.0 / 480.0; // centred on the bars of startup_coop.png (they showed 2 px below)
     btn_64arg.tileset_down = 19;
     btn_64arg.tileset_up = 18;
     btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
     btn_64arg.field_3A = 30;
     btn_64arg.xpos = _screenSize.x * 0.3328125;
-    btn_64arg.ypos = _screenSize.y * 0.2291666666666666;
+    btn_64arg.ypos = _screenSize.y * (0.2291666666666666 + coopNudge);
     btn_64arg.width = _screenSize.x / 3;
     btn_64arg.caption = Locale::Text::Title(Locale::TITLE_GAME);
     btn_64arg.caption2.clear();
@@ -2534,9 +2902,23 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
     btn_64arg.txt_g = _iniColors[68].g;
     btn_64arg.txt_b = _iniColors[68].b;
 
+
+    bool coopBtn = false;
     if ( _GameShell->titel_button->Add(&btn_64arg) )
     {
-        btn_64arg.ypos = _screenSize.y * 0.3083333333333334;
+        btn_64arg.ypos = _screenSize.y * (0.3083333333333334 + coopNudge);
+        btn_64arg.caption = "Coop Campaign";
+        btn_64arg.caption2.clear();
+        btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_COOP_CAMPAIGN_UP;
+        btn_64arg.pressedCode = 0;
+        btn_64arg.downCode = UIWidgets::MAIN_MENU_EVENT_IDS::ALL_DOWN;
+        btn_64arg.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN;
+        coopBtn = _GameShell->titel_button->Add(&btn_64arg);
+    }
+
+    if ( coopBtn )
+    {
+        btn_64arg.ypos = _screenSize.y * (0.3083333333333334 + coopShift + coopNudge);
         btn_64arg.caption = Locale::Text::Title(Locale::TITLE_NETWORK);
         btn_64arg.caption2.clear();
         btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_MULTIPLAYER_UP;
@@ -2547,7 +2929,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
         if ( _GameShell->titel_button->Add(&btn_64arg) )
         {
             btn_64arg.xpos = _screenSize.x * 0.3328125;
-            btn_64arg.ypos = _screenSize.y * 0.4333333333333334;
+            btn_64arg.ypos = _screenSize.y * (0.4333333333333334 + coopShift + coopNudge);
             btn_64arg.width = _screenSize.x / 3;
             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_INPUT);
             btn_64arg.caption2.clear();
@@ -2558,7 +2940,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
             if ( _GameShell->titel_button->Add(&btn_64arg) )
             {
-                btn_64arg.ypos = _screenSize.y * 0.5125;
+                btn_64arg.ypos = _screenSize.y * (0.5125 + coopShift + coopNudge);
                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_SETTINGS);
                 btn_64arg.caption2.clear();
                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_OPTIONS_UP;
@@ -2568,7 +2950,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                 if ( _GameShell->titel_button->Add(&btn_64arg) )
                 {
-                    btn_64arg.ypos = _screenSize.y * 0.5916666666666667;
+                    btn_64arg.ypos = _screenSize.y * (0.5916666666666667 + coopShift + coopNudge);
                     btn_64arg.caption = Locale::Text::Title(Locale::TITLE_PROFILE);
                     btn_64arg.caption2.clear();
                     btn_64arg.pressedCode = 0;
@@ -2591,7 +2973,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
                         if ( _GameShell->titel_button->Add(&btn_64arg) )
                         {
                             btn_64arg.xpos = _screenSize.x * 0.3328125;
-                            btn_64arg.ypos = _screenSize.y * 0.7166666666666667;
+                            btn_64arg.ypos = _screenSize.y * (0.7166666666666667 + coopShift + coopNudge);
                             btn_64arg.width = _screenSize.x / 3;
                             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_HELP);
                             btn_64arg.caption2.clear();
@@ -2602,7 +2984,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                             if ( _GameShell->titel_button->Add(&btn_64arg) )
                             {
-                                btn_64arg.ypos = _screenSize.y * 0.7958333333333333;
+                                btn_64arg.ypos = _screenSize.y * (0.7958333333333333 + coopShift + coopNudge);
                                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_QUIT);
                                 btn_64arg.caption2.clear();
                                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_QUIT_UP;
@@ -2628,12 +3010,10 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
     NC_STACK_button::button_66arg v228;
 
-    if ( _GameShell->lang_dlls.size() <= 1 )
-    {
-        v228.field_4 = 0;
-        v228.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_LANGUAGE;
-        _GameShell->titel_button->Disable(&v228);
-    }
+    // COOP: no language button (it only showed <OBSOLETE>: there is one language)
+    v228.field_4 = 0;
+    v228.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_LANGUAGE;
+    _GameShell->titel_button->Disable(&v228);
 
     _GameShell->titel_button->HideScreen();
     return true;
@@ -2728,6 +3108,17 @@ bool NC_STACK_ypaworld::CreateSubBarControls(){
                         if ( _GameShell->sub_bar_button->Add(&btn_64arg) )
                         {
                             v70 = 1;
+
+                            // Metropolis Dawn: back to an earlier campaign (map only, see GameShellUiHandleInput)
+                            btn_64arg.xpos = 0;
+                            btn_64arg.caption = "Campaign: " + CampaignTitle(CampaignIndex(_campaignEnv));
+                            btn_64arg.caption2.clear();
+                            btn_64arg.pressedCode = 0;
+                            btn_64arg.downCode = 1251;
+                            btn_64arg.button_id = 1027;
+                            btn_64arg.upCode = 1027;
+                            if ( !_GameShell->sub_bar_button->Add(&btn_64arg) )
+                                v70 = 0;
                         }
                     }
                 }
@@ -2756,6 +3147,10 @@ bool NC_STACK_ypaworld::CreateSubBarControls(){
 
     v228.butID = 1011;
     _GameShell->sub_bar_button->Disable(&v228);
+
+    v228.butID = 1027;
+    _GameShell->sub_bar_button->Disable(&v228);
+    _campaignBtnShown = false;
 
     _GameShell->sub_bar_button->HideScreen();
     return true;
@@ -2895,7 +3290,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
     btn_64arg.xpos = 0;
     btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
     btn_64arg.ypos = 0;
-    btn_64arg.width = menuWidth;
+    btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
     btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TITLE);
     btn_64arg.downCode = 0;
     btn_64arg.caption2.clear();
@@ -2911,7 +3306,10 @@ bool NC_STACK_ypaworld::CreateInputControls()
     {
         btn_64arg.xpos = 0;
         btn_64arg.ypos = vertMenuSpace + _fontH;
-        btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT2);
+        int headerW = 0;
+        const std::array<std::string, 3> header = MenuHeaderLines(Locale::Text::Dialogs(Locale::DLG_I_TXT2) + " " + Locale::Text::Dialogs(Locale::DLG_I_TXT3) + " " + Locale::Text::Dialogs(Locale::DLG_I_TXT4), menuWidth - 3, _screenSize.x - posLeftPaddingX - 4, &headerW);
+        btn_64arg.width = headerW;
+        btn_64arg.caption = header[0];
         btn_64arg.caption2.clear();
         btn_64arg.pressedCode = 0;
         btn_64arg.button_id = 1058;
@@ -2923,7 +3321,8 @@ bool NC_STACK_ypaworld::CreateInputControls()
         {
             btn_64arg.xpos = 0;
             btn_64arg.ypos = 2 * (_fontH + vertMenuSpace);
-            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT3);
+            btn_64arg.width = headerW;
+            btn_64arg.caption = header[1];
             btn_64arg.caption2.clear();
             btn_64arg.pressedCode = 0;
             btn_64arg.button_id = 1059;
@@ -2932,7 +3331,8 @@ bool NC_STACK_ypaworld::CreateInputControls()
             {
                 btn_64arg.xpos = 0;
                 btn_64arg.ypos = 3 * (vertMenuSpace + _fontH);
-                btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT4);
+                btn_64arg.width = headerW;
+                btn_64arg.caption = header[2];
                 btn_64arg.caption2.clear();
                 btn_64arg.pressedCode = 0;
                 btn_64arg.button_id = 1060;
@@ -3129,6 +3529,50 @@ bool NC_STACK_ypaworld::CreateInputControls()
         return false;
     }
 
+    // COOP: invert the vertical axis of planes and turrets (row below force feedback)
+    {
+        const char *labels[2] = {"", "INVERT UP-DOWN (AIRCRAFT/TURRETS)"};
+        for (int i = 1; i < 2; i++) // i = 0 (left-right) removed (01-11)
+        {
+            int x0 = menuWidth / 6;
+            btn_64arg.tileset_down = 19;
+            btn_64arg.tileset_up = 18;
+            btn_64arg.field_3A = 30;
+            btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
+            btn_64arg.xpos = x0;
+            btn_64arg.ypos = 8 * vertMenuSpace + 16 * _fontH;
+            btn_64arg.width = checkBoxWidth;
+            btn_64arg.caption = "g";
+            btn_64arg.caption2 = "g";
+            btn_64arg.downCode = 1062 + i * 2;
+            btn_64arg.upCode = 1063 + i * 2;
+            btn_64arg.pressedCode = 0;
+            btn_64arg.button_id = 1062 + i;
+            btn_64arg.flags = 0;
+            if ( !_GameShell->button_input_button->Add(&btn_64arg) )
+                return false;
+
+            btn_64arg.tileset_down = 16;
+            btn_64arg.tileset_up = 16;
+            btn_64arg.field_3A = 16;
+            btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+            btn_64arg.xpos = x0 + checkBoxWidth + buttonsSpace;
+            btn_64arg.width = menuWidth - x0 - checkBoxWidth - buttonsSpace;
+            btn_64arg.caption = labels[i];
+            btn_64arg.caption2.clear();
+            btn_64arg.downCode = 0;
+            btn_64arg.upCode = 0;
+            btn_64arg.pressedCode = 0;
+            btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+            btn_64arg.button_id = 2;
+            btn_64arg.txt_r = _iniColors[60].r;
+            btn_64arg.txt_g = _iniColors[60].g;
+            btn_64arg.txt_b = _iniColors[60].b;
+            if ( !_GameShell->button_input_button->Add(&btn_64arg) )
+                return false;
+        }
+    }
+
     _GameShell->button_input_button->HideScreen();
     return true;
 }
@@ -3186,11 +3630,11 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
     args = GuiList::tInit();
     args.resizeable = false;
-    args.numEntries = devices.size();
-    args.shownEntries = 4;
+    args.numEntries = 2; // COOP: this list is now the style (Classic / Remastered); there is only OpenGL
+    args.shownEntries = 2;
     args.firstShownEntry = 0;
-    args.selectedEntry = v3;
-    args.maxShownEntries = 4;
+    args.selectedEntry = GFX::Engine.Remaster() ? 1 : 0;
+    args.maxShownEntries = 2;
     args.withIcon = false;
     args.entryHeight = _fontH;
     args.entryWidth = v94;
@@ -3237,7 +3681,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
     btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
     btn_64arg.xpos = 0;
     btn_64arg.ypos = 0;
-    btn_64arg.width = menuWidth;
+    btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
     btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_TITLE);
     btn_64arg.caption2.clear();
     btn_64arg.downCode = 0;
@@ -3253,8 +3697,11 @@ bool NC_STACK_ypaworld::CreateVideoControls()
     {
         btn_64arg.xpos = 0;
         btn_64arg.ypos = vertMenuSpace + _fontH;
-        btn_64arg.width = menuWidth;
-        btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_TXT2);
+        btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
+        int headerW = 0;
+        const std::array<std::string, 3> header = MenuHeaderLines(Locale::Text::Dialogs(Locale::DLG_S_TXT2) + " " + Locale::Text::Dialogs(Locale::DLG_S_TXT3) + " " + Locale::Text::Dialogs(Locale::DLG_S_TXT4), menuWidth - 8, _screenSize.x - posLeftPaddingX - 4, &headerW);
+        btn_64arg.width = headerW;
+        btn_64arg.caption = header[0];
         btn_64arg.caption2.clear();
         btn_64arg.button_id = 1169;
         btn_64arg.txt_r = _iniColors[60].r;
@@ -3265,17 +3712,19 @@ bool NC_STACK_ypaworld::CreateVideoControls()
         {
             btn_64arg.xpos = 0;
             btn_64arg.ypos = 2 * (_fontH + vertMenuSpace);
-            btn_64arg.width = menuWidth;
-            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_TXT3);
+            btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
+            btn_64arg.width = headerW;
+            btn_64arg.caption = header[1];
             btn_64arg.button_id = 1170;
             btn_64arg.caption2.clear();
 
             if ( _GameShell->video_button->Add(&btn_64arg) )
             {
                 btn_64arg.xpos = 0;
-                btn_64arg.width = menuWidth;
+                btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
                 btn_64arg.ypos = 3 * (_fontH + vertMenuSpace);
-                btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_TXT4);
+                btn_64arg.width = headerW;
+                btn_64arg.caption = header[2];
                 btn_64arg.caption2.clear();
                 btn_64arg.button_id = 1171;
 
@@ -3327,7 +3776,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                             btn_64arg.xpos = 0;
                             btn_64arg.ypos = 2 * (3 * (vertMenuSpace + _fontH));
                             btn_64arg.width = v294 * 0.4;
-                            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_SEL3D);
+                            btn_64arg.caption = "Style"; // COOP: was the 3D device (only OpenGL)
                             btn_64arg.caption2.clear();
                             btn_64arg.downCode = 0;
                             btn_64arg.upCode = 0;
@@ -3351,7 +3800,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                 btn_64arg.pressedCode = 0;
                                 btn_64arg.xpos = buttonsSpace + v294 * 0.4;
                                 btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
-                                btn_64arg.caption = _GameShell->win3d_name;
+                                btn_64arg.caption = GFX::Engine.Remaster() ? "Remastered" : "Classic";
                                 btn_64arg.button_id = 1172;
                                 btn_64arg.txt_r = _iniColors[68].r;
                                 btn_64arg.txt_g = _iniColors[68].g;
@@ -3371,21 +3820,21 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                     btn_64arg.downCode = 1102;
                                     btn_64arg.width = checkBoxWidth;
                                     btn_64arg.upCode = 1103;
-                                    btn_64arg.ypos = 7 * (vertMenuSpace + _fontH);
+                                    btn_64arg.ypos = 10 * (vertMenuSpace + _fontH); // COOP: row 10, with the slider of how far; 7 is «Intro video»
                                     btn_64arg.pressedCode = 0;
                                     btn_64arg.flags = 0;
                                     btn_64arg.button_id = 1157;
 
-                                    if ( _GameShell->video_button->Add(&btn_64arg) )
+                                    // COOP: no check box any more: Far view off is the Min of the slider in row 10
                                     {
                                         int v120 = v117 / 2;
 
                                         btn_64arg.tileset_down = 16;
                                         btn_64arg.tileset_up = 16;
                                         btn_64arg.field_3A = 16;
-                                        btn_64arg.xpos = checkBoxWidth + buttonsSpace;
+                                        btn_64arg.xpos = 0;
                                         btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
-                                        btn_64arg.width = v120;
+                                        btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.3;
                                         btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_FARVIEW);
                                         btn_64arg.caption2.clear();
                                         btn_64arg.downCode = 0;
@@ -3408,7 +3857,8 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                             btn_64arg.upCode = 1107;
                                             btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
                                             btn_64arg.downCode = 1106;
-                                            btn_64arg.xpos = 3 * buttonsSpace + checkBoxWidth + v120;
+                                            btn_64arg.ypos = 7 * (vertMenuSpace + _fontH);
+                                                    btn_64arg.xpos = 3 * buttonsSpace + checkBoxWidth + v120;
                                             btn_64arg.pressedCode = 0;
                                             btn_64arg.flags = 0;
                                             btn_64arg.button_id = 1160;
@@ -3431,39 +3881,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
                                                 {
-                                                    btn_64arg.tileset_down = 19;
-                                                    btn_64arg.tileset_up = 18;
-                                                    btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
-                                                    btn_64arg.xpos = 0;
-                                                    btn_64arg.field_3A = 30;
-                                                    btn_64arg.width = checkBoxWidth;
-                                                    btn_64arg.caption = "g";
-                                                    btn_64arg.caption2 = "g";
-                                                    btn_64arg.pressedCode = 0;
-                                                    btn_64arg.ypos = 8 * (_fontH + vertMenuSpace);
-                                                    btn_64arg.downCode = 1132;
-                                                    btn_64arg.upCode = 1133;
-                                                    btn_64arg.button_id = 1165;
-                                                    btn_64arg.flags = 0;
-
-                                                    if ( _GameShell->video_button->Add(&btn_64arg) )
-                                                    {
-                                                        btn_64arg.tileset_down = 16;
-                                                        btn_64arg.tileset_up = 16;
-                                                        btn_64arg.field_3A = 16;
-                                                        btn_64arg.width = v120;
-                                                        btn_64arg.xpos = checkBoxWidth + buttonsSpace;
-                                                        btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
-                                                        btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_SWMOUSE);
-                                                        btn_64arg.caption2.clear();
-                                                        btn_64arg.downCode = 0;
-                                                        btn_64arg.upCode = 0;
-                                                        btn_64arg.pressedCode = 0;
-                                                        btn_64arg.button_id = 2;
-                                                        btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
-
-                                                        if ( _GameShell->video_button->Add(&btn_64arg) )
-                                                        {
+                                                    btn_64arg.ypos = 8 * (vertMenuSpace + _fontH);
                                                             btn_64arg.width = checkBoxWidth;
                                                             btn_64arg.tileset_down = 19;
                                                             btn_64arg.tileset_up = 18;
@@ -3496,41 +3914,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
                                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                 {
-                                                                    btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
-                                                                    btn_64arg.xpos = checkBoxWidth + buttonsSpace;
-                                                                    btn_64arg.ypos = 9 * (vertMenuSpace + _fontH);
-                                                                    btn_64arg.width = v120;
-                                                                    btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_USE16BIT);
-                                                                    btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
-                                                                    btn_64arg.caption2.clear();
-                                                                    btn_64arg.downCode = 0;
-                                                                    btn_64arg.upCode = 0;
-                                                                    btn_64arg.pressedCode = 0;
-                                                                    btn_64arg.button_id = 0;
-
-                                                                    if ( _GameShell->video_button->Add(&btn_64arg) )
-                                                                    {
-                                                                        btn_64arg.width = checkBoxWidth;
-                                                                        btn_64arg.tileset_down = 19;
-                                                                        btn_64arg.tileset_up = 18;
-                                                                        btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
-                                                                        btn_64arg.pressedCode = 0;
-                                                                        btn_64arg.flags = 0;
-                                                                        btn_64arg.field_3A = 30;
-                                                                        btn_64arg.xpos = 0;
-                                                                        btn_64arg.button_id = 1150;
-                                                                        btn_64arg.caption = "g";
-                                                                        btn_64arg.caption2 = "g";
-                                                                        btn_64arg.downCode = 1113;
-                                                                        btn_64arg.upCode = 1114;
-
-                                                                        if ( _GameShell->video_button->Add(&btn_64arg) )
-                                                                        {
+                                                    btn_64arg.ypos = 9 * (vertMenuSpace + _fontH);
                                                                             btn_64arg.tileset_down = 16;
                                                                             btn_64arg.tileset_up = 16;
                                                                             btn_64arg.field_3A = 16;
                                                                             btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
-                                                                            btn_64arg.xpos = v120 + 2 * checkBoxWidth + 4 * buttonsSpace;
+                                                                            btn_64arg.xpos = checkBoxWidth + buttonsSpace;
                                                                             btn_64arg.width = v120;
                                                                             btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_ENCDAUD);
                                                                             btn_64arg.caption2.clear();
@@ -3554,7 +3943,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                 btn_64arg.caption2 = "g";
                                                                                 btn_64arg.upCode = 1129;
                                                                                 btn_64arg.button_id = 1164;
-                                                                                btn_64arg.xpos = 3 * buttonsSpace + checkBoxWidth + v120;
+                                                                                btn_64arg.xpos = 0;
 
                                                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                 {
@@ -3566,7 +3955,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                     btn_64arg.width = checkBoxWidth;
                                                                                     btn_64arg.caption = "g";
                                                                                     btn_64arg.caption2 = "g";
-                                                                                    btn_64arg.ypos = 10 * (vertMenuSpace + _fontH);
+                                                                                    btn_64arg.ypos = 8 * (vertMenuSpace + _fontH);
                                                                                     btn_64arg.downCode = 1126;
                                                                                     btn_64arg.pressedCode = 0;
                                                                                     btn_64arg.button_id = 1163;
@@ -3597,6 +3986,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                             btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
                                                                                             btn_64arg.xpos = v120 + 2 * checkBoxWidth + 4 * buttonsSpace;
                                                                                             btn_64arg.width = v120;
+                                                    btn_64arg.ypos = 9 * (vertMenuSpace + _fontH);
                                                                                             btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_INVERT);
                                                                                             btn_64arg.caption2.clear();
                                                                                             btn_64arg.downCode = 0;
@@ -3623,6 +4013,31 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
                                                                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                 {
+                                                                                                    // COOP 24-11: «Intro video», row 7 (Horizon Depth went to row 10)
+                                                                                                    {
+                                                                                                        auto b = btn_64arg;
+                                                                                                        b.ypos = 7 * (vertMenuSpace + _fontH);
+                                                                                                        b.xpos = 0;
+                                                                                                        b.button_id = 1173;
+                                                                                                        b.downCode = 1136;
+                                                                                                        b.upCode = 1137;
+                                                                                                        _GameShell->video_button->Add(&b);
+
+                                                                                                        b.tileset_down = 16;
+                                                                                                        b.tileset_up = 16;
+                                                                                                        b.field_3A = 16;
+                                                                                                        b.button_type = NC_STACK_button::TYPE_CAPTION;
+                                                                                                        b.xpos = checkBoxWidth + buttonsSpace;
+                                                                                                        b.width = v120 - checkBoxWidth;
+                                                                                                        b.caption = "Intro video";
+                                                                                                        b.caption2.clear();
+                                                                                                        b.downCode = 0;
+                                                                                                        b.upCode = 0;
+                                                                                                        b.pressedCode = 0;
+                                                                                                        b.button_id = 0;
+                                                                                                        b.flags = NC_STACK_button::FLAG_TEXT;
+                                                                                                        _GameShell->video_button->Add(&b);
+                                                                                                    }
                                                                                                     btn_64arg.tileset_down = 16;
                                                                                                     btn_64arg.tileset_up = 16;
                                                                                                     btn_64arg.field_3A = 16;
@@ -3782,11 +4197,172 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
                                                                                                                                     if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                     {
+// COOP: interface size and energy bar size (0 = Auto, 1..7 = 100..250 %)
+{
+    static NC_STACK_button::Slider scaleSl[2];
+    const char *labels[2] = {"Interface size", "Energy bar size"};
+
+    for (int r = 0; r < 2; r++)
+    {
+        btn_64arg.tileset_down = 16;
+        btn_64arg.tileset_up = 16;
+        btn_64arg.field_3A = 16;
+        btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+        btn_64arg.xpos = 0;
+        btn_64arg.ypos = (14 + r) * (vertMenuSpace + _fontH);
+        btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.3;
+        btn_64arg.caption = labels[r];
+        btn_64arg.caption2.clear();
+        btn_64arg.downCode = 0;
+        btn_64arg.upCode = 0;
+        btn_64arg.pressedCode = 0;
+        btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+        btn_64arg.button_id = 2;
+        _GameShell->video_button->Add(&btn_64arg);
+
+        scaleSl[r].min = 0;
+        scaleSl[r].max = 7;
+        scaleSl[r].value = 0;
+
+        btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.55;
+        btn_64arg.tileset_down = 18;
+        btn_64arg.tileset_up = 18;
+        btn_64arg.field_3A = 30;
+        btn_64arg.button_type = NC_STACK_button::TYPE_SLIDER;
+        btn_64arg.downCode = 1190;
+        btn_64arg.upCode = 1190;
+        btn_64arg.pressedCode = 1190;
+        btn_64arg.xpos = buttonsSpace + (dword_5A50B2 - 5 * buttonsSpace) * 0.3;
+        btn_64arg.caption = " ";
+        btn_64arg.field_34 = &scaleSl[r];
+        btn_64arg.flags = 0;
+        btn_64arg.button_id = 1180 + r;
+        _GameShell->video_button->Add(&btn_64arg);
+
+        btn_64arg.tileset_down = 16;
+        btn_64arg.tileset_up = 16;
+        btn_64arg.field_3A = 16;
+        btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+        btn_64arg.caption = "Auto";
+        btn_64arg.downCode = 0;
+        btn_64arg.upCode = 0;
+        btn_64arg.pressedCode = 0;
+        btn_64arg.xpos = (2 * buttonsSpace) + (dword_5A50B2 - 5 * buttonsSpace) * 0.85;
+        btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.15;
+        btn_64arg.button_id = 1182 + r;
+        btn_64arg.flags = NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        _GameShell->video_button->Add(&btn_64arg);
+    }
+
+    // COOP: row 16 = [x] VSync + Max FPS slider (Auto, 30 ... 240, No limit)
+    static NC_STACK_button::Slider fpsSl;
+    btn_64arg.width = checkBoxWidth;
+    btn_64arg.tileset_down = 19;
+    btn_64arg.tileset_up = 18;
+    btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
+    btn_64arg.field_3A = 30;
+    btn_64arg.xpos = 0;
+    btn_64arg.ypos = 16 * (vertMenuSpace + _fontH);
+    btn_64arg.caption = "g";
+    btn_64arg.caption2 = "g";
+    btn_64arg.downCode = 1192;
+    btn_64arg.upCode = 1194;
+    btn_64arg.pressedCode = 0;
+    btn_64arg.flags = 0;
+    btn_64arg.button_id = 1186;
+    _GameShell->video_button->Add(&btn_64arg);
+
+    btn_64arg.tileset_down = 16;
+    btn_64arg.tileset_up = 16;
+    btn_64arg.field_3A = 16;
+    btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+    btn_64arg.xpos = checkBoxWidth + buttonsSpace;
+    btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.3 - checkBoxWidth - buttonsSpace;
+    btn_64arg.caption = "VSync";
+    btn_64arg.caption2.clear();
+    btn_64arg.downCode = 0;
+    btn_64arg.upCode = 0;
+    btn_64arg.pressedCode = 0;
+    btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+    btn_64arg.button_id = 2;
+    _GameShell->video_button->Add(&btn_64arg);
+
+    fpsSl.min = 0;
+    fpsSl.max = GFX::GFXEngine::MaxFpsSteps().size() - 1;
+    fpsSl.value = 0;
+    btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.55;
+    btn_64arg.tileset_down = 18;
+    btn_64arg.tileset_up = 18;
+    btn_64arg.field_3A = 30;
+    btn_64arg.button_type = NC_STACK_button::TYPE_SLIDER;
+    btn_64arg.downCode = 1193;
+    btn_64arg.upCode = 1193;
+    btn_64arg.pressedCode = 1193;
+    btn_64arg.xpos = buttonsSpace + (dword_5A50B2 - 5 * buttonsSpace) * 0.3;
+    btn_64arg.caption = " ";
+    btn_64arg.field_34 = &fpsSl;
+    btn_64arg.flags = 0;
+    btn_64arg.button_id = 1187;
+    _GameShell->video_button->Add(&btn_64arg);
+
+    btn_64arg.tileset_down = 16;
+    btn_64arg.tileset_up = 16;
+    btn_64arg.field_3A = 16;
+    btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+    btn_64arg.caption = "Auto";
+    btn_64arg.downCode = 0;
+    btn_64arg.upCode = 0;
+    btn_64arg.pressedCode = 0;
+    btn_64arg.xpos = (2 * buttonsSpace) + (dword_5A50B2 - 5 * buttonsSpace) * 0.85;
+    btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.15;
+    btn_64arg.button_id = 1188;
+    btn_64arg.flags = NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+    _GameShell->video_button->Add(&btn_64arg);
+
+    // COOP: row 10 = Horizon Depth: Min (Far view off), x1 (on) and, in Remastered, x1.5 and x2
+    static NC_STACK_button::Slider viewSl;
+    viewSl.min = 0;
+    viewSl.max = GFX::GFXEngine::VIEW_STEPS;
+    viewSl.value = 0;
+    btn_64arg.ypos = 10 * (vertMenuSpace + _fontH);
+    btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.55;
+    btn_64arg.tileset_down = 18;
+    btn_64arg.tileset_up = 18;
+    btn_64arg.field_3A = 30;
+    btn_64arg.button_type = NC_STACK_button::TYPE_SLIDER;
+    btn_64arg.downCode = 1195;
+    btn_64arg.upCode = 1195;
+    btn_64arg.pressedCode = 1195;
+    btn_64arg.xpos = buttonsSpace + (dword_5A50B2 - 5 * buttonsSpace) * 0.3;
+    btn_64arg.caption = " ";
+    btn_64arg.field_34 = &viewSl;
+    btn_64arg.flags = 0;
+    btn_64arg.button_id = 1174;
+    _GameShell->video_button->Add(&btn_64arg);
+    // The menus are made again (back from a level at another resolution): a new slider at 0 is not the player
+    // moving it to Min (it turned Far view off and saved it in the profile)
+    _GameShell->confViewShown = -1;
+
+    btn_64arg.tileset_down = 16;
+    btn_64arg.tileset_up = 16;
+    btn_64arg.field_3A = 16;
+    btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+    btn_64arg.caption = "x1";
+    btn_64arg.downCode = 0;
+    btn_64arg.upCode = 0;
+    btn_64arg.pressedCode = 0;
+    btn_64arg.xpos = (2 * buttonsSpace) + (dword_5A50B2 - 5 * buttonsSpace) * 0.85;
+    btn_64arg.width = (dword_5A50B2 - 5 * buttonsSpace) * 0.15;
+    btn_64arg.button_id = 1175;
+    btn_64arg.flags = NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+    _GameShell->video_button->Add(&btn_64arg);
+}
+
                                                                                                                                         btn_64arg.tileset_up = 18;
                                                                                                                                         btn_64arg.field_3A = 30;
                                                                                                                                         btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
                                                                                                                                         btn_64arg.xpos = 0;
-                                                                                                                                        btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                        btn_64arg.ypos = bottomButtonsY + vertMenuSpace + _fontH; // COOP: one row down, clear of the VSync row
                                                                                                                                         btn_64arg.width = button1LineWidth;
                                                                                                                                         btn_64arg.tileset_down = 19;
                                                                                                                                         btn_64arg.caption = Locale::Text::Common(Locale::CMN_OK);
@@ -3803,7 +4379,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                         if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                         {
                                                                                                                                             btn_64arg.xpos = bottomThirdBtnPosX;
-                                                                                                                                            btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                            btn_64arg.ypos = bottomButtonsY + vertMenuSpace + _fontH;
                                                                                                                                             btn_64arg.width = button1LineWidth;
                                                                                                                                             btn_64arg.caption = Locale::Text::Common(Locale::CMN_HELP);
                                                                                                                                             btn_64arg.upCode = 1250;
@@ -3815,7 +4391,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                             if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                             {
                                                                                                                                                 btn_64arg.xpos = bottomSecondBtnPosX;
-                                                                                                                                                btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                                btn_64arg.ypos = bottomButtonsY + vertMenuSpace + _fontH;
                                                                                                                                                 btn_64arg.width = button1LineWidth;
                                                                                                                                                 btn_64arg.caption = Locale::Text::Common(Locale::CMN_CANCEL);
                                                                                                                                                 btn_64arg.upCode = 1125;
@@ -3845,12 +4421,8 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                     }
                                                                                 }
                                                                             }
-                                                                        }
-                                                                    }
                                                                 }
                                                             }
-                                                        }
-                                                    }
                                                 }
                                             }
                                         }
@@ -3942,7 +4514,7 @@ bool NC_STACK_ypaworld::CreateDiskControls()
 
     btn_64arg.xpos = 0;
     btn_64arg.ypos = 0;
-    btn_64arg.width = menuWidth;
+    btn_64arg.width = _screenSize.x - posLeftPaddingX - 4; // COOP: the header lines did not fit in Classic
     btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_P_TITLE);
     btn_64arg.caption2.clear();
     btn_64arg.button_id = 1108;
@@ -3955,7 +4527,10 @@ bool NC_STACK_ypaworld::CreateDiskControls()
     {
         btn_64arg.xpos = 0;
         btn_64arg.ypos = buttonsSpace + _fontH;
-        btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_P_TXT2);
+        int headerW = 0;
+        const std::array<std::string, 3> header = MenuHeaderLines(Locale::Text::Dialogs(Locale::DLG_P_TXT2) + " " + Locale::Text::Dialogs(Locale::DLG_P_TXT3) + " " + Locale::Text::Dialogs(Locale::DLG_P_TXT4), menuWidth - 3, _screenSize.x - posLeftPaddingX - 4, &headerW);
+        btn_64arg.width = headerW;
+        btn_64arg.caption = header[0];
         btn_64arg.button_id = 1109;
         btn_64arg.caption2.clear();
         btn_64arg.txt_r = _iniColors[60].r;
@@ -3966,7 +4541,8 @@ bool NC_STACK_ypaworld::CreateDiskControls()
         {
             btn_64arg.xpos = 0;
             btn_64arg.ypos = 2 * (_fontH + buttonsSpace);
-            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_P_TXT3);
+            btn_64arg.width = headerW;
+            btn_64arg.caption = header[1];
             btn_64arg.caption2.clear();
             btn_64arg.button_id = 1110;
 
@@ -3974,7 +4550,8 @@ bool NC_STACK_ypaworld::CreateDiskControls()
             {
                 btn_64arg.xpos = 0;
                 btn_64arg.ypos = 3 * (buttonsSpace + _fontH);
-                btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_P_TXT4);
+                btn_64arg.width = headerW;
+                btn_64arg.caption = header[2];
                 btn_64arg.caption2.clear();
                 btn_64arg.button_id = 1111;
 
@@ -4658,6 +5235,9 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
                                                                 btn_64arg.field_3A = 16;
                                                                 btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
                                                                 btn_64arg.xpos = v204 + checkBoxWidth;
+                                                                _GameShell->lobbyRowX = posLeftPaddingX;
+                                                                _GameShell->lobbyNameX0 = btn_64arg.xpos;
+                                                                _GameShell->lobbyNameX = posLeftPaddingX + btn_64arg.xpos;
                                                                 btn_64arg.ypos = 4 * (_fontH + buttonsSpace);
                                                                 btn_64arg.caption = " ";
                                                                 btn_64arg.width = dword_5A50B2_h - v204 - checkBoxWidth;
@@ -4785,6 +5365,7 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
 
                                                                                                             if ( _GameShell->network_button->Add(&btn_64arg) )
                                                                                                             {
+
                                                                                                                 btn_64arg.tileset_down = 16;
                                                                                                                 btn_64arg.tileset_up = 16;
                                                                                                                 btn_64arg.field_3A = 16;
@@ -4837,9 +5418,68 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
         ypa_log_out("Unable to add network-button\n");
         return false;
     }
+    // COOP campaign difficulty, in the row of "Select your race" (the faction buttons are hidden in coop)
+    {
+        NC_STACK_button::button_64_arg dif;
+        dif.tileset_up = 18;
+        dif.tileset_down = 19;
+        dif.field_3A = 30;
+        dif.button_type = NC_STACK_button::TYPE_BUTTON;
+        dif.ypos = (15 * (vertMenuSpace + _fontH));
+        dif.xpos = dword_5A50B6 * 0.4;
+        dif.width = dword_5A50B6 * 0.3;
+        dif.caption = "Normal";
+        dif.caption2.clear();
+        dif.pressedCode = 0;
+        dif.downCode = 1251;
+        dif.upCode = 1235;
+        dif.button_id = 1235;
+        dif.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        dif.txt_r = _iniColors[68].r;
+        dif.txt_g = _iniColors[68].g;
+        dif.txt_b = _iniColors[68].b;
+        if ( !_GameShell->network_button->Add(&dif) )
+            ypa_log_out("Unable to add the coop difficulty button\n");
+
+        // below it: how the Host Station moves
+        dif.ypos = (16 * (vertMenuSpace + _fontH));
+        dif.caption = UserData::CoopFlyName(false);
+        dif.downCode = 1251;
+        dif.upCode = 1236;
+        dif.button_id = 1236;
+        if ( !_GameShell->network_button->Add(&dif) )
+            ypa_log_out("Unable to add the coop station button\n");
+
+        dif.tileset_up = 16;
+        dif.tileset_down = 16;
+        dif.field_3A = 16;
+        dif.button_type = NC_STACK_button::TYPE_CAPTION;
+        dif.xpos = 0;
+        dif.width = dword_5A50B6 * 0.4 - 2 * buttonsSpace;
+        dif.caption = "Station:";
+        dif.downCode = 0;
+        dif.upCode = 0;
+        dif.button_id = 1237;
+        dif.flags = NC_STACK_button::FLAG_TEXT | NC_STACK_button::FLAG_RALIGN;
+        dif.txt_r = _iniColors[60].r;
+        dif.txt_g = _iniColors[60].g;
+        dif.txt_b = _iniColors[60].b;
+        if ( !_GameShell->network_button->Add(&dif) )
+            ypa_log_out("Unable to add the coop station text\n");
+    }
+
     NC_STACK_button::button_66arg v228;
     v228.butID = 1210;
     v228.field_4 = 0;
+    _GameShell->network_button->Disable(&v228);
+
+    v228.butID = 1235;
+    _GameShell->network_button->Disable(&v228);
+
+    v228.butID = 1236;
+    _GameShell->network_button->Disable(&v228);
+
+    v228.butID = 1237;
     _GameShell->network_button->Disable(&v228);
 
     v228.butID = 1211;
@@ -5084,6 +5724,12 @@ bool NC_STACK_ypaworld::OpenGameShell()
         _GameShell->FreeFraction = (World::OWNER_GHOR_BIT | World::OWNER_MYKO_BIT | World::OWNER_TAER_BIT);
         _GameShell->SelectedFraction = World::OWNER_RESIST_BIT;
     }
+    else if ( (_coopBackToLobby || _campaignSwitching) && _isNetGame )
+    {
+        // COOP campaign: the session goes on, the players go back to the lobby
+        // (or the campaign changed under the lobby/map: Metropolis Dawn)
+        log_netlog("COOP: menu opened, session kept\n");
+    }
     else
     {
         _GameShell->yw_netcleanup();
@@ -5105,6 +5751,8 @@ bool NC_STACK_ypaworld::OpenGameShell()
 
 void NC_STACK_ypaworld::CloseGameShell()
 {
+    GFX::Engine.ShellBkgForget(); // COOP: GPU copies of the shell pictures freed below
+
     if ( _GameShell->HasInited )
     {       
         if ( _GameShell->confirm_button )
@@ -5127,6 +5775,14 @@ void NC_STACK_ypaworld::CloseGameShell()
             _GameShell->titel_button->Delete();
         }
         _GameShell->titel_button = NULL;
+
+        for (NC_STACK_bitmap *&b : _GameShell->coopMenuHi)
+        {
+            if ( b )
+                b->Delete();
+            b = NULL;
+        }
+        _GameShell->coopMenuHiLoaded = false;
 
         if ( _GameShell->button_input_button )
         {
@@ -5230,7 +5886,53 @@ void NC_STACK_ypaworld::GameShellBkgProcess()
         break;
 
     case ENVMODE_TITLE:
-        GameShellBlitBkg(_globalMapRegions.MenuImage);
+    {
+        // COOP: lit bar under the mouse
+        // (all pictures or none: then the UA buttons are drawn as text only)
+        bool hiOk = _GameShell->coopMenuHi[0] != NULL && GFX::Engine.Remaster();
+        if ( _GameShell->titel_button )
+        {
+            _GameShell->titel_button->TextOnly = hiOk;
+
+            if ( hiOk )
+            {
+                // Each button centred on its bar of the picture (centres measured on startup_coop.png)
+                static const float barCentre[8] = {0.24314, 0.32288, 0.40261, 0.52876, 0.60784, 0.68627, 0.81373, 0.89281};
+                static const int barButton[8] = {
+                    UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP_CAMPAIGN,
+                    UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_INPUT_SETTINGS,
+                    UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_OPTIONS, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SAVE_LOAD,
+                    UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_QUIT };
+
+                // The engine puts TTF text ~3 px (at 480 lines) above the middle of its box (measured on a capture)
+                int h = GFX::Engine.GetTileset(18)->h;
+                float textFix = 2.0 * _screenSize.y / 480.0;
+                for (int i = 0; i < 8; i++)
+                {
+                    NC_STACK_button::button_arg76 a;
+                    a.butID = barButton[i];
+                    a.xpos = -1;
+                    a.width = -1;
+                    a.ypos = (int)(barCentre[i] * _screenSize.y - h / 2.0 + textFix + 0.5);
+                    _GameShell->titel_button->setXYWidth(&a);
+                }
+
+                // No picture for the language button
+                NC_STACK_button::button_66arg d;
+                d.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_LANGUAGE;
+                d.field_4 = 0;
+                _GameShell->titel_button->Disable(&d);
+
+            }
+        }
+
+        // COOP: the bar lights up while it is pressed, as the buttons of the other menus
+        int bar = _GameShell->titel_button ? UserData::CoopMenuBarIndex(_GameShell->titel_button->GetPressedID()) : -1;
+        if ( bar >= 0 && hiOk )
+            GameShellBlitBkg(_GameShell->coopMenuHi[bar]);
+        else
+            GameShellBlitBkg(_globalMapRegions.MenuImage);
+    }
         break;
 
     default:
@@ -5243,7 +5945,20 @@ void draw_tooltip(NC_STACK_ypaworld *yw)
 {
     if ( yw->_mouseGrabbed || (yw->_toolTipId && !yw->_mouseCursorHidden) )
     {
-        int v15 = -(yw->_fontH + yw->_downScreenBorder + yw->_fontH / 4);
+        // COOP main menu: Exit sits on the usual tooltip line, the tooltip goes to the bottom edge
+        int bottomBorder = yw->_downScreenBorder;
+        if ( yw->_GameShell && yw->_GameShell->EnvMode == ENVMODE_TITLE )
+            bottomBorder = 0;
+
+        int v15 = -(yw->_fontH + bottomBorder + yw->_fontH / 4);
+        // COOP 24-11: briefing/debriefing: on the line of Back and Start Mission, between them (it was a
+        // line above, over the lower panel)
+        const int lvState = yw->GetLevelInfo().State;
+        if ( yw->_GameShell && (lvState == TLevelInfo::STATE_BRIEFING || lvState == TLevelInfo::STATE_DEBRIEFING) )
+        {
+            bottomBorder = 0;
+            v15 = -yw->_fontH;
+        }
         std::string v2;
         
         if ( yw->_toolTipHotKeyId != -1 )
@@ -5255,7 +5970,7 @@ void draw_tooltip(NC_STACK_ypaworld *yw)
                 if ( yw->_GameShell && !Input::Engine.KeyTitle.at(keycode).empty())
                 {
                     v2 = fmt::sprintf("[%s]", Input::Engine.KeyTitle.at(keycode));
-                    v15 = -(yw->_downScreenBorder + 2 * yw->_fontH + yw->_fontH / 4);
+                    v15 = -(bottomBorder + 2 * yw->_fontH + yw->_fontH / 4);
                 }
             }
         }
@@ -5278,7 +5993,39 @@ void draw_tooltip(NC_STACK_ypaworld *yw)
 
         FontUA::set_txtColor(&buf, yw->_iniColors[63].r, yw->_iniColors[63].g, yw->_iniColors[63].b);
 
-        FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf,  yw->GetTooltipString() , yw->_screenSize.x);
+        // COOP: '\n' = one more line (the tooltip grows upwards)
+        std::string tip = yw->GetTooltipString();
+        size_t nl = tip.find('\n');
+        if ( nl != std::string::npos )
+        {
+            buf.clear();
+            buf.reserve(1024);
+            FontUA::select_tileset(&buf, 15);
+            FontUA::set_xpos(&buf, 0);
+            // COOP: downwards if there is room under the usual line (the buttons of the options are just above it)
+            FontUA::set_ypos(&buf, bottomBorder >= yw->_fontH ? v15 : v15 - yw->_fontH);
+            FontUA::set_txtColor(&buf, yw->_iniColors[63].r, yw->_iniColors[63].g, yw->_iniColors[63].b);
+
+            // both lines start at the same x, the block centred
+            const std::string line1 = tip.substr(0, nl), line2 = tip.substr(nl + 1);
+            const int x = (int)((yw->_screenSize.x - std::max(GFX::Engine.MenuTextWidth(line1), GFX::Engine.MenuTextWidth(line2))) / 2.0f);
+            const int w = yw->_screenSize.x - x;
+            FontUA::set_xpos(&buf, x);
+            FontUA::copy_position(&buf);
+            FontUA::add_txt(&buf, w, 1, line1);
+            FontUA::next_line(&buf);
+            FontUA::set_xpos(&buf, x);
+            FontUA::copy_position(&buf);
+            FontUA::add_txt(&buf, w, 1, line2);
+            FontUA::set_end(&buf);
+            GFX::Engine.ProcessDrawSeq(buf);
+
+            yw->_toolTipHotKeyId = -1;
+            yw->_toolTipId = 0;
+            return;
+        }
+
+        FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf, tip, yw->_screenSize.x);
 
         FontUA::set_end(&buf);
 
@@ -5312,6 +6059,114 @@ bool NC_STACK_ypaworld::IsAnyInput(TInputState *struc)
     return struc->KbdLastDown != Input::KC_NONE || struc->KbdLastHit != Input::KC_NONE || struc->HotKeyID >= 0 || click || mousemove;
 }
 
+
+// COOP 24-11 (Remastered): the host's internet status in the lobby, a glass panel above the chat at the right
+// (instead of only lines in the chat). Click: the IP goes to the clipboard. Classic keeps the chat lines.
+// text with its line lineH high, whatever the resolution (narrower than maxW: smaller if it does not fit)
+static void LobbyText(const std::string &str, float x, float y, SDL_Color c, float lineH, int align, float maxW = 0)
+{
+    if ( str.empty() )
+        return;
+    float kx = 1, ky = 1;
+    GFX::Engine.ShellTextScale = 1.0f;
+    SDL_Surface *img = GFX::Engine.HudTextImage(str, c.r, c.g, c.b, &kx, &ky);
+    if ( !img )
+        return;
+    float scale = lineH / (img->h / ky);
+    if ( maxW > 0 )
+        scale = std::min(scale, maxW / (img->w / kx));
+    GFX::Engine.ShellTextScale = scale; // made at its real size: sharp
+    img = GFX::Engine.HudTextImage(str, c.r, c.g, c.b, &kx, &ky);
+    GFX::Engine.ShellTextScale = 1.0f;
+    if ( !img )
+        return;
+    float w = img->w / kx, h = img->h / ky;
+    if ( maxW > 0 && w > maxW )
+    {
+        h *= maxW / w;
+        w = maxW;
+    }
+    if ( align == 2 )
+        x -= w;
+    GFX::Engine.HudImagePxTint(img, x, y + (lineH - h) / 2, w, h, 255, 255, 255, 255);
+}
+
+static void CoopLobbyNetPanel(NC_STACK_ypaworld *yw)
+{
+    UserData *usr = yw->_GameShell;
+    usr->coopNetPanel[2] = 0;
+    if ( !GFX::Engine.HdText || !GFX::Engine.HasHudLayer() || usr->EnvMode != ENVMODE_NETPLAY || !usr->CoopShell()
+         || !usr->isHost || !usr->network_listvw.IsOpen() )
+        return;
+
+    const NetUpnp::Info in = NetUpnp::GetInfo();
+    if ( in.state == NetUpnp::ST_NONE )
+        return;
+
+    const GuiList &chat = usr->network_listvw;
+    // (chat.h is not kept: its rows give the height)
+    const float chatH = (float)chat.entryHeight * std::max(1, (int)chat.maxShownEntries);
+    const float W = chat.w * 0.45f, H = chatH * 0.88f;
+    const float x0 = chat.x + chat.w - W, y0 = chat.y - H - chatH * 0.08f;
+    usr->coopNetPanel[0] = x0; usr->coopNetPanel[1] = y0; usr->coopNetPanel[2] = W; usr->coopNetPanel[3] = H;
+
+    const SDL_Color ACC = {96, 214, 232, 255}, LABEL = {128, 176, 186, 255}, VALUE = {238, 248, 248, 255};
+    const SDL_Color GOOD = {110, 230, 140, 255}, BAD = {255, 110, 96, 255}, WARN = {255, 196, 84, 255};
+    const float u = std::max(0.5f, GFX::Engine.HudUnitPx()), m = std::max(1.0f, u);
+
+    // glass as the HUD windows: dark, a thin line and brighter corners
+    GFX::Engine.HudFillRectPx(x0, y0, W, H, 10, 34, 44, 225);
+    GFX::Engine.HudFillRectPx(x0, y0, W, m, ACC.r, ACC.g, ACC.b, 140);
+    GFX::Engine.HudFillRectPx(x0, y0 + H - m, W, m, ACC.r, ACC.g, ACC.b, 140);
+    GFX::Engine.HudFillRectPx(x0, y0, m, H, ACC.r, ACC.g, ACC.b, 140);
+    GFX::Engine.HudFillRectPx(x0 + W - m, y0, m, H, ACC.r, ACC.g, ACC.b, 140);
+    const float k = std::min(8 * u, H / 4), t = 2 * m;
+    GFX::Engine.HudFillRectPx(x0, y0, k, t, 170, 236, 246, 255);          GFX::Engine.HudFillRectPx(x0, y0, t, k, 170, 236, 246, 255);
+    GFX::Engine.HudFillRectPx(x0 + W - k, y0, k, t, 170, 236, 246, 255);  GFX::Engine.HudFillRectPx(x0 + W - t, y0, t, k, 170, 236, 246, 255);
+    GFX::Engine.HudFillRectPx(x0, y0 + H - t, k, t, 170, 236, 246, 255);  GFX::Engine.HudFillRectPx(x0, y0 + H - k, t, k, 170, 236, 246, 255);
+    GFX::Engine.HudFillRectPx(x0 + W - k, y0 + H - t, k, t, 170, 236, 246, 255); GFX::Engine.HudFillRectPx(x0 + W - t, y0 + H - k, t, k, 170, 236, 246, 255);
+
+    const std::string port = in.port == 61234 ? std::string("") : fmt::sprintf(":%d", (int)in.port);
+    const float pad = W * 0.04f, x = x0 + pad, inW = W - 2 * pad;
+    auto row = [&](float f) { return y0 + H * f; };
+
+    LobbyText("INTERNET", x, row(0.05f), ACC, H * 0.18f, 0);
+    if ( in.state == NetUpnp::ST_CHECKING )
+    {
+        LobbyText("Checking the router...", x, row(0.36f), LABEL, H * 0.20f, 0, inW);
+        return;
+    }
+
+    // the IP to give, big; click to copy
+    const bool copied = usr->coopNetPanelCopied && SDL_GetTicks() - usr->coopNetPanelCopied < 2500;
+    if ( !in.pubIP.empty() )
+    {
+        LobbyText(in.pubIP + port, x, row(0.22f), VALUE, H * 0.26f, 0, inW);
+        LobbyText(copied ? "Copied!" : "Click to copy", x0 + W - pad, row(0.05f), copied ? GOOD : LABEL, H * 0.18f, 2, inW * 0.55f);
+    }
+    else
+        LobbyText("Internet IP unknown", x, row(0.24f), WARN, H * 0.22f, 0, inW);
+
+    // status: a dot and one or two lines
+    SDL_Color sc = GOOD;
+    std::string s1, s2;
+    switch ( in.state )
+    {
+    case NetUpnp::ST_OPEN:    sc = GOOD; s1 = "Ready: port opened (UPnP)"; break;
+    case NetUpnp::ST_CGNAT:   sc = BAD;  s1 = "CGNAT: no one can join online"; s2 = "Let another host, or use a VPN"; break;
+    case NetUpnp::ST_REFUSED: sc = WARN; s1 = "Router did not open the port"; s2 = fmt::sprintf("Open UDP %d, or a VPN", (int)in.port); break;
+    default:                  sc = WARN; s1 = "No UPnP on the router"; s2 = fmt::sprintf("Open UDP %d, or a VPN", (int)in.port); break;
+    }
+    const float dot = H * 0.06f, tx = x + dot * 2, lh = H * 0.18f;
+    float f = s2.empty() ? 0.54f : 0.48f;
+    GFX::Engine.HudFillRectPx(x, row(f) + (lh - dot) / 2, dot, dot, sc.r, sc.g, sc.b, 255);
+    LobbyText(s1, tx, row(f), sc, lh, 0, inW - dot * 2);
+    LobbyText(s2, tx, row(0.64f), LABEL, lh * 0.95f, 0, inW - dot * 2);
+
+    if ( !in.lanIP.empty() )
+        LobbyText("LAN: " + in.lanIP + port, x, row(s2.empty() ? 0.76f : 0.81f), LABEL, H * 0.16f, 0, inW);
+}
+
 void NC_STACK_ypaworld::ProcessGameShell()
 {
     _GameShell->envAction.action = EnvAction::ACTION_NONE;
@@ -5320,8 +6175,15 @@ void NC_STACK_ypaworld::ProcessGameShell()
 
     GFX::Engine.BeginFrame();
 
+    // COOP (Remastered): menu text sharp at native resolution (the background goes on the GPU, GameShellBlitBkg)
+    GFX::Engine.HdText = GFX::Engine.Remaster() && GFX::Engine.HasHudLayer();
+    GFX::Engine.ShellTextBase = GetLevelInfo().State == TLevelInfo::STATE_BRIEFING ? 1.0f : 0.8f;
+
     int oldMode = _GameShell->EnvMode;
     _GameShell->EnvModeChanged = false;
+
+    if ( _campaignUnlockOn )
+        CampaignUnlockInput(_GameShell->Input); // the menu below does not get the clicks
 
     _GameShell->GameShellUiHandleInput();
 
@@ -5330,9 +6192,20 @@ void NC_STACK_ypaworld::ProcessGameShell()
 
     GameShellBkgProcess();
 
-    draw_tooltip(this);
+    // COOP: in the main menu the Exit button moved down to the tooltip line: tooltip on top of the buttons
+    bool tipOnTop = _GameShell->EnvMode == ENVMODE_TITLE;
+
+    if ( !tipOnTop )
+        draw_tooltip(this);
 
     ypaworld_func158__sub3(this, _GameShell);
+    CoopLobbyNetPanel(this);
+
+    if ( tipOnTop )
+        draw_tooltip(this);
+
+    if ( _campaignUnlockOn )
+        CampaignUnlockDraw();
 
     if ( _isNetGame )
     {
@@ -5351,6 +6224,7 @@ void NC_STACK_ypaworld::ProcessGameShell()
     
 
     GFX::Engine.EndFrame();
+    GFX::Engine.HdText = false;
 
     
     if ( sub_449678(_GameShell->Input, Input::KC_NUMMUL) )
@@ -5655,7 +6529,7 @@ void NC_STACK_ypaworld::ypaworld_func163(base_64arg *arg)
     _updateMessage.frameTime = arg->DTime;
     _updateMessage.units_count = 0;
     _updateMessage.inpt = arg->field_8;
-    _FPS = 1024 / arg->DTime;
+    _FPS = 1024 / std::max(1, (int)arg->DTime); // COOP: over 1000 fps the period can be 0
 
     _profileVals[PFID_FPS] = _FPS;
 
@@ -5867,10 +6741,6 @@ void NC_STACK_ypaworld::UpdateGameShell()
     v16.field_4 = (_GameShell->enemyIndicator == 0) + 1;
     _GameShell->video_button->SetState(&v16);
 
-    v16.butID = 1157;
-    v16.field_4 = ((_GameShell->GFXFlags & World::GFX_FLAG_FARVIEW) == 0) + 1;
-    _GameShell->video_button->SetState(&v16);
-
     v16.field_4 = ((_GameShell->GFXFlags & World::GFX_FLAG_SKYRENDER) == 0) + 1;
     v16.butID = 1160;
     _GameShell->video_button->SetState(&v16);
@@ -5883,12 +6753,36 @@ void NC_STACK_ypaworld::UpdateGameShell()
     v16.field_4 = (!_GameShell->IsWindowedFlag()) + 1;
     _GameShell->video_button->SetState(&v16);
 
+    v16.butID = 1173; // COOP: «Intro video»
+    v16.field_4 = ((_preferences & World::PREF_NOINTRO) != 0) + 1;
+    _GameShell->video_button->SetState(&v16);
+    _GameShell->confNoIntro = (_preferences & World::PREF_NOINTRO) != 0;
+
     _GameShell->video_button->SetText(1156, _GameShell->p_YW->_gfxMode.name);
 
     tmp = _GameShell->video_button->GetSliderData(1159);
     tmp->value = _GameShell->fxnumber;
 
     _GameShell->video_button->Refresh(1159);
+
+    // COOP: interface / energy bar size
+    for (int r = 0; r < 2; r++)
+    {
+        int pct = r ? GFX::Engine.BarScalePct() : GFX::Engine.UiScalePct();
+        tmp = _GameShell->video_button->GetSliderData(1180 + r);
+        tmp->value = UserData::CoopScaleToSlider(pct);
+        _GameShell->video_button->Refresh(1180 + r);
+    }
+    _GameShell->confUiScale = GFX::Engine.UiScalePct();
+    _GameShell->confBarScale = GFX::Engine.BarScalePct();
+
+    // COOP: VSync / Max FPS
+    _GameShell->CoopFpsSettingsToScreen();
+
+    // COOP: Classic / Remastered
+    _GameShell->confRemaster = GFX::Engine.Remaster() ? 1 : 0;
+    _GameShell->d3d_listvw.selectedEntry = _GameShell->confRemaster;
+    _GameShell->video_button->SetText(1172, _GameShell->confRemaster ? "Remastered" : "Classic");
 
     NC_STACK_button::button_66arg v9;
     v9.butID = 1050;
@@ -5903,6 +6797,8 @@ void NC_STACK_ypaworld::UpdateGameShell()
     v9.butID = 1055;
     v9.field_4 = ((_GameShell->p_YW->_preferences & World::PREF_FFDISABLE) != 0) + 1;
     _GameShell->button_input_button->SetState(&v9);
+
+    _GameShell->InputInvertSync();
 
     if ( _GameShell->inpListActiveElement )
     {
@@ -5940,8 +6836,12 @@ size_t NC_STACK_ypaworld::ypaworld_func168(NC_STACK_ypabact *bact)
         {
             if ( _userRobo == bact )
             {
-                _levelInfo.State = TLevelInfo::STATE_COMPLETED;
-                _levelInfo.GateCompleteID = bact->_pSector->PurposeIndex;
+                // COOP campaign: first the copilot must know, then the session closes
+                if ( !CoopRequestEnd(TLevelInfo::STATE_COMPLETED, bact->_pSector->PurposeIndex) )
+                {
+                    _levelInfo.State = TLevelInfo::STATE_COMPLETED;
+                    _levelInfo.GateCompleteID = bact->_pSector->PurposeIndex;
+                }
             }
             else
             {
@@ -6015,6 +6915,167 @@ void NC_STACK_ypaworld::LoadingUnitsRefresh()
     }
 }
 
+// COOP campaign, join in progress (copilot): after the level file (map, buildings)
+// comes the state of the running level the host wrote with CoopJipWrite, parsed
+// like a savegame. The stations were not created from the level file.
+bool NC_STACK_ypaworld::CoopJipLoadWorld(const std::vector<MapRobo> &robos)
+{
+    const std::string file = "save:coopjip_in.tmp";
+
+    FSMgr::FileHandle *fil = uaOpenFileAlloc(file, "wb");
+    if ( !fil )
+    {
+        log_netlog("COOP JIP: unable to write %s\n", file.c_str());
+        return false;
+    }
+    fil->write(_coopJipIn.data(), _coopJipIn.size());
+    delete fil;
+
+    // as LoadGame: the level file maps are the "primeval" ones (debriefing)
+    _lvlPrimevalTypeMap = _lvlTypeMap;
+    _lvlPrimevalOwnMap = _lvlOwnMap;
+
+    InitSuperItems(); // before begin_superbomb
+
+    _coopJipBactId = 0;
+    _coopJipGuns.clear();
+    _coopJipBuilds.clear();
+    _extraViewEnable = false;
+    _extraViewNumber = -1;
+
+    // the station energy is the host's, not raised to my profile's maximum
+    int maxEnergy = _maxRoboEnergy;
+    int maxReload = _maxReloadConst;
+    _maxRoboEnergy = 0;
+    _maxReloadConst = 0;
+
+    int lvlnum = 0;
+    ScriptParser::HandlersList parsers
+    {
+        new World::Parsers::VhclProtoParser(this),
+        new World::Parsers::WeaponProtoParser(this),
+        new World::Parsers::BuildProtoParser(this),
+        new World::Parsers::SaveLevelNumParser(this, &lvlnum),
+        new World::Parsers::SaveOwnerMapParser(this),
+        new World::Parsers::SaveBuildingMapParser(this),
+        new World::Parsers::SaveEnergyMapParser(this),
+        new World::Parsers::SaveRoboParser(this),
+        new World::Parsers::SaveSquadParser(this),
+        new World::Parsers::SaveExtraViewParser(this),
+        new World::Parsers::SaveGemParser(this),
+        new World::Parsers::SaveKwFactorParser(this),
+        new World::Parsers::SaveGlobalsParser(this),
+        new World::Parsers::SaveSuperBombParser(this),
+        new World::Parsers::SaveMasksParser(this),
+        new World::Parsers::CoopJipParser(this),
+    };
+
+    bool ok = ScriptParser::ParseFile(file, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP);
+
+    _maxRoboEnergy = maxEnergy;
+    _maxReloadConst = maxReload;
+    _extraViewEnable = false; // the host's player view, not mine
+    _extraViewNumber = -1;
+
+    if ( !ok )
+    {
+        log_netlog("COOP JIP: the level state could not be read (see ypa_log.txt)\n");
+        return false;
+    }
+
+    // the station guns: the host's ids
+    int gunsSet = 0;
+    for ( const TCoopJipGun &g : _coopJipGuns )
+    {
+        for ( NC_STACK_ypabact *b : _unitsList )
+        {
+            if ( b->_bact_type != BACT_TYPES_ROBO || b->_gid != g.robo )
+                continue;
+
+            NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(b);
+            if ( robo && g.idx >= 0 && g.idx < (int)robo->_roboGuns.size() && robo->_roboGuns[g.idx].gun_obj )
+            {
+                robo->_roboGuns[g.idx].gun_obj->_gid = g.gun;
+                gunsSet++;
+            }
+            break;
+        }
+    }
+
+    // the id counter exactly as on the host: the copilot keeps it in step (building
+    // guns, see sb_0x456384). The units the network AI makes carry their owner in
+    // the high byte, so the parser's "highest id" is not it.
+    if ( _coopJipBactId )
+        bact_id = _coopJipBactId;
+
+    LoadingUnitsRefresh(); // targets, owners of the squads, states
+
+    // not in a savegame: the radar of the stations, from the level file
+    for ( NC_STACK_ypabact *b : _unitsList )
+    {
+        NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(b);
+        if ( !robo )
+            continue;
+
+        for ( const MapRobo &r : robos )
+        {
+            if ( r.Owner == robo->_owner )
+            {
+                robo->setROBO_viewAngle(r.ViewAngle);
+                break;
+            }
+        }
+    }
+
+    // buildings the host is building now
+    int builds = 0;
+    for ( const TConstructInfo &bp : _coopJipBuilds )
+    {
+        if ( !IsSector(bp.CellID) )
+            continue;
+
+        cellArea &cell = _cells(bp.CellID);
+        if ( BuildingConstructBegin(&cell, bp.BuildID, bp.Owner, bp.EndTime) )
+        {
+            _inBuildProcess[cell.Id].Time = bp.Time;
+            builds++;
+        }
+    }
+
+    // the level clock is the host's (begin_globals): the units were "last heard of"
+    // now, not at 0 (yw_corruptionCheck asks for an update after 180 s of silence)
+    int units = 0;
+    for ( NC_STACK_ypabact *st : _unitsList )
+    {
+        units++;
+        st->_lastFrmStamp = _timeStamp;
+        for ( NC_STACK_ypabact *c : st->_kidList )
+        {
+            units += 1 + c->_kidList.size();
+            c->_lastFrmStamp = _timeStamp;
+            for ( NC_STACK_ypabact *u : c->_kidList )
+                u->_lastFrmStamp = _timeStamp;
+        }
+    }
+
+    log_netlog("COOP JIP: level state applied: %d stations, %d units, %d of %d station guns, %d buildings being built, next id %d, time %ds\n",
+               (int)_unitsList.size(), units, gunsSet, (int)_coopJipGuns.size(), builds, (int)bact_id, _timeStamp / 1000);
+    return true;
+}
+
+// Copilot: command the shared station (UI, camera). It is still only mirrored
+// with NetUpdate(), see IsLocalAuthority().
+void NC_STACK_ypaworld::CoopCopilotTakeStation()
+{
+    NC_STACK_ypabact *shared = yw_getHostByOwner(_coopStationOwner);
+    if ( !shared )
+        return;
+
+    shared->setBACT_viewer(true);
+    shared->setBACT_inputting(true);
+    _levelInfo.UserMask |= 1 << shared->_owner;
+}
+
 size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
 {
     bool loadOK = false;
@@ -6077,7 +7138,11 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
     _lvlPrimevalOwnMap = _lvlOwnMap;
 
     if ( !LoadingParseSaveFile(saveFile) )
+    {
+        DeleteLevel(); // like the error above: leave nothing half loaded
         return 0;
+    }
+    CloseDevLevels(saveFile);
 
     dword_5A7A80++;
     bact_id++;
@@ -6232,6 +7297,14 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
 // Saving game
 bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask)
 {
+    // COOP copilot: my own campaign progress goes to my profile, not the host's I am shown
+    struct CoopOwnMapGuard
+    {
+        NC_STACK_ypaworld *w;
+        CoopOwnMapGuard(NC_STACK_ypaworld *y) : w(y) { w->CoopSwapOwnMap(); }
+        ~CoopOwnMapGuard() { w->CoopSwapOwnMap(); }
+    } coopOwnMapGuard(this);
+
     if ( fileName.empty() )
     {
         ypa_log_out("No names for save action\n");
@@ -6336,7 +7409,56 @@ int NC_STACK_ypaworld::ParseSettingsFile(const std::string &fname, uint32_t sdfM
         parsers += new World::Parsers::BuildProtoParser(this);
     }
 
-    return ScriptParser::ParseFile(fname, parsers, 0);
+    // COOP 24-11: a level the profile does not mention stayed as the level list leaves it: OPEN (every level file
+    // found is enabled). A profile saved with the map of Ghorkov/Taerkasten (no levels 98/99 there) and loaded in
+    // the Resistance got the developers' levels 98 "Debug" and 99 "Demo" open. Now it is closed; a file with no
+    // level statuses at all keeps the map as it was.
+    const bool score = (sdfMask & World::SDF_SCORE) && _GameShell;
+    std::array<int, 256> statusBefore;
+    uint32_t flagsBefore = 0;
+    if ( score )
+    {
+        for (size_t i = 0; i < statusBefore.size() && i < _globalMapRegions.MapRegions.size(); i++)
+        {
+            TMapRegionInfo &r = _globalMapRegions.MapRegions[i];
+            statusBefore[i] = r.Status;
+            if ( r.Status != TMapRegionInfo::STATUS_NONE && r.Status != TMapRegionInfo::STATUS_NETWORK )
+                r.Status = TMapRegionInfo::STATUS_DISABLED;
+        }
+        flagsBefore = _GameShell->savedDataFlags & World::SDF_SCORE;
+        _GameShell->savedDataFlags &= ~World::SDF_SCORE;
+    }
+
+    int ok = ScriptParser::ParseFile(fname, parsers, 0);
+
+    if ( score )
+    {
+        if ( !(_GameShell->savedDataFlags & World::SDF_SCORE) )
+        {
+            for (size_t i = 0; i < statusBefore.size() && i < _globalMapRegions.MapRegions.size(); i++)
+                _globalMapRegions.MapRegions[i].Status = statusBefore[i];
+        }
+        else
+            CloseDevLevels(fname);
+        _GameShell->savedDataFlags |= flagsBefore;
+    }
+
+    return ok;
+}
+
+// COOP 24-11: profiles (and their .rst/.sgm) that already got the developers' levels 98/99 open: nothing in
+// the game opens them (no gate leads there), so open and not won = the fault of ParseSettingsFile
+void NC_STACK_ypaworld::CloseDevLevels(const std::string &from)
+{
+    for (int dev : {98, 99})
+    {
+        TMapRegionInfo &r = _globalMapRegions.MapRegions[dev];
+        if ( r.Status == TMapRegionInfo::STATUS_ENABLED )
+        {
+            r.Status = TMapRegionInfo::STATUS_DISABLED;
+            ypa_log_out("PROFILE: developers' level %d was open in %s, closed\n", dev, from.c_str());
+        }
+    }
 }
 
 // Load user settings (Global save)
@@ -6453,10 +7575,10 @@ size_t NC_STACK_ypaworld::SetGameShellVideoMode(bool windowed)
 {
     UserData *usr = _GameShell;
     
-    if (System::IniConf::MenuWindowed.Get<bool>())
-        windowed = true;
+    // COOP: menu.windowed (set by deploy.sh for the remote desktop) no longer
+    // forces the 640x480 window: menu and intro follow the profile's Windowed option.
 
-    if ( _shellGfxMode == GFX::Engine.GetGfxMode() && windowed == GFX::Engine.GetGfxMode().windowed )
+    if ( _shellGfxMode == GFX::Engine.GetGfxMode() && windowed == GFX::Engine.GetGfxMode().windowed && !GFX::Engine.ScaleDirty() )
         return 1;
 
     int v6;
@@ -6471,6 +7593,7 @@ size_t NC_STACK_ypaworld::SetGameShellVideoMode(bool windowed)
         v6 = 0;
     }
 
+    GFX::Engine.ShellModeNext(); // COOP: the interface exactly _shellGfxMode (the menu layout)
     GFX::Engine.SetResolution( _shellGfxMode, windowed );
 
     _screenSize = GFX::Engine.GetScreenSize();
@@ -6556,6 +7679,9 @@ void NC_STACK_ypaworld::ypaworld_func177(yw_arg177 *arg)
     if ( arg->bact == _userRobo )
         _playerHSDestroyed = true;
 
+    if ( _isNetGame && arg->bact )
+        log_netlog("COOP: station %x of owner %d destroyed, its sectors go to owner %d at %ds\n", arg->bact->_gid, arg->bact->_owner, arg->field_4, _timeStamp / 1000);
+
     if ( _userRobo )
     {
         if ( _userRobo->_owner == arg->field_4 )
@@ -6564,7 +7690,11 @@ void NC_STACK_ypaworld::ypaworld_func177(yw_arg177 *arg)
 
     for ( NC_STACK_ypabact* &unit : _unitsList )
     {
-        if ( unit->_bact_type == BACT_TYPES_ROBO && unit != arg->bact && arg->bact->_owner == unit->_owner )
+        // COOP: only a LIVING station of that owner keeps its sectors. A destroyed one stays in the list while
+        // it burns: killing two stations of an owner one right after the other left the sectors to nobody
+        // (16-11: the last two Mykonians 13 s apart; the original game did the same)
+        if ( unit->_bact_type == BACT_TYPES_ROBO && unit != arg->bact && arg->bact->_owner == unit->_owner
+             && unit->_status != BACT_STATUS_DEAD && !(unit->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) )
             return;
     }
 
@@ -6594,7 +7724,7 @@ void NC_STACK_ypaworld::ypaworld_func177(yw_arg177 *arg)
             if ( v15.PurposeType == cellArea::PT_TECHUPGRADE && v15.owner == _userRobo->_owner )
             {
 
-                if ( _isNetGame )
+                if ( NetRules() )
                     sub_47C29C(this, &v15, v15.PurposeIndex);
                 else
                     yw_ActivateWunderstein(&v15, v15.PurposeIndex);
@@ -6668,7 +7798,10 @@ bool NC_STACK_ypaworld::NetBroadcastMessage(uamessage_base *data, size_t dataSiz
 {
     if (_GameShell->noSent)
         return false;
-    
+
+    if ( _coopCopilot && !CoopCopilotMayBroadcast(data) )
+        return false;
+
     if ( _GameShell->netPlayerOwner != 0 && data->msgID != UAMSG_VHCLENERGY )
         _GameShell->msgcount++; 
 
@@ -6696,10 +7829,18 @@ size_t NC_STACK_ypaworld::ypaworld_func183(yw_arg161 *arg)
         std::string savename = fmt::sprintf("save:%s/%d.fin", _GameShell->UserName, arg->lvlID);
         v6 = LoadGame(savename);
 
-        if ( !v6 )
-            ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_LOADGAME of %s failed!\n", savename.c_str());
+        if ( !v6 || !_userRobo )
+        {
+            // A broken .fin (e.g. without the player's station) crashed here: start the level anew
+            ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_LOADGAME of %s failed, starting the level anew\n", savename.c_str());
 
-        _userRobo->_energy = _userRobo->_energy_max;
+            if ( v6 )
+                DeleteLevel();
+
+            v6 = ypaworld_func161(arg);
+        }
+        else
+            _userRobo->_energy = _userRobo->_energy_max;
     }
     else
     {
@@ -7153,7 +8294,11 @@ bool NC_STACK_ypaworld::IsSectorBorder(const Common::Point &sz, int border) cons
 
 bool NC_STACK_ypaworld::IsSector(const Common::Point &sz) const
 {
-    return sz.x >= 0 && sz.x < _mapSize.x  && sz.y >= 0 && sz.y < _mapSize.y;
+    // also inside the cells really there: in a net game messages of the level can still
+    // arrive once it is gone (menu), with _mapSize of the old level and no cells -> the
+    // .at() of _cells aborted the game (crash of the copilot 02-11, UAMSG_IMPULSE)
+    return sz.x >= 0 && sz.x < _mapSize.x  && sz.y >= 0 && sz.y < _mapSize.y
+           && (size_t)(sz.y * _mapSize.x + sz.x) < _cells.size();
 }
 
 Common::PlaneVector<cellArea> &NC_STACK_ypaworld::Sectors()

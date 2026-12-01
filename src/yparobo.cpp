@@ -12,6 +12,8 @@
 
 #include <math.h>
 
+static void yparobo_NetSendStartBuild(NC_STACK_ypaworld *world, const ypaworld_arg148 &arg148);
+
 
 
 int dword_5B1128 = 1;
@@ -785,6 +787,378 @@ void NC_STACK_yparobo::doBeamUpdate(int a2)
     }
 }
 
+// COOP, lobby option "Station: flies": the order that teleports makes the station fly there, with the engine of
+// the enemy stations (the player's one has the same force, mass and drag in ROBOS.SCR, the original never uses
+// them). It turns to where it goes as they do (CoopFlyTurn). Free, as for the enemy ones.
+void NC_STACK_yparobo::CoopFlyTo(const vec3d &pos)
+{
+    if ( _beam_time ) // going through the gate
+        return;
+
+    vec3d to = pos;
+    to.x = std::max(1500.0f, std::min((float)to.x, (float)_wrldSize.x - 1500.0f));
+    to.z = std::min(-1500.0f, std::max((float)to.z, (float)_wrldSize.y + 1500.0f));
+
+    if ( !_coopFlying )
+    {
+        _coopFlyVel = vec3d(0.0, 0.0, 0.0);
+        _coopFlyVelY = 0.0;
+        _coopFlyWantY = _roboYPos;
+        _coopFlyMaxSpd = 0.0;
+        // (the .fin is saved there: never on a gate, a level played again would end at once)
+        if ( !_coopFlown || (_pSector->PurposeType != cellArea::PT_GATEOPENED && _pSector->PurposeType != cellArea::PT_GATECLOSED) )
+        {
+            _coopFlyFrom = _position;
+            _coopFlyFrom.y = _roboYPos;
+        }
+        _coopFlown = true;
+        _coopFlyMs = 0;
+        _coopTurnSide = 0;
+    }
+
+    _coopFlying = true;
+    _coopFlyTarget = to;
+    _coopFlyProbe = 0;
+
+    const Common::Point sc = World::PositionToSectorID(to);
+    ypa_log_out("COOP FLY: to sector %d,%d (%.0f, %.0f), %.0f units away, from %d,%d, energy %d\n", sc.x, sc.y, to.x, to.z,
+                (to.XZ() - _position.XZ()).length(), _cellId.x, _cellId.y, _energy);
+}
+
+// The station keeps its _height over the highest thing around, as when it teleports (ypaworld_func64__sub21__sub3),
+// and goes over the other stations
+// (side = NULL: around the point; else only a line across the way, this one its unit vector)
+float NC_STACK_yparobo::CoopFlyTop(float x, float z, const vec2d *side) const
+{
+    float top = 100000.0;
+
+    auto look = [&](float px, float pz)
+    {
+        ypaworld_arg136 ray;
+        ray.stPos = vec3d(px, -25000.0, pz);
+        ray.vect = vec3d(0.0, 50000.0, 0.0);
+        ray.flags = 0;
+        _world->ypaworld_func136(&ray);
+
+        if ( ray.isect && ray.isectPos.y < top )
+            top = ray.isectPos.y;
+    };
+
+    if ( side )
+    {
+        for (int i = -2; i <= 2; i++)
+            look(x + side->x * i * 95.0f, z + side->y * i * 95.0f);
+    }
+    else
+    {
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++)
+                look(x + i * 171.0f, z + j * 171.0f);
+    }
+
+    if ( top > 99999.0 )
+        return _roboYPos;
+
+    top -= _height;
+
+    for ( NC_STACK_ypabact* &bact : _world->_unitsList )
+    {
+        if ( bact != this && bact->_bact_type == BACT_TYPES_ROBO && bact->_status != BACT_STATUS_DEAD )
+        {
+            const float dx = bact->_position.x - x, dz = bact->_position.z - z;
+            if ( dx * dx + dz * dz < POW2(650.0) )
+                top = std::min(top, (float)bact->_position.y - 750.0f);
+        }
+    }
+
+    return top;
+}
+
+// The station has turned: who looks from it goes on looking at the same place
+void NC_STACK_yparobo::CoopViewKeep(float angle)
+{
+    _viewer_horiz_angle -= angle;
+
+    if ( _viewer_max_side < 3.15 )
+        _viewer_horiz_angle = std::max(-_viewer_max_side, std::min(_viewer_max_side, _viewer_horiz_angle));
+    else if ( _viewer_horiz_angle > C_PI )
+        _viewer_horiz_angle -= C_2PI;
+    else if ( _viewer_horiz_angle < -C_PI )
+        _viewer_horiz_angle += C_2PI;
+}
+
+// As the enemy stations (AI_doMove): only the heading, _maxrot at most, from a tenth of it to all of it in a second.
+// The guns turn with it
+void NC_STACK_yparobo::CoopFlyTurn(const vec2d &dir, float dt)
+{
+    const vec2d ahead = _rotation.AxisZ().XZ();
+    const float la = ahead.length();
+
+    if ( la <= 0.0001 || dir.length() <= 0.0001 )
+        return;
+
+    float angle = clp_acos( dir.dot(ahead) / (la * dir.length()) );
+
+    if ( fabs(angle) < 0.001 )
+    {
+        _coopTurnSide = 0;
+        return;
+    }
+
+    angle = std::min(angle, (float)_maxrot * dt);
+
+    if ( ahead.cross(dir) < 0.0 )
+        angle = -angle;
+
+    const int side = angle <= 0.0 ? -1 : 1;
+    if ( side != _coopTurnSide )
+        _coopTurnMs = 0;
+    _coopTurnSide = side;
+    _coopTurnMs += dt * 1000.0f;
+
+    angle *= std::min(1.0f, _coopTurnMs * 0.0009f + 0.1f);
+
+    sub_4A10E8(angle);
+    _roboColls.field_0 = 0.0; // (it is for checkCollisions, that does not run here)
+    CoopViewKeep(angle);
+}
+
+void NC_STACK_yparobo::CoopFollowYaw()
+{
+    const float yaw = atan2(-_rotation.m20, _rotation.m22);
+    const mat3x3 turn = mat3x3::RotateY(yaw);
+
+    float d = yaw - _coopYaw;
+    if ( d > C_PI )
+        d -= C_2PI;
+    else if ( d < -C_PI )
+        d += C_2PI;
+
+    const bool turned = _coopYawSet && d != 0.0;
+
+    if ( turned )
+        CoopViewKeep(d);
+
+    for (World::TRoboGun &gun : _roboGuns)
+    {
+        NC_STACK_ypagun *g = dynamic_cast<NC_STACK_ypagun *>(gun.gun_obj);
+        if ( !g )
+            continue;
+
+        // the one driven here: nobody sends its heading
+        if ( turned && g->_coopDrive == COOPDRIVE_LOCAL )
+            g->ypagun_func129(vec3d::OY(1.0), -d);
+
+        // where its limits are measured from (gun.dir: the one of the script, only the host turns its own)
+        vec3d dir = gun.dir;
+        if ( dir.normalise() > 0.001 )
+            g->_gunBasis = turn.Transpose().Transform(dir);
+    }
+
+    _coopYaw = yaw;
+    _coopYawSet = true;
+}
+
+void NC_STACK_yparobo::CoopFlyUpdate(update_msg *arg)
+{
+    // still settling on its height after arriving
+    const bool settling = !_coopFlying && _coopFlown && (_coopFlyVelY != 0.0 || fabs(_coopFlyWantY - _roboYPos) > 1.0) && _roboBeamTimePre <= 0;
+
+    if ( !_coopFlying && !settling )
+        return;
+
+    if ( _beam_time ) // going through the gate
+    {
+        _coopFlying = false;
+        _coopFlyVelY = 0.0;
+        _coopFlyWantY = _roboYPos;
+        _fly_dir_length = 0;
+        return;
+    }
+
+    const float dt = std::min(arg->frameTime, 200) * 0.001f;
+    if ( dt <= 0.0 )
+        return;
+
+    // as the enemy stations: force / mass, drag, and 6 units per unit of speed (NC_STACK_yparobo::Move)
+    const float mass = std::max(1.0f, (float)_mass), force = std::max(1000.0f, (float)_force), drag = std::max(10.0f, (float)_airconst_static);
+    const float acc = force / mass * 6.0f;
+    const float maxSpd = force / drag * 6.0f;
+    const float ACC_Y = 90.0, MAX_Y = 350.0;
+
+    _old_pos = _position;
+
+    if ( _coopFlying )
+    {
+        _coopFlyMs += arg->frameTime;
+
+        // (the handbrake and the blast waves change the speed)
+        vec3d vel = _coopFlyVel;
+        const float flySpd = _fly_dir_length * 6.0f;
+        if ( fabs(flySpd - vel.XZ().length()) > 1.0 || (flySpd > 1.0 && _fly_dir.XZ().dot(vel.XZ()) < 0.0) )
+            vel = _fly_dir.X0Z() * flySpd;
+
+        vec2d to = _coopFlyTarget.XZ() - _position.XZ();
+        const float dist = to.length();
+        vec2d dir = (dist > 0.001) ? to / dist : vec2d(0.0, 0.0);
+        const float spd = vel.XZ().length();
+
+        // what there is ahead, 10 times a second
+        _coopFlyProbe -= arg->frameTime;
+        if ( _coopFlyProbe <= 0 )
+        {
+            _coopFlyProbe = 100;
+            _coopFlyMaxSpd = maxSpd;
+            _coopFlyWantY = CoopFlyTop(_position.x, _position.z);
+
+            // every 120 units: a tower between two looks was seen too late (25-11). The faster, the further (braking
+            // from 700 takes 2500 units). Where it goes to and, if it is still going somewhere else (the order
+            // changed), where the speed takes it
+            // as high as the highest thing of the next sector and a half (more when it goes fast): it does not go up
+            // and down all the time; and no faster than it can climb it
+            auto need = [&](float y, float d)
+            {
+                if ( y < _coopFlyWantY )
+                    _coopFlyWantY = y;
+
+                const float climb = _roboYPos - y;
+                if ( climb > 30.0 )
+                {
+                    const float t = climb < MAX_Y * MAX_Y / ACC_Y ? 2.0f * sqrtf(climb / ACC_Y) : climb / MAX_Y + MAX_Y / ACC_Y;
+                    _coopFlyMaxSpd = std::min(_coopFlyMaxSpd, std::max(0.0f, d - 250.0f) / t);
+                }
+            };
+
+            for (int way = 0; way < 2; way++)
+            {
+                vec2d wd = dir;
+                float until = std::min(dist, std::max(1800.0f, spd * 5.5f));
+                if ( way == 1 )
+                {
+                    if ( spd < 60.0 )
+                        break;
+                    wd = vel.XZ() / spd;
+                    if ( wd.dot(dir) > 0.98 )
+                        break;
+                    until = spd * spd / (2.0f * 4.0f * acc) + 500.0f;
+                }
+                const vec2d side(-wd.y, wd.x);
+
+                for (float d = std::min(120.0f, until); ; d = std::min(d + 120.0f, until))
+                {
+                    const float y = CoopFlyTop(_position.x + wd.x * d, _position.z + wd.y * d, &side);
+
+                    need(y, d);
+
+                    if ( d >= until )
+                        break;
+                }
+
+                // and straight ahead, at two heights of what must be free below it: masts thinner than the looks
+                for (int k = -4; k <= 4 && until > 10.0f; k++)
+                    for (int h = 0; h < 2; h++)
+                    {
+                        ypaworld_arg136 ray;
+                        ray.stPos = vec3d(_position.x + side.x * k * 48.0f, _roboYPos + _height * (h ? 0.85f : 0.35f), _position.z + side.y * k * 48.0f);
+                        ray.vect = vec3d(wd.x * until, 0.0, wd.y * until);
+                        ray.flags = 0;
+                        _world->ypaworld_func136(&ray);
+
+                        if ( ray.isect )
+                        {
+                            const float d = (ray.isectPos.XZ() - ray.stPos.XZ()).length();
+                            float top = ray.isectPos.y;
+                            for (float in : {3.0f, 12.0f})
+                            {
+                                ypaworld_arg136 down;
+                                down.stPos = vec3d(ray.isectPos.x + wd.x * in, -25000.0, ray.isectPos.z + wd.y * in);
+                                down.vect = vec3d(0.0, 50000.0, 0.0);
+                                down.flags = 0;
+                                _world->ypaworld_func136(&down);
+                                if ( down.isect )
+                                    top = std::min(top, (float)down.isectPos.y);
+                            }
+                            need(top - _height, d);
+                        }
+                    }
+            }
+        }
+
+        // speed it should have: so that it can stop there with the same acceleration
+        float want = std::min(sqrtf(2.0f * acc * 0.9f * dist), std::min(maxSpd, _coopFlyMaxSpd));
+        vec2d wantV = dir * want;
+        vec2d dv = wantV - vel.XZ();
+        // braking is stronger than speeding up, as for the enemy stations (drag x3 and more). Braking = taking
+        // speed off the way it goes now, also when the new order is behind (26-11: «backear» did nothing,
+        // it was taken for speeding up: 4 times softer, ~12 s to turn back, and the station was lost)
+        const float stpUp = acc * std::max(0.1f, 1.0f - spd / maxSpd) * dt, stpBrake = acc * 4.0f * dt;
+        vec2d v = vel.XZ();
+        vec2d dvBrake(0.0, 0.0), dvUp = dv;
+        if ( spd > 0.001 )
+        {
+            const vec2d cur = v / spd;
+            const float along = dv.dot(cur);
+            if ( along < 0.0 )
+            {
+                dvBrake = cur * along;
+                dvUp = dv - dvBrake;
+            }
+        }
+        const float lb = dvBrake.length(), lu = dvUp.length();
+        if ( lb > 0.0 )
+            v += dvBrake * (std::min(lb, stpBrake) / lb);
+        if ( lu > 0.0 )
+            v += dvUp * (std::min(lu, stpUp) / lu);
+
+        const float move = v.length() * dt;
+        if ( dist <= 4.0 || (move >= dist && v.dot(dir) > 0.0) )
+        {
+            _position.x = _coopFlyTarget.x;
+            _position.z = _coopFlyTarget.z;
+            v = vec2d(0.0, 0.0);
+            _coopFlying = false;
+            _coopFlyWantY = CoopFlyTop(_position.x, _position.z);
+            const Common::Point sc = World::PositionToSectorID(_position);
+            ypa_log_out("COOP FLY: arrived at sector %d,%d after %d ms, energy %d, height %.0f -> %.0f\n", sc.x, sc.y, _coopFlyMs, _energy, _roboYPos, _coopFlyWantY);
+        }
+        else
+        {
+            _position.x += v.x * dt;
+            _position.z += v.y * dt;
+        }
+
+        if ( _coopFlying && dist >= 100.0 )
+            CoopFlyTurn(dir, dt);
+
+        _coopFlyVel = vec3d(v.x, 0.0, v.y);
+        _fly_dir_length = v.length() / 6.0;
+        if ( _fly_dir_length > 0.0001 )
+            _fly_dir = vec3d(v.x / (_fly_dir_length * 6.0), 0.0, v.y / (_fly_dir_length * 6.0));
+        else
+            _fly_dir_length = 0.0;
+
+        // the engine can be heard
+        _soundcarrier.Sounds[0].Pitch = _pitch + (int)(6000.0f * std::min(1.0f, (float)v.length() / maxSpd));
+    }
+
+    // height
+    const float dy = _coopFlyWantY - _roboYPos;
+    float wantVy = sqrtf(2.0f * ACC_Y * 0.8f * fabs(dy));
+    wantVy = std::min(wantVy, MAX_Y) * (dy < 0.0 ? -1.0f : 1.0f);
+    const float sy = ACC_Y * dt;
+    _coopFlyVelY += std::max(-sy, std::min(sy, wantVy - _coopFlyVelY));
+    const float my = _coopFlyVelY * dt;
+    if ( fabs(dy) < 1.0 || (fabs(my) >= fabs(dy) && my * dy > 0.0) )
+    {
+        _roboYPos = _coopFlyWantY;
+        _coopFlyVelY = 0.0;
+    }
+    else
+        _roboYPos += my;
+
+    CorrectPositionInLevelBox(NULL);
+}
+
 void NC_STACK_yparobo::sub_4A1270(const vec3d &vaxis, float angle)
 {
     for (World::TRoboGun &gun : _roboGuns)
@@ -1024,6 +1398,22 @@ size_t NC_STACK_yparobo::checkCollisions(float a2)
     return 0;
 }
 
+void NC_STACK_yparobo::CoopPlaceGun(NC_STACK_ypabact *gunBact)
+{
+    for (World::TRoboGun &gun : _roboGuns)
+    {
+        if (gun.gun_obj == gunBact)
+        {
+            bact_arg80 v11;
+            v11.pos = _position + _rotation.Transpose().Transform(gun.pos);
+            v11.field_C = 4;
+
+            gun.gun_obj->SetPosition(&v11);
+            return;
+        }
+    }
+}
+
 void NC_STACK_yparobo::wallow(update_msg *arg)
 {
     _position.y = sin(arg->gTime * C_PI / 3000.0) * 25.0 + _roboYPos;
@@ -1193,7 +1583,7 @@ void NC_STACK_yparobo::AI_doMove(update_msg *arg)
                 else
                 {
                     if ( fabs(_target_dir.y) < 0.7 )
-                        _fly_dir_length *= 0.35;
+                        _fly_dir_length *= FrameDecay(0.35, arg->frameTime);
                 }
 
                 if ( v14 && _roboWFlags & 2 )
@@ -1205,7 +1595,7 @@ void NC_STACK_yparobo::AI_doMove(update_msg *arg)
         else
         {
             _airconst *= 3.0;
-            _fly_dir_length *= 0.8;
+            _fly_dir_length *= FrameDecay(0.8, arg->frameTime);
 
             if ( fabs(_fly_dir.x * _fly_dir_length) < 0.1 && fabs(_fly_dir.z * _fly_dir_length) < 0.1 )
             {
@@ -1390,6 +1780,8 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
         break;
 
     case World::DOACTION_ADD_UNIT1:
+        if ( _world->_coopRemoteOrder && arg->energy > _roboEnergyLife ) // COOP: the copilot's copy of the battery was behind
+            log_netlog("COOP: copilot's new squad: no energy (%d > %d)\n", arg->energy, _roboEnergyLife);
         if ( arg->energy <= _roboEnergyLife )
         {
             arg146.pos = arg->target_point;
@@ -1434,6 +1826,7 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
                     nvMsg.id = newbact->_gid;
                     nvMsg.kind = 1;
                     nvMsg.commandID = newbact->_commandID;
+                    nvMsg.np[0] = _world->_coopRemoteOrder ? 1 : 0; // COOP: the copilot selects it
 
                     _world->NetBroadcastMessage(&nvMsg, sizeof(nvMsg), true);
                 }
@@ -1449,7 +1842,8 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
                 newbact->_host_station = this;
                 _roboEnergyLife -= arg->energy;
                 
-                _world->SetCmdrIdToSelect(newbact->_commandID); // Select it for add next units
+                if ( !_world->_coopRemoteOrder ) // COOP: do not steal the host's selection
+                    _world->SetCmdrIdToSelect(newbact->_commandID); // Select it for add next units
 
                 _world->HistoryAktCreate(newbact);
             }
@@ -1535,7 +1929,11 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
         break;
 
     case World::DOACTION_10:
-        if ( !(_roboState & ROBOSTATE_MOVE) )
+        if ( _world->CoopFlyOn() )
+        {
+            CoopFlyTo(arg->target_point);
+        }
+        else if ( !(_roboState & ROBOSTATE_MOVE) )
         {
             SFXEngine::SFXe.startSound(&_soundcarrier, 9);
 
@@ -1715,7 +2113,43 @@ void NC_STACK_yparobo::HandleUserCommands(update_msg *arg)
         return;
 
     if ( getBACT_inputting() || IsPlayerRobo() )
-        doUserCommands(arg);
+    {
+        if ( _world->_coopCopilot )
+        {
+            // COOP: the station owner executes the order (UAMSG_COOPORDER)
+            switch ( arg->user_action )
+            {
+            case World::DOACTION_2:
+            case World::DOACTION_ADD_UNIT1:
+            case World::DOACTION_ADD_UNIT2:
+            case World::DOACTION_6:
+            case World::DOACTION_10:
+            case World::DOACTION_WP_BEGIN:
+            case World::DOACTION_WP_ADD:
+            case World::DOACTION_WP_CYCLE:
+                _world->CoopSendOrder(*arg);
+                break;
+            default:
+                break;
+            }
+        }
+        else
+            doUserCommands(arg);
+    }
+}
+
+void NC_STACK_yparobo::ExecRemoteUserCommands(update_msg *arg)
+{
+    if ( _kidRef.IsListType(World::BLIST_CACHE) )
+        return;
+
+    if (_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2))
+        return;
+
+    if ( _status != BACT_STATUS_NORMAL)
+        return;
+
+    doUserCommands(arg);
 }
 
 int NC_STACK_yparobo::FindBestBldRadar()
@@ -1864,6 +2298,8 @@ void NC_STACK_yparobo::buildRadar(update_msg *arg)
 
                     if ( _world->ypaworld_func148(&arg148) )
                     {
+                        yparobo_NetSendStartBuild(_world, arg148); // COOP campaign: the copilot builds it too
+
                         const World::TBuildingProto &proto = _world->GetBuildProtos().at(build_id);
 
                         if ( _roboBuildSpare >= proto.Energy )
@@ -2025,6 +2461,8 @@ void NC_STACK_yparobo::buildPower(update_msg *arg)
 
                         if ( _world->ypaworld_func148(&arg148) )
                         {
+                            yparobo_NetSendStartBuild(_world, arg148); // COOP campaign: the copilot builds it too
+
                             const World::TBuildingProto &proto = _world->GetBuildProtos().at(bldid);
 
                             if ( _roboBuildSpare >= proto.Energy )
@@ -2190,6 +2628,8 @@ void NC_STACK_yparobo::buildSafe(update_msg *arg)
 
                     if ( _world->ypaworld_func148(&arg148) )
                     {
+                        yparobo_NetSendStartBuild(_world, arg148); // COOP campaign: the copilot builds it too
+
                         const World::TBuildingProto &proto = _world->GetBuildProtos().at(build_id);
 
                         if ( _roboBuildSpare >= proto.Energy )
@@ -2638,6 +3078,9 @@ void NC_STACK_yparobo::buildConquer()
     if ( enrg > v20 )
         v20 = enrg;
 
+    if ( CoopCampaignAI() )
+        v20 *= CoopForceScale();
+
     ypaworld_arg136 arg136;
     arg136.stPos = _position + _roboDockPos - vec3d::OY(100.0);
     arg136.vect = vec3d::OY(20000.0);
@@ -2758,6 +3201,21 @@ void NC_STACK_yparobo::buildDefense()
             if ( v9 >= 40000 )
                 v9 = 40000;
 
+            // COOP campaign difficulty: not half the squad and 40000 at most, but a share by difficulty (Normal
+            // 3/4, Hard all of it) up to 60000/80000, and more with more players. Not for the guns (120000)
+            if ( CoopCampaignAI() && arg132.tgt.pbact->_bact_type != BACT_TYPES_GUN )
+            {
+                const int d = _world->_GameShell->coopDifficulty;
+                const float k = CoopForceScale();
+                v9 = arg81.enrg_sum * UserData::CoopDefenseShare(d) * k;
+                if ( v9 < 15000 )
+                    v9 = 15000;
+                if ( v9 > UserData::CoopDefenseCap(d) * k )
+                    v9 = UserData::CoopDefenseCap(d) * k;
+                ypa_log_out("COOP AI: station %d defense %d vs squad %d (%s)\n", _owner, v9, arg81.enrg_sum,
+                            UserData::CoopDifficultyName(d));
+            }
+
             loct.energ = v9;
             loct.tgType = BACT_TGT_TYPE_UNIT;
             loct.tgt_bact = arg132.tgt.pbact;
@@ -2841,6 +3299,9 @@ void NC_STACK_yparobo::buildRobo()
             int v6 = arg132.tgt.pbact->_energy_max / 2;
             if ( v6 < 120000 )
                 v6 = 120000;
+
+            if ( CoopCampaignAI() )
+                v6 *= CoopForceScale();
 
             loct.energ = v6;
             loct.tgType = BACT_TGT_TYPE_UNIT;
@@ -3983,8 +4444,73 @@ float NC_STACK_yparobo::sub_4F4C6C(NC_STACK_ypabact *bact)
     return v8;
 }
 
+// COOP (station aggro): the squad doing the most damage to the
+// station that has no defence force on it yet. So if the players attack
+// from two sides, one defence goes against each. Value 300..499: above
+// normal closeness and below "enemy station next to it" (500).
+int NC_STACK_yparobo::CoopThreatDefenseTarget(int *cmdID, Common::Point *pCellId)
+{
+    if ( !CoopBetterAI() )
+        return -1;
+
+    CoopThreatDecay();
+
+    const TCoopThreat *best = NULL;
+
+    for ( const TCoopThreat &t : _coopThreat )
+    {
+        if ( !CoopThreatValid(t) || t.threat < 3.0 || !t.who->_commandID )
+            continue;
+
+        if ( t.who->_bact_type == BACT_TYPES_ROBO || t.who->_bact_type == BACT_TYPES_GUN )
+            continue;
+
+        if ( best && t.threat <= best->threat )
+            continue;
+
+        robo_arg128 arg128;
+        arg128.flags = 2;
+        arg128.tgType = BACT_TGT_TYPE_UNIT;
+        arg128.prim_comm_id = t.who->_commandID;
+        yparobo_func128(&arg128);
+
+        if ( arg128.comm_bacto ) // a force is already on its way to them
+            continue;
+
+        best = &t;
+    }
+
+    if ( !best )
+        return -1;
+
+    *cmdID = best->who->_commandID;
+    *pCellId = best->who->_cellId;
+
+    int v = 300 + (int)best->threat;
+    return v > 499 ? 499 : v;
+}
+
+bool NC_STACK_yparobo::CoopCampaignAI() const
+{
+    return CoopBetterAI() && _world->_GameShell->netCoopMode == UserData::NETMODE_COOPCAMPAIGN;
+}
+
+// COOP: the forces against the players grow with how many they are. At 2 (the coop of always) x1,
+// x1.25 at 3, x1.5 at 4 (players in the roster of the host, who runs the AI)
+float NC_STACK_yparobo::CoopForceScale() const
+{
+    const int n = _world->CoopRosterCount();
+    return n <= 2 ? 1.0f : 1.0f + 0.25f * (n - 2);
+}
+
 int NC_STACK_yparobo::yparobo_func70__sub6__sub5(int *a2, Common::Point *pCellId)
 {
+    {
+        int coop = CoopThreatDefenseTarget(a2, pCellId);
+        if ( coop > 0 )
+            return coop;
+    }
+
     float v32 = -0.5;
 
     int v29 = 0;
@@ -4167,10 +4693,16 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub7()
 
 void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
 {
+    // COOP campaign difficulty: the waits between attacks (budget of the level and game.timeline) run out
+    // faster. Also the first wait of the level. Only conquer, defense, attack on stations and recon
+    int dtAtk = arg->frameTime;
+    if ( CoopCampaignAI() )
+        dtAtk = arg->frameTime * UserData::CoopDelaySpeed(_world->_GameShell->coopDifficulty);
+
     int v6 = 1;
     if ( _roboNewAI )
     {
-        _roboConqDelay -= arg->frameTime;
+        _roboConqDelay -= dtAtk;
         if ( _roboConqDelay > 0 )
             v6 = 0;
     }
@@ -4226,7 +4758,7 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
     v6 = 1;
     if ( _roboNewAI )
     {
-        _roboEnemyDelay -= arg->frameTime;
+        _roboEnemyDelay -= dtAtk;
 
         if ( _roboEnemyDelay > 0 )
             v6 = 0;
@@ -4234,6 +4766,19 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
 
     if ( yparobo_func70__sub6__sub13() )
         v6 = 1;
+
+    // COOP: if it is under attack and there is an attacker with no defence on it, do not wait
+    // for the delay, but at most once every 10 s (end-of-campaign stations
+    // have energy to spare: without this, a new defence as soon as
+    // the previous one dies). The other limits of the original stay: it does not spend
+    // below 20 %, one dock only, forces of 40000 at most.
+    int coopCmd = 0;
+    Common::Point coopCell;
+    if ( !v6 && _clock - _coopDefenseClock > 10000 && CoopThreatDefenseTarget(&coopCmd, &coopCell) > 0 )
+    {
+        v6 = 1;
+        _coopDefenseClock = _clock;
+    }
 
     if ( _roboEpDefense && v6 )
     {
@@ -4267,7 +4812,7 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
     v6 = 1;
     if ( _roboNewAI )
     {
-        _roboDangerDelay -= arg->frameTime;
+        _roboDangerDelay -= dtAtk;
         if ( _roboDangerDelay > 0 )
             v6 = 0;
     }
@@ -4507,7 +5052,7 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
     v6 = 1;
     if ( _roboNewAI )
     {
-        _roboExploreDelay -= arg->frameTime;
+        _roboExploreDelay -= dtAtk;
         if ( _roboExploreDelay > 0 )
             v6 = 0;
     }
@@ -4576,12 +5121,17 @@ void NC_STACK_yparobo::AI_layer3(update_msg *arg)
         if ( _roboState & ROBOSTATE_MOVE )
             doBeamUpdate(arg->frameTime);
 
-        if ( !a4 || ! CollisionWithBact(arg->frameTime) )
+        // (COOP: flying it goes over the other stations; with one in the sector any aircraft made it bounce)
+        if ( !a4 || _coopFlying || ! CollisionWithBact(arg->frameTime) )
         {
-            checkCollisions(arg->frameTime * 0.001);
+            if ( !(IsPlayerRobo() && _coopFlown) ) // (COOP: CoopFlyUpdate looks at what there is ahead itself)
+                checkCollisions(arg->frameTime * 0.001);
 
             if ( IsPlayerRobo() )
+            {
+                CoopFlyUpdate(arg);
                 wallow(arg);
+            }
             else
                 AI_doMove(arg);
 
@@ -4669,6 +5219,18 @@ void NC_STACK_yparobo::yparobo_func71__sub0(update_msg *arg)
     }
 }
 
+void NC_STACK_yparobo::CoopCopilotViewUpdate(update_msg *arg)
+{
+    if ( _status != BACT_STATUS_NORMAL )
+        return;
+
+    yparobo_func71__sub0(arg);
+
+    _viewer_rotation = _coopYawSet ? mat3x3::RotateY(_coopYaw) : _rotation; // (it stands upright: CoopFollowYaw)
+    _viewer_rotation = mat3x3::RotateY(_viewer_horiz_angle) * _viewer_rotation;
+    _viewer_rotation = mat3x3::RotateX(_viewer_vert_angle) * _viewer_rotation;
+}
+
 void NC_STACK_yparobo::User_layer(update_msg *arg)
 {
     int a4 = getBACT_bactCollisions();
@@ -4685,7 +5247,7 @@ void NC_STACK_yparobo::User_layer(update_msg *arg)
         if ( _roboState & ROBOSTATE_MOVE )
             doBeamUpdate(arg->frameTime);
 
-        if ( !a4 || !CollisionWithBact(arg->frameTime) )
+        if ( !a4 || _coopFlying || !CollisionWithBact(arg->frameTime) )
         {
             checkCommander();
             checkDanger();
@@ -4697,6 +5259,7 @@ void NC_STACK_yparobo::User_layer(update_msg *arg)
 
             //doUserCommands(arg);
             yparobo_func71__sub0(arg);
+            CoopFlyUpdate(arg);
             wallow(arg);
 
             _viewer_rotation = _rotation;
@@ -4787,6 +5350,7 @@ void NC_STACK_yparobo::Die()
     {
         hdMsg.msgID = UAMSG_HOSTDIE;
         hdMsg.owner = _owner;
+        hdMsg.hostID = _gid;
 
         if (_killer)
             hdMsg.killer = _killer->_gid;
@@ -4818,6 +5382,8 @@ void NC_STACK_yparobo::Die()
                 sbIt++;
 
                 subnode->_killer = _killer;
+                subnode->_killer_owner = _killer_owner; // (UAMSG_DEAD: the other side looks the killer up under this owner)
+                subnode->_coopDiedWithHost = true;
 
                 if ( _status_flg & BACT_STFLAG_CLEAN )
                     subnode->_status_flg |= BACT_STFLAG_CLEAN;
@@ -4844,6 +5410,8 @@ void NC_STACK_yparobo::Die()
             }
 
             node->_killer = _killer;
+            node->_killer_owner = _killer_owner;
+            node->_coopDiedWithHost = true;
 
             if ( _status_flg & BACT_STFLAG_CLEAN )
                 node->_status_flg |= BACT_STFLAG_CLEAN;
@@ -5115,6 +5683,10 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
             float v71 = v70 / 7000.0;
             if ( _owner == _pSector->owner )
             {
+                // COOP campaign difficulty: the enemy stations recharge faster (more units, more attacks);
+                // only what they gain, not what they lose on a foreign sector
+                if ( _world->_isCoop && _world->_GameShell->netCoopMode == UserData::NETMODE_COOPCAMPAIGN )
+                    v71 *= UserData::CoopDifficultyFactor(_world->_GameShell->coopDifficulty);
                 _roboBuildSpare += v71 * 0.15;
                 _roboVehicleSpare += v71 * 0.7;
                 _energy += v71 * 0.7;
@@ -5179,6 +5751,14 @@ void NC_STACK_yparobo::Renew()
 {
     NC_STACK_ypabact::Renew();
 
+    _coopFlying = false;
+    _coopFlown = false;
+    _coopFlyVel = vec3d();
+    _coopFlyVelY = 0.0;
+    _coopTurnSide = 0;
+    _coopTurnMs = 0;
+    _coopYawSet = false;
+
     _roboRadarValue = 0;
     _roboEnemyValue = 0;
     _roboPowerValue = 0;
@@ -5235,9 +5815,9 @@ void NC_STACK_yparobo::Renew()
     _roboTimeScale = System::IniConf::GameTimeLine.Get<int>();
 }
 
-void NC_STACK_yparobo::HandBrake(update_msg *)
+void NC_STACK_yparobo::HandBrake(update_msg *arg)
 {
-    _fly_dir_length *= 0.8;
+    _fly_dir_length *= FrameDecay(0.8, arg->frameTime);
     _thraction = 0;
     _roboFlotage = _mass * 9.80665;
 }
@@ -5541,6 +6121,10 @@ bool NC_STACK_yparobo::MakeSquad(const std::vector<int> &VhclIDS, vec3d pos, boo
     if ( !squad_commander )
         return false;
 
+    // (Taken from the cache of dead units it stays on that list until it gets a master: the next unit would be
+    // this same one, its own slave, and SetTarget recursed for ever. Only at run time: at level load the cache is empty)
+    squad_commander->_kidRef.Detach();
+
     squad_commander->setBACT_bactCollisions( getBACT_bactCollisions() );
 
     if ( !usable )
@@ -5705,6 +6289,21 @@ int NC_STACK_yparobo::placeMessage(robo_arg134 *arg)
     if ( !yparobo_func134__sub1(arg) )
         return 0;
 
+    // COOP: the copilot only mirrors the station, so its log stays empty; send it ours
+    if ( _world->_isNetGame && _world->_isCoop && !_world->_coopCopilot && this == _world->_userRobo )
+    {
+        uamessage_coopLog clMsg;
+        clMsg.msgID = UAMSG_COOPLOG;
+        clMsg.owner = _owner;
+        clMsg.unit = arg->unit ? arg->unit->_gid : 0;
+        clMsg.id = arg->field_4;
+        clMsg.pr1 = arg->field_8;
+        clMsg.pr2 = arg->field_C;
+        clMsg.pr3 = arg->field_10;
+        clMsg.pri = arg->field_14;
+        _world->NetBroadcastMessage(&clMsg, sizeof(clMsg), true);
+    }
+
     yw_arg159 v8;
     v8.Priority = arg->field_14;
     v8.unit = arg->unit;
@@ -5772,6 +6371,15 @@ int NC_STACK_yparobo::placeMessage(robo_arg134 *arg)
 
 void NC_STACK_yparobo::ypabact_func65__sub0()
 {
+    // COOP campaign: the station already went through the gate and the level ends
+    // once the copilot confirms; running this again would save the .fin without the
+    // (dead) station and start the beaming anew, clearing the buddies list
+    if ( _world->_coopEndSent )
+        return;
+
+    if ( _coopFlying && !_beam_time ) // COOP: flying over the gate is not going through it, it has to stop there
+        return;
+
     if ( _beam_time )
     {
         if ( _clock - _beam_time > 2000 )
@@ -5813,6 +6421,10 @@ void NC_STACK_yparobo::ypabact_func65__sub0()
     }
     else
     {
+        if ( _coopFlown ) // COOP: where it came from, as with the teleport (the .fin is saved there)
+        {
+            _old_pos = _coopFlyFrom;
+        }
 
         _position = World::SectorIDToCenterPos3( _cellId );
 
@@ -6200,6 +6812,23 @@ bool NC_STACK_yparobo::IsPlayerRobo() const
 
 
 
+
+// COOP campaign: AI stations run on the station machine; tell the copilot what they build
+static void yparobo_NetSendStartBuild(NC_STACK_ypaworld *world, const ypaworld_arg148 &arg148)
+{
+    if ( !world->_isNetGame )
+        return;
+
+    uamessage_startBuild sbMsg;
+    sbMsg.msgID = UAMSG_STARTBUILD;
+    sbMsg.owner = arg148.owner;
+    sbMsg.bproto = arg148.blg_ID;
+    sbMsg.sec_x = arg148.CellId.x;
+    sbMsg.sec_y = arg148.CellId.y;
+
+    world->NetBroadcastMessage(&sbMsg, sizeof(sbMsg), true);
+}
+
 NC_STACK_yparobo::NC_STACK_yparobo()
 {
     _roboFlotage = 0.;
@@ -6292,6 +6921,7 @@ NC_STACK_yparobo::NC_STACK_yparobo()
 
     _roboVehicleDuty = 0;  //For AI
     _roboVehicleCommandID = 0;  //For AI
+    _coopDefenseClock = -100000;
     _roboBuildingCellID = 0;  //For AI
     _roboBuildingCell = NULL;  //For AI
     _roboBuildingDuty = 0;  //For AI

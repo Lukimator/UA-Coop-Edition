@@ -33,7 +33,10 @@ public:
     static Common::Ini::Key GfxSolidFont;
     static Common::Ini::Key GfxVsync;
     static Common::Ini::Key GfxMaxFps;
+    static Common::Ini::Key GfxUiScale;
+    static Common::Ini::Key GfxBarScale;
     static Common::Ini::Key GfxNewSky;
+    static Common::Ini::Key GfxWideFov;
     static Common::Ini::Key GfxSkyDistance;
     static Common::Ini::Key GfxSkyLength;
     static Common::Ini::Key GfxAdditionalModes;
@@ -183,6 +186,7 @@ public:
     
     static Common::Ini::Key NetGmode;
     static Common::Ini::Key NetVersionCheck;
+    static Common::Ini::Key NetPort;
     
     static Common::Ini::Key GameDebug;
     
@@ -191,6 +195,7 @@ public:
     
     static Common::Ini::Key NetGameExclusiveGem;
     static Common::Ini::Key NetWaitStart;
+    static Common::Ini::Key NetCoop;
     static Common::Ini::Key NetKickoff;
     
     static Common::Ini::Key ParticlesLimit;

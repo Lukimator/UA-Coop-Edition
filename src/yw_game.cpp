@@ -13,9 +13,28 @@
 #include "font.h"
 #include "gui/uacommon.h"
 #include "system/inivals.h"
+#include "hdfx.h"
+#include "ypamissile.h"
+static void yw_testDebriefHistory(NC_STACK_ypaworld *yw);
+void yw_testTakeGems(NC_STACK_ypaworld *yw);
 
 extern uint32_t bact_id;
 
+
+// COOP (Remastered): the loading screen enlarged x4 (MC2RES/disk640_hd.jpg)
+static SDL_Surface *s_diskHd = NULL;
+
+void freeDisk_screen(NC_STACK_bitmap *disk)
+{
+    if ( s_diskHd )
+    {
+        GFX::Engine.ShellBkgForget(s_diskHd);
+        SDL_FreeSurface(s_diskHd);
+        s_diskHd = NULL;
+    }
+    if ( disk )
+        disk->Delete();
+}
 
 NC_STACK_bitmap * loadDisk_screen(NC_STACK_ypaworld *yw)
 {
@@ -35,6 +54,12 @@ NC_STACK_bitmap * loadDisk_screen(NC_STACK_ypaworld *yw)
     NC_STACK_bitmap *disk = Utils::ProxyLoadImage({
         {NC_STACK_rsrc::RSRC_ATT_NAME, std::string(v3)},
         {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1}});
+
+    if ( disk && GFX::Engine.Remaster() )
+    {
+        freeDisk_screen(NULL);
+        s_diskHd = GFX::Engine.LoadHdPicture("rsrc:disk640_hd.jpg");
+    }
 
     Common::Env.SetPrefix("rsrc", oldRsrc);
 
@@ -60,13 +85,28 @@ void draw_splashScreen(NC_STACK_ypaworld *yw, NC_STACK_bitmap *splashScreen)
         GFX::Engine.SetCursor(v4.pointer_id, 0);
 
         GFX::Engine.BeginFrame();
-        GFX::Engine.raster_func202(&a4);
+        if ( s_diskHd )
+            GFX::Engine.SetShellBkg(s_diskHd, NULL, true); // black sides, its own shape
+        else
+            GFX::Engine.raster_func202(&a4);
         GFX::Engine.EndFrame();
 
         GFX::Engine.BeginFrame();
-        GFX::Engine.raster_func202(&a4);
+        if ( s_diskHd )
+            GFX::Engine.SetShellBkg(s_diskHd, NULL, true); // black sides, its own shape
+        else
+            GFX::Engine.raster_func202(&a4);
         GFX::Engine.EndFrame();
     }
+}
+
+// COOP (Remastered): the tip inside the 4:3 picture when the screen is wider (its sides are black)
+static int SplashTextX(NC_STACK_ypaworld *yw)
+{
+    const int w = yw->_screenSize.x, w43 = yw->_screenSize.y * 4 / 3;
+    if ( s_diskHd && w > w43 )
+        return (w - w43) / 2 + w43 / 7;
+    return w / 7;
 }
 
 void drawSplashScreenWithTOD(NC_STACK_ypaworld *yw, NC_STACK_bitmap *splashScreen, const std::string &text)
@@ -88,13 +128,19 @@ void drawSplashScreenWithTOD(NC_STACK_ypaworld *yw, NC_STACK_bitmap *splashScree
         GFX::Engine.SetCursor(v4.pointer_id, 0);
 
         GFX::Engine.BeginFrame();
-        GFX::Engine.raster_func202(&a4);
-        splashScreen_OutText(yw, text, yw->_screenSize.x / 7, yw->_screenSize.y / 5);
+        if ( s_diskHd )
+            GFX::Engine.SetShellBkg(s_diskHd, NULL, true); // black sides, its own shape
+        else
+            GFX::Engine.raster_func202(&a4);
+        splashScreen_OutText(yw, text, SplashTextX(yw), yw->_screenSize.y / 5);
         GFX::Engine.EndFrame();
 
         GFX::Engine.BeginFrame();
-        GFX::Engine.raster_func202(&a4);
-        splashScreen_OutText(yw, text, yw->_screenSize.x / 7, yw->_screenSize.y / 5);
+        if ( s_diskHd )
+            GFX::Engine.SetShellBkg(s_diskHd, NULL, true); // black sides, its own shape
+        else
+            GFX::Engine.raster_func202(&a4);
+        splashScreen_OutText(yw, text, SplashTextX(yw), yw->_screenSize.y / 5);
         GFX::Engine.EndFrame();
     }
 }
@@ -205,6 +251,21 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     _dbgTotalRoboCountMax = 0;
     
     _playerOwner = 0;
+
+    // COOP: the end of the last coop level must not stay; with _coopEndSent
+    // left on, the station of a later solo game never leaves through the gate
+    _coopEndSent = false;
+    _coopEndAcked = false;
+    _coopEndState = 0;
+    _coopNvOrphans.clear();
+
+    if ( !_isNetGame )
+    {
+        _isCoop = false; // (25-11: it stayed on in the solo levels after a coop one)
+        _coopCopilot = false;
+        _coopCampaign = false;
+        _coopBackToLobby = false;
+    }
     
     /* Set hidden fractions to default world's*/
     _hiddenFractions = _worldHiddenFractions;
@@ -256,7 +317,7 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     if ( diskScreenImage )
     {
         drawSplashScreenWithTOD(this, diskScreenImage, Locale::Text::ToD(tod, " "));
-        diskScreenImage->Delete();
+        freeDisk_screen(diskScreenImage);
     }
 
     _profileFramesCount = 0;
@@ -309,6 +370,9 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
                 ok = 1;
         }
     }
+
+    if ( ok )
+        GFX::Engine.PreloadHdTiles(); // COOP: no hitch the first time a window or the map opens
 
     FFeedback_Init();
 
@@ -682,6 +746,7 @@ void NC_STACK_ypaworld::InitBuddies()
             NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
 
             robo->MakeSquad(VhclIDS, squadPos, true); //robo 133 method
+            ypa_log_out("BUDDIES: squad %d of %d units (type %d) arrives with the station\n", squad_sn + 1, (int)VhclIDS.size(), VhclIDS.empty() ? -1 : VhclIDS[0]);
 
             squad_sn++;
         }
@@ -1463,6 +1528,7 @@ NC_STACK_ypabact *NC_STACK_ypaworld::yw_createUnit( int model_id)
         if (unit->_bact_type == model_id)
         {
             bacto = unit;
+            bacto->_hdFxHide = false; // COOP: reused for anything: only StartDestFX sets it again
             break;
         }
     }
@@ -1604,7 +1670,8 @@ void NC_STACK_ypaworld::yw_renderSky(baseRender_msg *rndr_params)
 
         rndr_params->maxZ = 32000.0;
         rndr_params->flags = GFX::RFLAGS_SKY | GFX::RFLAGS_COMPUTED_COLOR;
-        if ( System::IniConf::GfxNewSky.Get<bool>() )
+        // COOP: the skies are domes of ~3600: with more view they would hide what is behind
+        if ( System::IniConf::GfxNewSky.Get<bool>() || ViewScale() > 1.0 )
             rndr_params->flags |= GFX::RFLAGS_DISABLE_ZWRITE;
 
         _skyObject->Render(rndr_params, NULL);
@@ -1624,6 +1691,10 @@ bool NC_STACK_ypaworld::IsVisibleMapPos(vec2d pos)
 
     Common::Point dist = _viewerBact->_cellId.AbsDistance( pt ); 
     if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
+        return true;
+
+    // COOP: only used to draw
+    if ( ViewScale() > 1.0 && (pos - _viewerPosition.XZ()).length() < ViewScale() * VIEW_EDGE )
         return true;
 
     return false;
@@ -1804,10 +1875,34 @@ void NC_STACK_ypaworld::PrepareAllFillers()
 
 
 
-TRenderingSector rendering_sectors[YW_RENDER_SECTORS_DEF * 2][ YW_RENDER_SECTORS_DEF * 2];
+// (one more than the sectors drawn: the fillers look at the next one)
+TRenderingSector rendering_sectors[2 * NC_STACK_ypaworld::VIEW_HALF_MAX + 2][2 * NC_STACK_ypaworld::VIEW_HALF_MAX + 2];
+static int s_renderSide = 9; // sectors of rendering_sectors in use, each way
+
+float NC_STACK_ypaworld::ViewScale() const
+{
+    if ( _renderSectors < 9 || !GFX::Engine.Remaster() || (_isNetGame && !_isCoop) )
+        return 1.0;
+    static float forced = -1.0; // tests (SDL_getenv gives a buffer it uses again: not kept)
+    if ( forced < 0.0 )
+    {
+        const char *e = SDL_getenv("UA_VIEW");
+        forced = e ? std::min(2.0, std::max(1.0, atof(e))) : 0.0;
+    }
+    if ( forced > 0.0 )
+        return forced;
+    return 1.0 + 0.5 * GFX::Engine.ViewStep();
+}
+
+float NC_STACK_ypaworld::ViewPickLimit() const
+{
+    const float scale = ViewScale();
+    return scale > 1.0 ? scale * VIEW_DARK * VIEW_FOGEND : _normalVizLimit;
+}
 
 void NC_STACK_ypaworld::RenderFillers(baseRender_msg *arg)
 {
+    const int _renderSectors = s_renderSide; // only drawing
     //Render landscape linking parts
     for (int i = 0; i < _renderSectors; i++)
     {
@@ -1854,6 +1949,88 @@ void NC_STACK_ypaworld::RenderFillers(baseRender_msg *arg)
     }
 }
 
+NC_STACK_ypamissile *NC_STACK_ypaworld::PipMissile()
+{
+    if ( !_pipMissile )
+        return NULL;
+    // still one of the shots of the unit the player is in (pointers of shots that ended are not used)
+    bool alive = false;
+    if ( _viewerBact && _viewerBact->_bact_type != BACT_TYPES_MISSLE )
+        for ( NC_STACK_ypamissile *m : _viewerBact->_missiles_list )
+            if ( m == _pipMissile )
+            {
+                alive = m->_status != BACT_STATUS_DEAD;
+                break;
+            }
+    if ( !alive )
+        _pipMissile = NULL;
+    return _pipMissile;
+}
+
+void NC_STACK_ypaworld::RenderMissilePip(base_64arg *bs64)
+{
+    NC_STACK_ypamissile *m = PipMissile();
+    if ( !m || !GFX::Engine.Remaster() )
+        return;
+
+    // window: same shape as the screen (same projection), right side under the top bar
+    const float FW = 0.30f, FX = 1.0f - FW - 0.012f, FY = 0.085f;
+
+    static TF::TForm3D cam;
+    if ( m->_oflags & BACT_OFLAG_EXTRAVIEW )
+    {
+        cam.Pos = m->_position + m->_rotation.Transpose().Transform(m->_viewer_position);
+        cam.SclRot = m->_viewer_rotation;
+    }
+    else
+    {
+        cam.Pos = m->_position;
+        cam.SclRot = m->_rotation;
+    }
+    GFX::Engine.matrixAspectCorrection(cam.SclRot, false);
+
+    TF::TForm3D *prevView = TF::Engine.GetViewPoint();
+    NC_STACK_ypabact *prevViewer = _viewerBact;
+    const vec3d prevPos = _viewerPosition;
+    const mat3x3 prevRot = _viewerRotation;
+    const uint32_t unitFlags = prevViewer->_oflags, shotFlags = m->_oflags;
+    const int prevPolys = _polysCount;
+
+    // the unit is seen from the shot, the shot (camera) is not
+    prevViewer->_oflags &= ~BACT_OFLAG_VIEWER;
+    m->_oflags |= BACT_OFLAG_VIEWER;
+    TF::Engine.SetViewPoint(&cam);
+    _viewerBact = m;
+    _viewerPosition = cam.Pos;
+    _viewerRotation = m->_rotation;
+
+    GFX::Engine.PipBegin(FX, FY, FW, FW);
+    base_64arg b = *bs64;
+    b.DTime = 0; // nothing moves twice
+    _pipPass = true;
+    RenderGame(&b, 0);
+    _pipPass = false;
+    GFX::Engine.PipEnd();
+
+    _viewerBact = prevViewer;
+    _viewerPosition = prevPos;
+    _viewerRotation = prevRot;
+    prevViewer->_oflags = unitFlags;
+    m->_oflags = shotFlags;
+    TF::Engine.SetViewPoint(prevView);
+    if ( prevView )
+        prevView->CalcGlobal();
+    _polysCount = prevPolys;
+
+    // frame on the 2D layer
+    const float X = FX * _screenSize.x, Y = FY * _screenSize.y, W = FW * _screenSize.x, H = FW * _screenSize.y;
+    const float t = std::max(1.0f, 1.5f * GFX::Engine.HudUnitPx());
+    GFX::Engine.HudFillRectPx(X - t, Y - t, W + 2 * t, t, 120, 205, 235, 230);
+    GFX::Engine.HudFillRectPx(X - t, Y + H, W + 2 * t, t, 120, 205, 235, 230);
+    GFX::Engine.HudFillRectPx(X - t, Y, t, H, 120, 205, 235, 230);
+    GFX::Engine.HudFillRectPx(X + W, Y, t, H, 120, 205, 235, 230);
+}
+
 void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 {
     if ( !_viewerBact )
@@ -1873,55 +2050,99 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 
     rndrs.minZ = 1.0;
 
-    if ( _renderSectors == 5 )
+    const float viewScale = ViewScale();
+    const float viewEdge = viewScale * VIEW_EDGE;
+    GFX::Engine.FogEnd = 0.0;
+    if ( viewScale > 1.0 )
+    {
+        GFX::Engine.FogEnd = viewScale * VIEW_DARK * VIEW_FOGEND;
+        GFX::Engine.FogLen = viewScale * VIEW_DARK * VIEW_FOGLEN;
+        GFX::Engine.FogClip = viewEdge;
+        rndrs.maxZ = viewEdge + 100.0;
+    }
+    else if ( _renderSectors == 5 )
         rndrs.maxZ = 1500.0;
     else
         rndrs.maxZ = 3500.0;
 
-    int v6 = _renderSectors - 1;
-
-    for (int j = 0; j < v6; j++)
+    for (auto &col : rendering_sectors)
     {
-        for (int i = 0; i < v6; i++)
+        for (TRenderingSector &sct : col)
         {
-            rendering_sectors[j][i].dword4 = 0;
-            rendering_sectors[j][i].dword8 = 0;
+            sct.dword4 = 0;
+            sct.dword8 = 0;
         }
     }
 
-    int v29 = v6 / 2;
-    for (int i = 0; i <= v29; i++)
+    if ( viewScale > 1.0 )
     {
-        int v28 = v29 - i;
+        // COOP: every sector that reaches into the circle (the original: 9 sectors in a rhombus)
+        const int half = std::min((int)VIEW_HALF_MAX, (int)ceilf((viewEdge + 600.0) / 1200.0));
+        s_renderSide = 2 * half + 1;
+        const vec2d vp = _viewerPosition.XZ();
 
-        for (int j = -i; j <= i; j++)
+        for (int j = -half; j <= half; j++)
         {
-            TRenderingSector *sct = &rendering_sectors[v29 + j][v29 - v28];
+            for (int i = -half; i <= half; i++)
+            {
+                TRenderingSector *sct = &rendering_sectors[half + j][half + i];
+                const Common::Point id = _viewerBact->_cellId + Common::Point(j, i);
+                if ( !IsSector(id) )
+                    continue;
 
-            RenderAdditionalBeeBox( _viewerBact->_cellId + Common::Point(j, -v28), 
-                                    sct, &rndrs);
-
-            if ( sct->dword4 )
-                RenderSector(sct, &rndrs);
-
+                const vec2d c = World::SectorIDToCenterPos3(id).XZ();
+                const double dx = std::max(0.0, fabs(c.x - vp.x) - 600.0), dy = std::max(0.0, fabs(c.y - vp.y) - 600.0);
+                if ( dx * dx + dy * dy < viewEdge * viewEdge )
+                {
+                    RenderAdditionalBeeBox(id, sct, &rndrs);
+                    if ( sct->dword4 )
+                        RenderSector(sct, &rndrs);
+                }
+                else // only its height, for the fillers of the next one
+                {
+                    sct->dword4 = 1;
+                    sct->p_cell = &_cells(id);
+                }
+            }
         }
-
-        if ( -v28 != v28 )
+    }
+    else
+    {
+        s_renderSide = _renderSectors;
+        const int v29 = (_renderSectors - 1) / 2;
+        for (int i = 0; i <= v29; i++)
         {
+            int v28 = v29 - i;
+
             for (int j = -i; j <= i; j++)
             {
-                TRenderingSector *sct = &rendering_sectors[v29 + j][v29 + v28];
+                TRenderingSector *sct = &rendering_sectors[v29 + j][v29 - v28];
 
-                RenderAdditionalBeeBox( _viewerBact->_cellId + Common::Point(j, v28), 
+                RenderAdditionalBeeBox( _viewerBact->_cellId + Common::Point(j, -v28),
                                         sct, &rndrs);
 
                 if ( sct->dword4 )
                     RenderSector(sct, &rndrs);
+
+            }
+
+            if ( -v28 != v28 )
+            {
+                for (int j = -i; j <= i; j++)
+                {
+                    TRenderingSector *sct = &rendering_sectors[v29 + j][v29 + v28];
+
+                    RenderAdditionalBeeBox( _viewerBact->_cellId + Common::Point(j, v28),
+                                            sct, &rndrs);
+
+                    if ( sct->dword4 )
+                        RenderSector(sct, &rndrs);
+                }
             }
         }
     }
 
-    
+
     RenderSuperItems(&rndrs);
 
     RenderFillers(&rndrs);
@@ -1944,6 +2165,8 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 
     ParticleSystem().UpdateRender(&rrg, bs64->DTime);
 
+    HdFx::Collect(_timeStamp, TF::Engine.GetViewPoint()); // COOP (Remastered): animated explosions
+
     GFX::Engine.BeginScene();
     
     if ( _skyRender )
@@ -1952,6 +2175,10 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     GFX::Engine.Rasterize();
 
     GFX::Engine.EndScene();
+    GFX::Engine.FogEnd = 0.0;
+
+    if ( a2 && !_pipPass )
+        RenderMissilePip(bs64);
 
     if ( a2 )
     {
@@ -2053,8 +2280,19 @@ void NC_STACK_ypaworld::sb_0x456384(const Common::Point &cellId, int ownerid2, i
 
         if ( _isNetGame )
         {
-            if ( robo != _userRobo )
+            if ( !IsLocalAuthority(robo) )
+            {
                 v43 = 0;
+
+                // COOP campaign: the station machine creates these guns (and sends them
+                // with BUILDINGVHCL); skip their ids here too, or every unit created
+                // after them (level squads, buddies) gets a different id on each machine
+                if ( _coopCampaign && !a7 && robo && robo->_status != BACT_STATUS_DEAD )
+                {
+                    for ( size_t i = 0; i < bld->Guns.size() && bld->Guns[i].VhclID; i++ )
+                        bact_id++;
+                }
+            }
         }
 
         if ( !a7 )
@@ -2131,6 +2369,7 @@ void NC_STACK_ypaworld::sb_0x456384(const Common::Point &cellId, int ownerid2, i
                     bvMsg.msgID = UAMSG_BUILDINGVHCL;
                     bvMsg.tstamp = _timeStamp;
                     bvMsg.owner = ownerid2;
+                    bvMsg.hostID = robo->_gid;
 
                     NetBroadcastMessage(&bvMsg, sizeof(bvMsg), true);
                 }
@@ -2154,7 +2393,7 @@ void NC_STACK_ypaworld::DestroyAllGunsInSector(cellArea *cell)
         if ( _isNetGame )
         {
             // In netgame only destroy own units
-            if ( itUnit->_owner == _userUnit->_owner )
+            if ( NetSimulatesOwner(itUnit->_owner) )
             {
                 if ( itUnit->_status != BACT_STATUS_DEAD && itUnit->_status != BACT_STATUS_BEAM && itUnit->_status != BACT_STATUS_CREATE )
                 {
@@ -2182,6 +2421,10 @@ void NC_STACK_ypaworld::DestroyAllGunsInSector(cellArea *cell)
             }
         }
 
+        if ( _isNetGame && itUnit->_bact_type == BACT_TYPES_GUN && !v5 && itUnit->_status != BACT_STATUS_DEAD )
+            log_netlog("COOP GUNS: sector %d,%d keeps gun %x owner %d status %d (new building)\n", cell->CellId.x, cell->CellId.y, itUnit->_gid, itUnit->_owner, itUnit->_status);
+        if ( v5 && _isNetGame )
+            log_netlog("COOP GUNS: sector %d,%d destroys gun %x owner %d (new building)\n", cell->CellId.x, cell->CellId.y, itUnit->_gid, itUnit->_owner);
         if ( v5 )
         {
             bact_arg84 v8;
@@ -2342,6 +2585,22 @@ void NC_STACK_ypaworld::BuildingConstructUpdate(int dtime)
             rCell.PurposeType = cellArea::PT_NONE;
             rCell.PurposeIndex = 0;
 
+            // COOP 08-11: the builder's station died while it was building. Its sectors already went to the
+            // killer (ypaworld_func177) on one machine and not yet on the other, depending on when the news
+            // came: a power station ended up the dead owner's on the host and ours on the copilot (level 40).
+            // With no station of the builder left, the sector keeps the owner it has now (both see the same)
+            if ( _isNetGame && rCell.owner != bldProc.Owner )
+            {
+                bool builderAlive = false;
+                for ( NC_STACK_ypabact *u : _unitsList )
+                    if ( u->_bact_type == BACT_TYPES_ROBO && u->_owner == bldProc.Owner && u->_status != BACT_STATUS_DEAD )
+                        builderAlive = true;
+                if ( !builderAlive )
+                {
+                    log_netlog("COOP: building of owner %d at %d,%d ends with its station dead: stays owner %d\n", bldProc.Owner, bldProc.CellID.x, bldProc.CellID.y, rCell.owner);
+                    bldProc.Owner = rCell.owner;
+                }
+            }
             sb_0x456384(bldProc.CellID, bldProc.Owner, bldProc.BuildID, 0);
 
             if ( bldProc.Owner == _userRobo->_owner )
@@ -2464,7 +2723,7 @@ void ypaworld_func64__sub6(NC_STACK_ypaworld *yw)
             yw->_reloadRatioClamped[i] = (float)v15 / (float)v13[i];
             yw->_reloadRatioPositive[i] = (float)v15 / (float)v13[i];
 
-            if ( yw->_isNetGame )
+            if ( yw->NetRules() ) // COOP campaign: no unit limit, as in the campaign
             {
                 if ( yw->_levelUnitLimitType == 1 )
                 {
@@ -2796,8 +3055,60 @@ void NC_STACK_ypaworld::RefreshUnitPRT(NC_STACK_ypabact *unit, NC_STACK_ypabact 
 
 int ypaworld_func64__sub4(NC_STACK_ypaworld *yw, base_64arg *arg)
 {
-    if ( yw->_isNetGame )
+    if ( yw->_isNetGame && !yw->_isCoop )
         return 0;
+
+    // COOP: shared pause. Whoever pauses or resumes tells the other one; the
+    // network keeps running while paused so the other side's resume arrives.
+    if ( yw->_isNetGame )
+    {
+        // COOP join in progress: the game waits while a copilot gets the level
+        yw->CoopJipFrame();
+        bool jipHold = yw->_coopJipState != NC_STACK_ypaworld::COOPJIP_NONE;
+
+        if ( jipHold && !yw->_gamePaused )
+        {
+            yw->_gamePaused = true;
+            yw->_gamePausedTimeStamp = arg->TimeStamp;
+        }
+        else if ( !jipHold && yw->_coopJipRelease )
+        {
+            yw->_coopJipRelease = false;
+            if ( yw->_gamePaused && !yw->_coopJipWasPaused )
+            {
+                yw->_gamePaused = false;
+                arg->TimeStamp = yw->_gamePausedTimeStamp;
+                return 0;
+            }
+        }
+
+        if ( yw->_gamePaused )
+        {
+            yw->CoopPausedKeepAlive(); // the copilot must not take the pause for a lost host
+            yw_NetMsgHndlLoop(yw);
+        }
+
+        jipHold = yw->_coopJipState != NC_STACK_ypaworld::COOPJIP_NONE;
+
+        if ( yw->_coopPauseRequest > 0 && !yw->_gamePaused )
+        {
+            yw->_gamePaused = true;
+            yw->_gamePausedTimeStamp = arg->TimeStamp;
+        }
+        else if ( yw->_coopPauseRequest < 0 && yw->_gamePaused && !jipHold )
+        {
+            yw->_gamePaused = false;
+            arg->TimeStamp = yw->_gamePausedTimeStamp;
+        }
+        else if ( yw->_coopPauseRequest < 0 && jipHold && !yw->_coopCopilot )
+            yw->CoopSendPause(true); // COOP4: a copilot resumed while another one joins: not yet
+
+        bool had = yw->_coopPauseRequest != 0;
+        yw->_coopPauseRequest = 0;
+
+        if ( had && !yw->_gamePaused )
+            return 0;
+    }
 
     if ( !yw->_gamePaused )
     {
@@ -2805,14 +3116,22 @@ int ypaworld_func64__sub4(NC_STACK_ypaworld *yw, base_64arg *arg)
         {
             yw->_gamePaused = true;
             yw->_gamePausedTimeStamp = arg->TimeStamp;
+
+            if ( yw->_isNetGame )
+                yw->CoopSendPause(true);
         }
         return 0;
     }
 
-    if ( arg->field_8->KbdLastHit != Input::KC_NONE )
+    bool jipHold = yw->_coopJipState != NC_STACK_ypaworld::COOPJIP_NONE;
+
+    if ( arg->field_8->KbdLastHit != Input::KC_NONE && !jipHold )
     {
         yw->_gamePaused = false;
         arg->TimeStamp = yw->_gamePausedTimeStamp;
+
+        if ( yw->_isNetGame )
+            yw->CoopSendPause(false);
     }
     else
     {
@@ -2828,7 +3147,7 @@ int ypaworld_func64__sub4(NC_STACK_ypaworld *yw, base_64arg *arg)
 
         if ( arg->TimeStamp / 500 & 1 )
         {
-            const std::string v6 = Locale::Text::Common(Locale::CMN_PAUSED);
+            const std::string v6 = jipHold ? std::string("COPILOT JOINING - PLEASE WAIT") : Locale::Text::Common(Locale::CMN_PAUSED);
 
             CmdStream v10;
             v10.reserve(256);
@@ -3149,7 +3468,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub19__sub2__sub0__sub0(uint8_t activat
 
             if ( _isNetGame )
             {
-                if ( bct->_owner != _userUnit->_owner || bct->_owner == activate || bct->_status == BACT_STATUS_DEAD )
+                if ( !NetSimulatesOwner(bct->_owner) || bct->_owner == activate || bct->_status == BACT_STATUS_DEAD )
                     v9 = 0;
             }
             else if ( bct->_owner == activate || bct->_status == BACT_STATUS_DEAD )
@@ -3311,6 +3630,7 @@ void NC_STACK_ypaworld::VoiceMessageUpdate()
         if ( _voiceMessage.Carrier.Sounds[0].IsEnabled() )
         {
             SFXEngine::SFXe.UpdateSoundCarrier(&_voiceMessage.Carrier);
+
         }
         else
             _voiceMessage.Reset();
@@ -3382,7 +3702,13 @@ int NC_STACK_ypaworld::yw_RestoreVehicleData()
 
 void NC_STACK_ypaworld::EnableLevelPasses()
 {
-    if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
+    // COOP 08-11: a gate that does not exist (a level won with no gates, UA_TESTWIN on level 25) read garbage
+    if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED && (_levelInfo.GateCompleteID < 0 || _levelInfo.GateCompleteID >= (int)_levelInfo.Gates.size()) )
+    {
+        ypa_log_out("EnableLevelPasses: gate %d of %d does not exist\n", _levelInfo.GateCompleteID, (int)_levelInfo.Gates.size());
+        _globalMapRegions.MapRegions[ _levelInfo.LevelID ].Status = TMapRegionInfo::STATUS_COMPLETED;
+    }
+    else if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
     {
         TMapGate &gate = _levelInfo.Gates[ _levelInfo.GateCompleteID ];
 
@@ -3408,10 +3734,8 @@ void NC_STACK_ypaworld::NetReleaseMissiles(NC_STACK_ypabact *bact)
         bact->_missiles_list.pop_front();
         
         if ( misl->_primTtype == BACT_TGT_TYPE_UNIT )
-        {
             misl->_primT.pbact->DeleteAttacker(misl, 0);
-            misl->_primTtype = BACT_TGT_TYPE_NONE;
-        }
+        misl->_primTtype = BACT_TGT_TYPE_NONE; // (any kind of target: it goes to the cache of dead units)
 
         misl->CleanAttackersTarget();
 
@@ -3429,7 +3753,9 @@ void NC_STACK_ypaworld::sub_4F1BE8(NC_STACK_ypabact *bct)
     {
         NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>( bct );
 
-        if ( gun->IsRoboGun() )
+        // COOP (15-11): a station gun left without its station (the copilot closed at the end of the
+        // level, DeleteLevel -> NetRemove, after a game with units out of step with the host)
+        if ( gun && gun->IsRoboGun() && bct->_host_station )
         {
             for (World::TRoboGun &pgun : bct->_host_station->GetGuns())
             {
@@ -3616,8 +3942,1258 @@ void recorder_stoprec(NC_STACK_ypaworld *yw)
     rcrd->mfile.close();
 }
 
+// UA_TESTSPAWN (out of UA_TESTBENCH since 17-11, so that it works in a network test too)
+static void TestSpawn(NC_STACK_ypaworld *yw, int sinceMs)
+{
+        // UA_TESTSPAWN=<n>: at 2 s, n units for the player and n for the first enemy station, in squads of 10,
+        // between the two stations so that they fight
+        static bool spawned = false;
+        const char *sp = SDL_getenv("UA_TESTSPAWN");
+        if ( sp && !spawned && sinceMs > 2000 && yw->_userRobo )
+        {
+            spawned = true;
+            NC_STACK_yparobo *mine = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo), *foe = NULL;
+            for ( NC_STACK_ypabact *u : yw->_unitsList )
+                if ( u->_bact_type == BACT_TYPES_ROBO && u->_owner != yw->_userRobo->_owner && u->_status != BACT_STATUS_DEAD )
+                { foe = dynamic_cast<NC_STACK_yparobo *>(u); break; }
+            int n = atoi(sp);
+            for ( NC_STACK_yparobo *r : {mine, foe} )
+            {
+                if ( !r ) continue;
+                int vid = -1;
+                for ( NC_STACK_ypabact *k : r->GetKidList() )
+                    if ( k->_bact_type != BACT_TYPES_GUN && k->_status != BACT_STATUS_DEAD ) { vid = k->_vehicleID; break; }
+                if ( SDL_getenv("UA_TESTSPAWNVHCL") ) // (28-11: 7 = Warhammer, for COOP STUCK)
+                    vid = atoi(SDL_getenv("UA_TESTSPAWNVHCL"));
+                if ( vid < 0 ) { ypa_log_out("TESTSPAWN: owner %d has no unit to copy\n", r->_owner); continue; }
+                vec3d a = mine->_position, b = foe ? foe->_position : mine->_position;
+                vec3d pos = (r == mine) ? a + (b - a) * 0.35 : a + (b - a) * 0.65;
+                for ( int made = 0; made < n; made += 10 )
+                {
+                    vec3d p2 = pos; p2.x += ((made / 10) % 5 - 2) * 600.0; p2.z += ((made / 50) - 2) * 600.0;
+                    yw_130arg si; si.pos_x = p2.x; si.pos_z = p2.z;
+                    if ( !yw->GetSectorInfo(&si) ) continue;
+                    p2.y = si.pcell->height;
+                    std::vector<NC_STACK_ypabact *> before;
+                    for ( NC_STACK_ypabact *k : r->GetKidList() )
+                        before.push_back(k);
+                    r->MakeSquad(std::vector<int>(std::min(10, n - made), vid), p2, true);
+                    // MakeSquad is for loading a level, which both machines do: in a network game the others must
+                    // be told, as when a station builds a unit (yparobo.cpp)
+                    if ( yw->_isNetGame )
+                    {
+                        auto announce = [&](NC_STACK_ypabact *u, uint8_t kind, uint32_t parent, uint32_t cmd)
+                        {
+                            uamessage_newVhcl nv;
+                            nv.msgID = UAMSG_NEWVHCL;
+                            nv.owner = u->_owner;
+                            nv.pos = u->_position;
+                            nv.type = u->_vehicleID;
+                            nv.parent = parent;
+                            nv.id = u->_gid;
+                            nv.kind = kind;
+                            nv.commandID = cmd;
+                            yw->NetBroadcastMessage(&nv, sizeof(nv), true);
+                        };
+                        for ( NC_STACK_ypabact *c : r->GetKidList() )
+                        {
+                            if ( std::find(before.begin(), before.end(), c) != before.end() )
+                                continue;
+                            c->_gid |= c->_owner << 24;
+                            c->_commandID |= c->_owner << 24;
+                            announce(c, 1, r->_gid, c->_commandID);
+                            for ( NC_STACK_ypabact *s : c->GetKidList() )
+                            {
+                                s->_gid |= s->_owner << 24;
+                                s->_commandID = c->_commandID;
+                                announce(s, 2, c->_gid, c->_commandID);
+                            }
+                        }
+                    }
+                }
+                ypa_log_out("TESTSPAWN: %d units of type %d for owner %d\n", n, vid, r->_owner);
+            }
+        }
+}
+
 void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
 {
+    // UA_TESTSPAWN without the bench: 2 s after the level starts
+    if ( !SDL_getenv("UA_TESTBENCH") && SDL_getenv("UA_TESTSPAWN") )
+    {
+        static int spT0 = -1;
+        if ( spT0 < 0 && yw->_userRobo )
+            spT0 = yw->_timeStamp;
+        if ( spT0 >= 0 )
+            TestSpawn(yw, yw->_timeStamp - spT0);
+    }
+    // Tests: UA_TESTBENCH=<s> -> no fps limit nor vsync; from 5 s to 5+<s> s of game it logs
+    // the average per frame of each part (in ms) and the real fps, and exits
+    if ( const char *be = SDL_getenv("UA_TESTBENCH") )
+    {
+        static int t0 = -1, frames = 0;
+        static uint64_t sum[NC_STACK_ypaworld::PFID_MAX] = {0}, wallSum = 0, wallMax = 0, last = 0, units = 0;
+        if ( t0 < 0 )
+        {
+            t0 = yw->_timeStamp;
+            // UA_TESTBENCHFPS=<n>: with this frame limit instead of none
+            const char *bf = SDL_getenv("UA_TESTBENCHFPS");
+            GFX::Engine.FpsMaxTicks = bf ? 1000 / std::max(1, atoi(bf)) : 0;
+            GFX::Engine.FpsPeriodUs = bf ? 1000000 / std::max(1, atoi(bf)) : 0;
+            SDL_GL_SetSwapInterval(SDL_getenv("UA_TESTBENCHVSYNC") ? 1 : 0); // UA_TESTBENCHVSYNC=1: keep VSync
+        }
+        const int secs = std::max(1, atoi(be));
+        TestSpawn(yw, yw->_timeStamp - t0);
+        const int tNow = yw->_timeStamp - t0;
+        uint64_t now = SDL_GetPerformanceCounter();
+        // The station's view as when playing (03-11: it looked at the ground, fewer things drawn):
+        // a little below the horizon, turning round once every ~16 s (the battle, the city, the sky)
+        if ( yw->_userRobo && yw->_userUnit == yw->_userRobo && !SDL_getenv("UA_TESTBENCHGROUND") )
+        {
+            yw->_userRobo->_viewer_vert_angle = -0.12f;
+            yw->_userRobo->_viewer_horiz_angle = fmodf(tNow / 1000.0f * 0.4f, 6.2831853f);
+        }
+        // Tests: with UA_TESTFIXEDDT the run is the same every time: a hash of every unit (position,
+        // energy, status, owner, in list order) every 100 frames compares two builds frame by frame
+        if ( SDL_getenv("UA_TESTFIXEDDT") )
+        {
+            static int hashFrame = 0;
+            static const int hashEvery = SDL_getenv("UA_TESTHASHEVERY") ? 1 : 100;
+            if ( ++hashFrame % hashEvery == 0 )
+            {
+                uint64_t h = 1469598103934665603ULL;
+                int cnt = 0;
+                auto mix = [&](const void *p, size_t n){ for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t *)p)[i]; h *= 1099511628211ULL; } };
+                static const int dumpAt = SDL_getenv("UA_TESTHASHDUMP") ? atoi(SDL_getenv("UA_TESTHASHDUMP")) : -1;
+                std::function<void(NC_STACK_ypabact *)> add = [&](NC_STACK_ypabact *u)
+                {
+                    cnt++;
+                    if ( hashFrame == dumpAt )
+                        ypa_log_out("TESTDUMP %d id %u type %d own %d st %d en %d pos %.9g %.9g %.9g\n", cnt, u->_gid, u->_bact_type, u->_owner,
+                                    u->_status, u->_energy, u->_position.x, u->_position.y, u->_position.z);
+                    if ( hashFrame == dumpAt )
+                        ypa_log_out("TESTDUMP2 %d fly %.9g %.9g %.9g len %.9g stflg %x ai %x\n", cnt, u->_fly_dir.x, u->_fly_dir.y, u->_fly_dir.z, u->_fly_dir_length, u->_status_flg, u->_AI_time1);
+                    mix(&u->_position, sizeof(u->_position));
+                    mix(&u->_energy, sizeof(u->_energy));
+                    mix(&u->_status, sizeof(u->_status));
+                    mix(&u->_owner, sizeof(u->_owner));
+                    mix(&u->_rotation, sizeof(u->_rotation));
+                    mix(&u->_fly_dir, sizeof(u->_fly_dir));
+                    mix(&u->_fly_dir_length, sizeof(u->_fly_dir_length));
+                    mix(&u->_status_flg, sizeof(u->_status_flg));
+                    for ( NC_STACK_ypabact *k : u->GetKidList() )
+                        add(k);
+                };
+                for ( NC_STACK_ypabact *u : yw->_unitsList )
+                    add(u);
+                ypa_log_out("TESTHASH frame %d t %d units %d hash %016llx\n", hashFrame, tNow, cnt, (unsigned long long)h);
+            }
+        }
+        // COOP: every frame (also before 5 s: first sights, loads) for the slow ones
+        struct Slow { uint64_t us; int t; uint32_t part[NC_STACK_ypaworld::PFID_MAX]; };
+        static std::vector<uint64_t> times, gaps;
+        static std::vector<Slow> slow;
+        if ( last )
+        {
+            uint64_t d = (now - last) * 1000000 / SDL_GetPerformanceFrequency();
+            Slow sl; sl.us = d; sl.t = tNow;
+            for (int i = 0; i < NC_STACK_ypaworld::PFID_MAX; i++) sl.part[i] = yw->_profileVals[i];
+            slow.push_back(sl);
+            std::sort(slow.begin(), slow.end(), [](const Slow &a, const Slow &b){ return a.us > b.us; });
+            if ( slow.size() > 12 ) slow.pop_back();
+            if ( tNow > 5000 ) { times.push_back(d); gaps.push_back(GFX::Engine.PresentGapUs); }
+        }
+        if ( tNow > 5000 && last )
+        {
+            uint64_t d = (now - last) * 1000000 / SDL_GetPerformanceFrequency();
+            wallSum += d; wallMax = std::max(wallMax, d); frames++;
+            for (int i = 0; i < NC_STACK_ypaworld::PFID_MAX; i++) sum[i] += yw->_profileVals[i];
+            units += yw->_unitsList.size();
+        }
+        last = now;
+        if ( tNow > 5000 + secs * 1000 && frames )
+        {
+            ypa_log_out("TESTBENCH frames %d  fps %.1f  frame %.2f ms (max %.2f)  units %d  polys %d\n", frames,
+                        frames * 1e6 / wallSum, wallSum / 1000.0 / frames, wallMax / 1000.0, (int)(units / frames), (int)(sum[NC_STACK_ypaworld::PFID_POLYGONS] / frames));
+            ypa_log_out("TESTBENCH game/real time %.4f\n", (tNow - 5000) / 1024.0 / (wallSum / 1e6));
+            if ( !times.empty() )
+            {
+                std::vector<uint64_t> st = times;
+                std::sort(st.begin(), st.end());
+                auto pc = [&](double q){ return st[std::min(st.size() - 1, (size_t)(q * st.size()))] / 1000.0; };
+                ypa_log_out("TESTBENCH frame ms: median %.2f  p99 %.2f  p99.9 %.2f  max %.2f\n", pc(0.5), pc(0.99), pc(0.999), st.back() / 1000.0);
+                std::vector<uint64_t> sg = gaps;
+                std::sort(sg.begin(), sg.end());
+                auto pg = [&](double q){ return sg[std::min(sg.size() - 1, (size_t)(q * sg.size()))] / 1000.0; };
+                ypa_log_out("TESTBENCH image gap ms: p1 %.2f  median %.2f  p99 %.2f  p99.9 %.2f  max %.2f\n", pg(0.01), pg(0.5), pg(0.99), pg(0.999), sg.back() / 1000.0);
+            }
+            for (const Slow &sl : slow) // whole run: when (ms of game) and the parts (ms)
+                ypa_log_out("TESTBENCH slow %.2f ms at %d ms: all %.1f ai %.1f render %.1f gui %.1f newgui %.1f net %.1f\n", sl.us / 1000.0, sl.t,
+                            sl.part[NC_STACK_ypaworld::PFID_FRAMETIME] / 10.0, sl.part[NC_STACK_ypaworld::PFID_UPDATETIME] / 10.0,
+                            sl.part[NC_STACK_ypaworld::PFID_RENDERTIME] / 10.0, sl.part[NC_STACK_ypaworld::PFID_GUITIME] / 10.0,
+                            sl.part[NC_STACK_ypaworld::PFID_NEWGUITIME] / 10.0, sl.part[NC_STACK_ypaworld::PFID_NETTIME] / 10.0);
+            static const char *nm[] = {"fps", "all", "mark", "gui", "ai", "render", "net", "polys", "newgui"};
+            for (int i = 1; i < NC_STACK_ypaworld::PFID_MAX; i++)
+                if ( i != NC_STACK_ypaworld::PFID_POLYGONS )
+                    ypa_log_out("TESTBENCH %-7s %.2f ms\n", nm[i], sum[i] / 10.0 / frames);
+            exit(0);
+        }
+    }
+
+    // Tests: UA_TESTDEBRIEF=1 with UA_TESTLEVEL=N: won after 3 s with an invented history
+    // UA_TESTDEBRIEFREAL=<ms>: the real history instead: the level plays by itself until then (UA_TESTFIXEDDT to go faster)
+    static uint32_t dbT0 = yw->_timeStamp; // the clock may not start at 0
+    // (read once: SDL_getenv uses one static buffer on Windows, the next call overwrites the value)
+    static const int dbRealMs = SDL_getenv("UA_TESTDEBRIEFREAL") ? atoi(SDL_getenv("UA_TESTDEBRIEFREAL")) : 0;
+    if ( SDL_getenv("UA_TESTDEBRIEF") && yw->_userRobo && (int)(yw->_timeStamp - dbT0) > (dbRealMs ? dbRealMs : 3000) && yw->_levelInfo.State == TLevelInfo::STATE_PLAYING && !yw->_levelInfo.Gates.empty() )
+    {
+        ypa_log_out("TESTDEBRIEF: won at %d, clock from %d\n", (int)yw->_timeStamp, (int)dbT0);
+        yw_testTakeGems(yw);
+        if ( !dbRealMs )
+            yw_testDebriefHistory(yw);
+        yw->_levelInfo.GateCompleteID = 0;
+        yw->_levelInfo.State = TLevelInfo::STATE_COMPLETED;
+    }
+
+    // Tests: UA_TESTWIN=<ms>: the level is won that long after it starts, by the normal path (videos, debriefing,
+    // next campaign); only the player who holds the end of the level (not the coop copilot)
+    static const int testWinMs = SDL_getenv("UA_TESTWIN") ? atoi(SDL_getenv("UA_TESTWIN")) : 0;
+    static bool testWon = false; // only the first level (the next one is what comes after)
+    // UA_TESTCAMPAIGN: every level is won (a new level = its frame count starts again)
+    static const bool testWinAll = SDL_getenv("UA_TESTCAMPAIGN") != NULL;
+    static uint32_t testWinFrames = 0;
+    if ( testWinAll && yw->_framesElapsed < testWinFrames )
+    {
+        testWon = false;
+        dbT0 = yw->_timeStamp;
+    }
+    testWinFrames = yw->_framesElapsed;
+    // a level with no gate (the training ones: their script ends them) is won too under UA_TESTCAMPAIGN, also
+    // with UA_TESTWINREAL (which needs a gate)
+    static const int testWinRealMs = SDL_getenv("UA_TESTWINREAL") ? atoi(SDL_getenv("UA_TESTWINREAL")) : 0;
+    const int winMsNow = yw->_levelInfo.Gates.empty() ? (testWinAll ? (testWinMs ? testWinMs : testWinRealMs) : 0) : testWinMs;
+    if ( winMsNow && !testWon && yw->_userRobo && !yw->_coopCopilot && (int)(yw->_timeStamp - dbT0) > winMsNow && yw->_levelInfo.State == TLevelInfo::STATE_PLAYING )
+    {
+        testWon = true;
+        // UA_TESTCAMPAIGN: the gate that opens a level still closed, so that every branch is played
+        int gate = 0;
+        if ( testWinAll )
+        {
+            std::string gl;
+            bool found = false;
+            for (size_t g = 0; g < yw->_levelInfo.Gates.size(); g++)
+            {
+                gl += fmt::sprintf(" [%d:", (int)g);
+                for (int lvl : yw->_levelInfo.Gates[g].PassToLevels)
+                {
+                    gl += fmt::sprintf(" %d", lvl);
+                    if ( !found && lvl > 0 && lvl < (int)yw->_globalMapRegions.MapRegions.size() && yw->_globalMapRegions.MapRegions[lvl].Status == TMapRegionInfo::STATUS_DISABLED )
+                    {
+                        found = true;
+                        gate = g;
+                    }
+                }
+                gl += "]";
+            }
+            ypa_log_out("TESTWIN: gates of level %d:%s -> gate %d\n", yw->_levelInfo.LevelID, gl.c_str(), gate);
+        }
+        ypa_log_out("TESTWIN: level %d won\n", yw->_levelInfo.LevelID);
+        yw_testTakeGems(yw);
+        if ( !yw->CoopRequestEnd(TLevelInfo::STATE_COMPLETED, gate) ) // coop: as a gate does (history to the copilot first)
+        {
+            yw->_levelInfo.GateCompleteID = gate;
+            yw->_levelInfo.State = TLevelInfo::STATE_COMPLETED;
+        }
+    }
+
+    // Tests: UA_TESTKILLROBO=<ms>: the first enemy station with units dies that long after the start, by the
+    // normal path (plasma, release 25 s later and its message to the copilot)
+    static const int testKillMs = SDL_getenv("UA_TESTKILLROBO") ? atoi(SDL_getenv("UA_TESTKILLROBO")) : 0;
+    static bool testKilled = false;
+    if ( testKillMs && !testKilled && yw->_userRobo && !yw->_coopCopilot && (int)(yw->_timeStamp - dbT0) > testKillMs )
+    {
+        testKilled = true;
+        // UA_TESTKILLROBOBY=<owner>: that side's station is the killer (and the victim another enemy one)
+        const int byOwner = SDL_getenv("UA_TESTKILLROBOBY") ? atoi(SDL_getenv("UA_TESTKILLROBOBY")) : 0;
+        NC_STACK_ypabact *killer = yw->_userRobo;
+        for ( NC_STACK_ypabact* &bct : yw->_unitsList )
+            if ( byOwner && bct->_bact_type == BACT_TYPES_ROBO && bct->_owner == byOwner )
+                killer = bct;
+        for ( NC_STACK_ypabact* &bct : yw->_unitsList )
+        {
+            if ( bct->_bact_type == BACT_TYPES_ROBO && bct->_owner != yw->_userRobo->_owner && bct != killer && !bct->_kidList.empty() )
+            {
+                ypa_log_out("TESTKILLROBO: station %x owner %d, %d squads\n", bct->_gid, bct->_owner, (int)bct->_kidList.size());
+                bact_arg84 kill;
+                kill.energy = -100000000;
+                kill.unit = killer;
+                bct->ModifyEnergy(&kill);
+                break;
+            }
+        }
+    }
+
+    // Tests: UA_TESTKILLMYSTATION=<ms> (host): our own station dies that long after the start (an enemy station is
+    // the killer). UA_TESTCOPEXIT=<ms> (copilot): that long after the station is gone, Exit in the Esc menu (24-11)
+    static const int testKillMineMs = SDL_getenv("UA_TESTKILLMYSTATION") ? atoi(SDL_getenv("UA_TESTKILLMYSTATION")) : 0;
+    static bool testKilledMine = false;
+    if ( testKillMineMs && !testKilledMine && yw->_userRobo && !yw->_coopCopilot && (int)(yw->_timeStamp - dbT0) > testKillMineMs )
+    {
+        testKilledMine = true;
+        NC_STACK_ypabact *killer = NULL;
+        for ( NC_STACK_ypabact* &bct : yw->_unitsList )
+            if ( bct->_bact_type == BACT_TYPES_ROBO && bct->_owner != yw->_userRobo->_owner )
+                killer = bct;
+        ypa_log_out("TESTKILLMYSTATION: station %x owner %d\n", yw->_userRobo->_gid, yw->_userRobo->_owner);
+        bact_arg84 kill;
+        kill.energy = -100000000;
+        kill.unit = killer;
+        yw->_userRobo->ModifyEnergy(&kill);
+    }
+    static const int testCopExitMs = SDL_getenv("UA_TESTCOPEXIT") ? atoi(SDL_getenv("UA_TESTCOPEXIT")) : 0;
+    static int testCopDeadAt = -1;
+    if ( testCopExitMs && yw->_coopCopilot && yw->_isNetGame && testCopDeadAt != -2 && yw->CoopStationDead() )
+    {
+        if ( testCopDeadAt < 0 )
+            testCopDeadAt = yw->_timeStamp;
+        else if ( (int)(yw->_timeStamp - testCopDeadAt) > testCopExitMs )
+        {
+            testCopDeadAt = -2;
+            ypa_log_out("TESTCOPEXIT: Exit with the station dead\n");
+            if ( !yw->CoopCopilotAskEnd() ) // as case 8 of the exit menu (yw_game_ui.cpp)
+            {
+                yw->_levelInfo.State = TLevelInfo::STATE_ABORTED;
+                yw->NetSendExitMsg(1);
+            }
+        }
+    }
+
+    // Tests: UA_TESTCOPQUIT=<ms> (copilot): Exit in the Esc menu that long after the level starts, station alive or
+    // not, as case 8 of the exit menu (24-11: it leaves alone -> title; the others see "has left the game (quit)")
+    static const int testCopQuitMs = SDL_getenv("UA_TESTCOPQUIT") ? atoi(SDL_getenv("UA_TESTCOPQUIT")) : 0;
+    static bool testCopQuitDone = false;
+    if ( testCopQuitMs && !testCopQuitDone && yw->_coopCopilot && yw->_isNetGame && (int)yw->_timeStamp > testCopQuitMs )
+    {
+        testCopQuitDone = true;
+        ypa_log_out("TESTCOPQUIT: Exit\n");
+        if ( !yw->CoopCopilotAskEnd() )
+        {
+            yw->_levelInfo.State = TLevelInfo::STATE_ABORTED;
+            yw->NetSendExitMsg(1);
+        }
+    }
+
+    // Tests: UA_TESTHOSTRESTART=<ms> (host): Restart in the Esc menu that long after the start of the first level,
+    // dead station or not, as case 11 of the exit menu (yw_game_ui.cpp) (24-11)
+    static const int testHostRestartMs = SDL_getenv("UA_TESTHOSTRESTART") ? atoi(SDL_getenv("UA_TESTHOSTRESTART")) : 0;
+    static bool testHostRestarted = false;
+    // (-1: just after the end of the level went out, before the copilots confirm it)
+    if ( testHostRestartMs && !testHostRestarted && !yw->_coopCopilot && yw->_isNetGame && yw->_coopCampaign
+         && (testHostRestartMs < 0 ? yw->_coopEndSent : (int)(yw->_timeStamp - dbT0) > testHostRestartMs) )
+    {
+        testHostRestarted = true;
+        ypa_log_out("TESTHOSTRESTART: Restart (state %d, station dead %d, end sent %d)\n", yw->_levelInfo.State, yw->CoopStationDead() ? 1 : 0, yw->_coopEndSent ? 1 : 0);
+        yw->CoopHostRestart();
+    }
+
+    // Tests: UA_TESTKILLSTATIONGUNS=<ms> (host): the guns of our own station die that long after the start (then an
+    // Update to a copilot must not bring them back, 18-11)
+    static const int testKillSgMs = SDL_getenv("UA_TESTKILLSTATIONGUNS") ? atoi(SDL_getenv("UA_TESTKILLSTATIONGUNS")) : 0;
+    static bool testKilledSg = false;
+    if ( testKillSgMs && !testKilledSg && yw->_userRobo && !yw->_coopCopilot && (int)(yw->_timeStamp - dbT0) > testKillSgMs )
+    {
+        testKilledSg = true;
+        NC_STACK_yparobo *r = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
+        int n = 0;
+        if ( r )
+            for ( World::TRoboGun &g : r->GetGuns() )
+                if ( g.gun_obj && g.gun_obj->_status != BACT_STATUS_DEAD )
+                {
+                    bact_arg84 kill;
+                    kill.energy = -100000000;
+                    kill.unit = NULL;
+                    g.gun_obj->ModifyEnergy(&kill);
+                    n++;
+                }
+        ypa_log_out("TESTKILLSTATIONGUNS: %d guns of our station killed\n", n);
+    }
+
+    // Tests: UA_TESTKILLROBOS=<ms>,<every ms>: from <ms> on, every <every> ms a living enemy station dies (the next one
+    // of the same owner first: two of an owner in a row is the case that left their sectors to nobody). Logs the
+    // sectors of the dead owner and of the players before and after
+    {
+        static int krMs = 0, krEvery = 0, krNext = 0;
+        static bool krInit = false;
+        if ( !krInit )
+        {
+            krInit = true;
+            if ( const char *e = SDL_getenv("UA_TESTKILLROBOS") )
+            {
+                const std::string s = e;
+                krMs = atoi(s.c_str());
+                const size_t c = s.find(',');
+                krEvery = c == std::string::npos ? 8000 : atoi(s.c_str() + c + 1);
+                krNext = krMs;
+            }
+        }
+        const int krT = (int)(yw->_timeStamp - dbT0);
+        if ( krMs && yw->_userRobo && !yw->_coopCopilot && krT > krNext && yw->_levelInfo.State == TLevelInfo::STATE_PLAYING )
+        {
+            krNext = krT + krEvery;
+            static int lastOwner = -1;
+            NC_STACK_ypabact *victim = NULL;
+            int alive = 0;
+            for ( NC_STACK_ypabact *bct : yw->_unitsList )
+            {
+                if ( bct->_bact_type != BACT_TYPES_ROBO || bct->_owner == yw->_userRobo->_owner || bct->_status == BACT_STATUS_DEAD
+                     || (bct->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) )
+                    continue;
+                alive++;
+                if ( !victim || (bct->_owner == lastOwner && victim->_owner != lastOwner) )
+                    victim = bct;
+            }
+            if ( victim )
+            {
+                auto count = [&](int owner)
+                {
+                    int n = 0;
+                    for ( int sy = 0; sy < yw->_mapSize.y; sy++ )
+                        for ( int sx = 0; sx < yw->_mapSize.x; sx++ )
+                            if ( yw->_cells(sx, sy).owner == owner )
+                                n++;
+                    return n;
+                };
+                const int vo = victim->_owner, mo = yw->_userRobo->_owner;
+                const uint32_t vg = victim->_gid;
+                const int vb = count(vo), mb = count(mo);
+                lastOwner = vo;
+                bact_arg84 kill;
+                kill.energy = -100000000;
+                kill.unit = yw->_userRobo;
+                victim->ModifyEnergy(&kill);
+                int left = 0;
+                for ( NC_STACK_ypabact *bct : yw->_unitsList )
+                    if ( bct->_bact_type == BACT_TYPES_ROBO && bct->_owner == vo && bct->_status != BACT_STATUS_DEAD
+                         && !(bct->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) )
+                        left++;
+                const int va = count(vo), ma = count(mo);
+                ypa_log_out("TESTKILLROBOS: station %x owner %d killed at %d ms (%d enemy stations were alive, %d of that owner left): its sectors %d -> %d, ours %d -> %d%s\n",
+                            vg, vo, krT, alive, left, vb, va, mb, ma, (left == 0 && va != 0) ? "  SECTORS NOT HANDED OVER (BAD)" : "");
+            }
+        }
+    }
+
+    // Tests: UA_TESTKILLDRIVEN=<ms> (host): every <ms> the unit a copilot drives dies (as shot down), to see what its
+    // player does next: jump to the next one, back to the station
+    {
+        static const int kdMs = SDL_getenv("UA_TESTKILLDRIVEN") ? atoi(SDL_getenv("UA_TESTKILLDRIVEN")) : 0;
+        static int kdNext = kdMs;
+        const int kdT = (int)(yw->_timeStamp - dbT0);
+        if ( kdMs && yw->_userRobo && !yw->_coopCopilot && yw->_isCoop && kdT > kdNext )
+        {
+            kdNext = kdT + kdMs;
+            std::vector<NC_STACK_ypabact *> driven;
+            for ( NC_STACK_ypabact *c : yw->_userRobo->GetKidList() )
+            {
+                if ( yw->CoopIsRemoteSim(c) )
+                    driven.push_back(c);
+                for ( NC_STACK_ypabact *k : c->GetKidList() )
+                    if ( yw->CoopIsRemoteSim(k) )
+                        driven.push_back(k);
+            }
+            for ( NC_STACK_ypabact *u : driven )
+            {
+                ypa_log_out("TESTKILLDRIVEN: unit %x (type %d) driven by a copilot dies at %d ms\n", u->_gid, u->_bact_type, kdT);
+                bact_arg84 kill;
+                kill.energy = -100000000;
+                kill.unit = NULL;
+                u->ModifyEnergy(&kill);
+            }
+        }
+    }
+
+    // Tests: UA_TESTSYNC=<ms>: what this machine believes, for comparing the logs of host and copilot: sectors per
+    // owner, and every live unit (gid, owner, position, energy), on several lines
+    static const int testSyncMs = SDL_getenv("UA_TESTSYNC") ? atoi(SDL_getenv("UA_TESTSYNC")) : 0;
+    if ( testSyncMs && yw->_userRobo && yw->_levelInfo.State == TLevelInfo::STATE_PLAYING )
+    {
+        static uint32_t nextSync = 0;
+        const uint32_t nowSync = SDL_GetTicks();
+        if ( nowSync >= nextSync )
+        {
+            nextSync = nowSync + testSyncMs;
+            int sectors[8] = {0};
+            for ( int sy = 0; sy < yw->_mapSize.y; sy++ )
+                for ( int sx = 0; sx < yw->_mapSize.x; sx++ )
+                    sectors[ yw->_cells(sx, sy).owner & 7 ]++;
+            std::string line;
+            int total = 0;
+            std::function<void(NC_STACK_ypabact *)> addUnit = [&](NC_STACK_ypabact *u)
+            {
+                if ( u->_status != BACT_STATUS_DEAD )
+                {
+                    total++;
+                    line += fmt::sprintf(" %x:%d:%d:%.0f:%.0f:%d:%x", u->_gid, u->_owner, u->_bact_type, u->_position.x, u->_position.z, u->_energy, u->_parent ? u->_parent->_gid : 0);
+                    if ( line.size() > 400 )
+                    {
+                        ypa_log_out("TESTSYNCU%s\n", line.c_str());
+                        line.clear();
+                    }
+                }
+                for ( NC_STACK_ypabact *k : u->GetKidList() )
+                    addUnit(k);
+            };
+            ypa_log_out("TESTSYNC begin level %d game %d sectors %d %d %d %d %d %d %d %d\n", yw->_levelInfo.LevelID, (int)yw->_timeStamp, sectors[0], sectors[1],
+                        sectors[2], sectors[3], sectors[4], sectors[5], sectors[6], sectors[7]);
+            // buildings: every sector that is not plain ground, x,y:purpose:type:owner (08-11, to compare building)
+            {
+                std::string bl;
+                for ( int sy = 0; sy < yw->_mapSize.y; sy++ )
+                    for ( int sx = 0; sx < yw->_mapSize.x; sx++ )
+                    {
+                        const cellArea &c = yw->_cells(sx, sy);
+                        if ( c.PurposeType != cellArea::PT_NONE )
+                            bl += fmt::sprintf(" %d,%d:%d:%d:%d", sx, sy, (int)c.PurposeType, c.type_id, (int)c.owner);
+                        if ( bl.size() > 400 )
+                        {
+                            ypa_log_out("TESTSYNCB%s\n", bl.c_str());
+                            bl.clear();
+                        }
+                    }
+                if ( !bl.empty() )
+                    ypa_log_out("TESTSYNCB%s\n", bl.c_str());
+            }
+            for ( NC_STACK_ypabact *u : yw->_unitsList )
+                addUnit(u);
+            if ( !line.empty() )
+                ypa_log_out("TESTSYNCU%s\n", line.c_str());
+            ypa_log_out("TESTSYNC end units %d\n", total);
+        }
+    }
+
+    // Tests of the copilot's unit (coop):
+    // UA_TESTDRIVE=<ms>: the copilot gets in a unit that long after the start, and every 12 s in one of another
+    // type; for 4 s it logs its height over the ground. UA_TESTFORCEUPD=<ms>: every <ms> it asks for an Update.
+    // UA_TESTSSBOGUS=<ms> (host): every <ms> a state message of a unit nobody has.
+    // UA_TESTREORG3=<ms> (host): a squad is ordered under a slave, as the late copy of the copilot does.
+    if ( yw->_isCoop && yw->_userRobo )
+    {
+        const int tMs = (int)(yw->_timeStamp - dbT0);
+
+        static const int drvMs = SDL_getenv("UA_TESTDRIVE") ? atoi(SDL_getenv("UA_TESTDRIVE")) : 0;
+        if ( drvMs && (yw->_coopCopilot || SDL_getenv("UA_TESTDRIVEHOST")) && tMs > drvMs && yw->_userUnit )
+        {
+            static int nextAt = 0, logUntil = 0, lastLog = 0;
+            static std::vector<int> used;
+            if ( tMs >= nextAt )
+            {
+                nextAt = tMs + 12000;
+                for ( NC_STACK_ypabact *comm : yw->_userRobo->GetKidList() )
+                {
+                    if ( comm->_status != BACT_STATUS_NORMAL && comm->_status != BACT_STATUS_IDLE )
+                        continue;
+                    if ( comm->_bact_type == BACT_TYPES_GUN || std::find(used.begin(), used.end(), (int)comm->_vehicleID) != used.end() )
+                        continue;
+                    if ( yw->CoopTakenByOther(comm) ) // as a click: not the unit another player has
+                        continue;
+                    used.push_back(comm->_vehicleID);
+                    ypa_log_out("TESTDRIVE: into %x, vehicle %d, type %d\n", comm->_gid, comm->_vehicleID, comm->_bact_type);
+                    yw->_userUnit->setBACT_viewer(false);
+                    yw->_userUnit->setBACT_inputting(false);
+                    comm->setBACT_viewer(true);
+                    comm->setBACT_inputting(true);
+                    logUntil = tMs + 4000;
+                    break;
+                }
+            }
+            if ( tMs < logUntil && tMs - lastLog >= 500 && yw->_userUnit != yw->_userRobo )
+            {
+                lastLog = tMs;
+                NC_STACK_ypabact *u = yw->_userUnit;
+                yw_130arg sec;
+                sec.pos_x = u->_position.x;
+                sec.pos_z = u->_position.z;
+                float ground = yw->GetSectorInfo(&sec) ? sec.pcell->height : 0.0f;
+                ypa_log_out("TESTDRIVE: %x at y %.0f sector height %.0f, status %d, land %d, thraction %.0f, coopDrive %d\n", u->_gid, u->_position.y, ground,
+                            u->_status, (u->_status_flg & BACT_STFLAG_LAND) ? 1 : 0, u->_thraction, (int)u->_coopDrive);
+            }
+        }
+
+        // UA_TESTPUSH=<weapon> (host): every 5 s a missile of that weapon hits the aircraft a copilot drives (Impact())
+        static const int pushWpn = SDL_getenv("UA_TESTPUSH") ? atoi(SDL_getenv("UA_TESTPUSH")) : 0;
+        static int nextPush = 0;
+        if ( pushWpn && !yw->_coopCopilot && yw->_isNetGame && tMs >= nextPush )
+        {
+            for ( cellArea &cell : yw->_cells )
+                for ( NC_STACK_ypabact* &u : cell.unitsList )
+                    if ( tMs >= nextPush && yw->CoopIsRemoteSim(u) && u->_bact_type != BACT_TYPES_TANK && u->_bact_type != BACT_TYPES_CAR
+                         && u->_bact_type != BACT_TYPES_GUN && u->_bact_type != BACT_TYPES_HOVER && u->_bact_type != BACT_TYPES_ROBO )
+                    {
+                        nextPush = tMs + 5000;
+                        ypaworld_arg146 a147;
+                        a147.vehicle_id = pushWpn;
+                        a147.pos = u->_position;
+                        if ( NC_STACK_ypamissile *m = yw->ypaworld_func147(&a147) )
+                        {
+                            m->_owner = u->_owner == 2 ? 3 : 2;
+                            m->_fly_dir = u->_rotation.AxisZ() * -1.0;
+                            m->_fly_dir_length = yw->_weaponProtos.at(pushWpn).start_speed;
+                            ypa_log_out("TESTPUSH: weapon %d on %x vehicle %d type %d mass %.0f: mass %.0f speed %.0f\n", pushWpn, u->_gid, u->_vehicleID,
+                                        u->_bact_type, u->_mass, m->_mass, m->_fly_dir_length);
+                            m->Impact();
+                            m->_kidRef.Detach();
+                            m->_parent = NULL;
+                            yw->ypaworld_func144(m);
+                        }
+                        break;
+                    }
+        }
+
+        // UA_TESTFF=<1 missiles, 2 machine gun>: the unit I drive goes next to one of ours another player drives and
+        // fires at it (friendly fire); the log says its energy
+        static const int ffMode = SDL_getenv("UA_TESTFF") ? atoi(SDL_getenv("UA_TESTFF")) : 0;
+        if ( ffMode && yw->_isNetGame && yw->_userUnit && yw->_userUnit != yw->_userRobo && yw->_userUnit->CoopAlive() )
+        {
+            static int ffNext = 0, ffLog = 0, ffShots = 0;
+            NC_STACK_ypabact *me = yw->_userUnit, *tgt = NULL;
+            for ( NC_STACK_ypabact *comm : yw->_userRobo->GetKidList() )
+                if ( comm != me && comm->_bact_type != BACT_TYPES_GUN && comm->CoopAlive() && yw->CoopTakenByOther(comm) )
+                    tgt = comm;
+            if ( tgt )
+            {
+                const bool fire = ffMode == 2 || tMs >= ffNext;
+                vec3d dir = tgt->_rotation.AxisZ();
+                if ( fire )
+                {
+                    const vec3d at = tgt->_position - dir * 200.0;
+                    yw_130arg sec;
+                    sec.pos_x = at.x;
+                    sec.pos_z = at.z;
+                    if ( yw->GetSectorInfo(&sec) )
+                    {
+                        me->_position = at;
+                        me->_old_pos = at;
+                        if ( me->_pSector != sec.pcell )
+                        {
+                            me->_cellRef.Detach();
+                            me->_pSector = sec.pcell;
+                            me->_cellRef = sec.pcell->unitsList.push_back(me);
+                        }
+                        me->_rotation.SetZ(dir);
+                        me->_rotation.SetX(tgt->_rotation.AxisX());
+                        me->_rotation.SetY(tgt->_rotation.AxisY());
+                    }
+                    if ( yw->_coopCopilot )
+                        yw->_coopDriveScope++;
+                    if ( ffMode == 2 )
+                    {
+                        bact_arg105 a105;
+                        a105.field_0 = dir;
+                        a105.field_C = 0.016;
+                        a105.field_10 = me->_clock;
+                        me->FireMinigun(&a105);
+                        ffShots++;
+                    }
+                    else
+                    {
+                        ffNext = tMs + 1000;
+                        bact_arg79 a79;
+                        a79.direction = dir;
+                        a79.tgType = BACT_TGT_TYPE_DRCT;
+                        a79.tgt_pos = dir;
+                        a79.weapon = me->_weapon;
+                        a79.g_time = me->_clock;
+                        a79.start_point = vec3d(0.0, 0.0, 0.0);
+                        a79.flags = 0;
+                        me->_energy = me->_energy_max;
+                        ffShots += me->LaunchMissile(&a79) ? 1 : 0;
+                    }
+                    if ( yw->_coopCopilot )
+                        yw->_coopDriveScope--;
+                }
+                if ( tMs >= ffLog )
+                {
+                    ffLog = tMs + 1000;
+                    ypa_log_out("TESTFF: mode %d shots %d from %x vehicle %d on %x vehicle %d type %d, energy %d of %d\n", ffMode, ffShots,
+                                me->_gid, me->_vehicleID, tgt->_gid, tgt->_vehicleID, tgt->_bact_type, tgt->_energy, tgt->_energy_max);
+                }
+            }
+        }
+
+        // UA_TESTPLASMA=1: the unit I drive stays on the plasma of a dead enemy station
+        if ( SDL_getenv("UA_TESTPLASMA") && yw->_userUnit && yw->_userUnit != yw->_userRobo )
+        {
+            for ( NC_STACK_ypabact *r : yw->_unitsList )
+            {
+                if ( r->_bact_type == BACT_TYPES_ROBO && r->_owner != yw->_userRobo->_owner && r->_status == BACT_STATUS_DEAD && (r->_vp_extra[0].flags & EVPROTO_FLAG_ACTIVE) )
+                {
+                    yw->_userUnit->_position = r->_position;
+                    break;
+                }
+            }
+        }
+
+        // UA_TESTROAM=<ms> (28-11, station machine): every <ms> from 5 s, each squad of mine (no guns) goes to a random
+        // sector, across buildings and mountains (for COOP STUCK)
+        if ( const char *roam = SDL_getenv("UA_TESTROAM") )
+        {
+            static int nextRoam = 5000;
+            const int every = std::max(1000, atoi(roam));
+            if ( !yw->_coopCopilot && yw->_userRobo && tMs > nextRoam && yw->_mapSize.x > 3 && yw->_mapSize.y > 3 )
+            {
+                nextRoam = tMs + every;
+                int n = 0;
+                for ( NC_STACK_ypabact *c : yw->_userRobo->_kidList )
+                {
+                    if ( c->_bact_type == BACT_TYPES_GUN || c->_status == BACT_STATUS_DEAD || c->_coopDrive != NC_STACK_ypabact::COOPDRIVE_NONE ||
+                         (c->_oflags & BACT_OFLAG_USERINPT) )
+                        continue;
+                    int sx = 1 + rand() % (yw->_mapSize.x - 2), sy = 1 + rand() % (yw->_mapSize.y - 2);
+                    setTarget_msg t;
+                    t.tgt_type = BACT_TGT_TYPE_CELL;
+                    t.priority = 0;
+                    t.tgt_pos = vec3d((sx + 0.5) * World::CVSectorLength, 0.0, -(sy + 0.5) * World::CVSectorLength);
+                    ypa_log_out("TESTROAM: %x vehicle %d type %d status %d at %d,%d -> sector %d,%d\n", c->_gid, c->_vehicleID, c->_bact_type,
+                                c->_status, (int)c->_position.x, (int)c->_position.z, sx, sy);
+                    c->SetTarget(&t);
+                    for ( NC_STACK_ypabact *k : c->_kidList )
+                        k->CopyTargetOf(c);
+                    n++;
+                }
+                ypa_log_out("TESTROAM: %d squads sent at %d\n", n, tMs);
+            }
+        }
+
+        // UA_TESTPLASMAPICK=1 (27-11, both machines, with UA_TESTDRIVE): from 20 s, every 6 s, the host halves the unit the
+        // copilot drives and kills an enemy unit next to it; the copilot goes onto the plasma and logs its energy when it changes
+        if ( SDL_getenv("UA_TESTPLASMAPICK") && yw->_isCoop && yw->_userRobo && tMs > 20000 )
+        {
+            if ( !yw->_coopCopilot )
+            {
+                static int nextKill = 20000;
+                NC_STACK_ypabact *drv = NULL;
+                for ( NC_STACK_ypabact *c : yw->_userRobo->_kidList )
+                {
+                    if ( c->_coopDrive == NC_STACK_ypabact::COOPDRIVE_REMOTE ) drv = c;
+                    for ( NC_STACK_ypabact *k : c->_kidList )
+                        if ( k->_coopDrive == NC_STACK_ypabact::COOPDRIVE_REMOTE ) drv = k;
+                }
+                if ( drv && tMs > nextKill )
+                {
+                    nextKill = tMs + 6000;
+                    NC_STACK_ypabact *vic = NULL;
+                    for ( NC_STACK_ypabact *r : yw->_unitsList )
+                    {
+                        if ( r->_bact_type != BACT_TYPES_ROBO || r->_owner == yw->_userRobo->_owner || r->_owner == 0 )
+                            continue;
+                        for ( NC_STACK_ypabact *c : r->_kidList )
+                            if ( !vic && c->_status != BACT_STATUS_DEAD && c->_bact_type != BACT_TYPES_GUN && c->_energy_max > 10000 )
+                                vic = c;
+                    }
+                    if ( vic )
+                    {
+                        drv->_energy = drv->_energy_max / 2;
+                        vic->_position = drv->_position + vec3d(250.0, 0.0, 0.0);
+                        vic->_old_pos = vic->_position;
+                        bact_arg84 kill;
+                        kill.energy = -vic->_energy - 1;
+                        kill.unit = yw->_userRobo;
+                        vic->ModifyEnergy(&kill);
+                        ypa_log_out("TESTPLASMAPICK host: %x halved to %d, killed %x (max %d) at %d\n", drv->_gid, drv->_energy, vic->_gid, vic->_energy_max, tMs);
+                    }
+                }
+            }
+            else if ( yw->_userUnit && yw->_userUnit != yw->_userRobo && yw->_userUnit->_coopDrive == NC_STACK_ypabact::COOPDRIVE_LOCAL )
+            {
+                NC_STACK_ypabact *u = yw->_userUnit;
+                for ( NC_STACK_ypabact *r : yw->_unitsList )
+                    for ( NC_STACK_ypabact *c : r->_kidList )
+                        if ( c->_status == BACT_STATUS_DEAD && (c->_vp_extra[0].flags & EVPROTO_FLAG_ACTIVE) && c->_scale_time > 0 &&
+                             r->_owner != yw->_userRobo->_owner && (c->_position - u->_position).length() < 1500.0 )
+                        {
+                            u->_position = c->_position;
+                            u->_old_pos = c->_position;
+                        }
+                static int lastE = -1;
+                if ( u->_energy != lastE )
+                {
+                    ypa_log_out("TESTPLASMAPICK join: %x energy %d -> %d at %d\n", u->_gid, lastE, u->_energy, tMs);
+                    lastE = u->_energy;
+                }
+            }
+        }
+
+        static const int updMs = SDL_getenv("UA_TESTFORCEUPD") ? atoi(SDL_getenv("UA_TESTFORCEUPD")) : 0;
+        if ( updMs && yw->_coopCopilot && yw->_GameShell )
+        {
+            static int nextUpd = updMs;
+            if ( tMs > nextUpd )
+            {
+                nextUpd = tMs + updMs;
+                uamessage_requpdate rq;
+                rq.msgID = UAMSG_REQUPDATE;
+                rq.owner = yw->_GameShell->netPlayerOwner;
+                yw->NetSendMessage(&rq, sizeof(rq), yw->_GameShell->netPlayers[yw->_coopStationOwner].Name, true);
+                ypa_log_out("TESTFORCEUPD: asked\n");
+            }
+        }
+
+        static const int bogusMs = SDL_getenv("UA_TESTSSBOGUS") ? atoi(SDL_getenv("UA_TESTSSBOGUS")) : 0;
+        if ( bogusMs && !yw->_coopCopilot )
+        {
+            static int nextBogus = bogusMs;
+            if ( tMs > nextBogus )
+            {
+                nextBogus = tMs + bogusMs;
+                uamessage_setState ss;
+                ss.msgID = UAMSG_SETSTATE;
+                ss.owner = yw->_userRobo->_owner;
+                ss.id = 0x01FFFFF0;
+                ss.newStatus = BACT_STATUS_NOPE;
+                ss.setFlags = 0;
+                ss.unsetFlags = 0;
+                ss.classID = BACT_TYPES_TANK;
+                yw->NetBroadcastMessage(&ss, sizeof(ss), true);
+            }
+        }
+
+        static const int reorgMs = SDL_getenv("UA_TESTREORG3") ? atoi(SDL_getenv("UA_TESTREORG3")) : 0;
+        static bool reorgDone = false;
+        if ( reorgMs && !reorgDone && !yw->_coopCopilot && tMs > reorgMs )
+        {
+            NC_STACK_ypabact *slave = NULL, *other = NULL;
+            for ( NC_STACK_ypabact *comm : yw->_userRobo->GetKidList() )
+            {
+                if ( comm->_bact_type == BACT_TYPES_GUN || comm->_status == BACT_STATUS_DEAD )
+                    continue;
+                if ( !slave && !comm->GetKidList().empty() )
+                    slave = comm->GetKidList().front();
+                else if ( !other )
+                    other = comm;
+            }
+            if ( slave && other )
+            {
+                reorgDone = true;
+                ypa_log_out("TESTREORG3: squad %x under the slave %x\n", other->_gid, slave->_gid);
+                bact_arg109 arg;
+                arg.field_0 = 4;
+                arg.field_4 = other;
+                yw->CoopReorganize(slave, &arg);
+                int deep = 0;
+                for ( NC_STACK_ypabact *comm : yw->_userRobo->GetKidList() )
+                    for ( NC_STACK_ypabact *s : comm->GetKidList() )
+                        deep += (int)s->GetKidList().size();
+                ypa_log_out("TESTREORG3: %d units on a third level\n", deep);
+            }
+        }
+    }
+
+    // Remaster (tests): UA_TESTSHOT=<name> -> at 17 s of game saves env:snaps/<name>.ppm
+    // and exits (without touching the camera: same view with and without HD to compare).
+    if ( const char *shotEnv = SDL_getenv("UA_TESTSHOT") )
+    {
+        const std::string shot = shotEnv; // SDL_getenv uses a static buffer on Windows
+        // UA_TESTUI=1: opens the map and the Squadron Manager before the shot (HUD mock-ups)
+        static bool uiOpened = false;
+        static int t0 = -1; // the level may come from a save with the clock already running
+        if ( t0 < 0 ) t0 = yw->_timeStamp;
+        const int tNow = yw->_timeStamp - t0;
+        // fps from 13 to 17 s (with the UI open), in the log
+        static int fpsN = 0, fpsSum = 0;
+        if ( tNow > 13000 && tNow < 17000 ) { fpsN++; fpsSum += yw->_FPS; }
+        else if ( tNow >= 17000 && fpsN ) { ypa_log_out("TESTFPS %d (%d frames)\n", fpsSum / fpsN, fpsN); fpsN = 0; }
+        if ( !uiOpened && SDL_getenv("UA_TESTUI") && yw->_userRobo && tNow > 12000 )
+        {
+            extern tehMap robo_map;
+            extern squadMan squadron_manager;
+            extern void sub_4C1970(NC_STACK_ypaworld *yw, int a2);
+            extern void MapRoboUpdateMapInt(NC_STACK_ypaworld *yw);
+            uiOpened = true;
+            yw->GuiWinOpen(&robo_map);
+            yw->GuiWinToFront(&robo_map);
+            yw->GuiWinOpen(&squadron_manager);
+            yw->GuiWinToFront(&squadron_manager);
+            // UA_TESTZOOM=1..4: map zoom (4 = the closest); the window, big
+            if ( const char *z = SDL_getenv("UA_TESTZOOM") )
+            {
+                robo_map.field_1EE = atoi(z) - 1;
+                sub_4C1970(yw, 1);
+            }
+            if ( SDL_getenv("UA_TESTMAPNOOWN") ) // the owners layer off (second button of the map)
+                robo_map.field_1EC &= ~2;
+            // UA_TESTMSG=<n>: n station messages on screen, as in a game (where they fall over the windows)
+            if ( const char *m = SDL_getenv("UA_TESTMSG") )
+            {
+                for ( int i = 0; i < atoi(m); i++ )
+                {
+                    yw_arg159 msg;
+                    msg.unit = yw->_userRobo;
+                    msg.Priority = 10;
+                    msg.MsgID = 0;
+                    msg.txt = fmt::sprintf("Test message %d: enemy units sighted in sector 12,7", i + 1);
+                    yw->ypaworld_func159(&msg);
+                }
+            }
+            robo_map.w = yw->_screenSize.x * 2 / 3;
+            robo_map.h = yw->_screenSize.y - yw->_upScreenBorder - yw->_downScreenBorder - 40;
+            if ( yw->_userRobo )
+            {
+                robo_map.field_1D8 = yw->_userRobo->_position.x;
+                robo_map.field_1DC = yw->_userRobo->_position.z;
+            }
+            MapRoboUpdateMapInt(yw);
+            sub_4C1970(yw, 0); // rebuild the window for the new size
+            // UA_TESTSMBIG=1: Squadron Manager enlarged (03-11: red tones when enlarged)
+            if ( SDL_getenv("UA_TESTSMBIG") )
+            {
+                squadron_manager.x = yw->_screenSize.x * 2 / 3 + 20;
+                squadron_manager.y = yw->_upScreenBorder + 20;
+                squadron_manager.entryWidth = yw->_screenSize.x / 3 - 80;
+                squadron_manager.shownEntries = 30;
+                squadron_manager.SetRect(yw, -2, -2);
+            }
+            // UA_TESTESC=1: also the Esc menu (exit_menu), on top
+            if ( SDL_getenv("UA_TESTESC") )
+            {
+                extern void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw);
+                ypaworld_func64__sub7__sub2__sub8(yw);
+                extern GuiList exit_menu;
+                yw->GuiWinToFront(&exit_menu);
+            }
+        }
+        // UA_TESTSWAP=1: at 10 s it gets into the first own unit and at 12 s back into the station
+        // (04-11: with VSync the HUD blinks when going back from a vehicle to the station); with UA_TESTBURST
+        // and UA_TESTBURSTAT=11800 the frames of the change can be seen
+        if ( SDL_getenv("UA_TESTSWAP") && yw->_userRobo )
+        {
+            static int swapStage = 0;
+            if ( swapStage == 0 && tNow > 10000 && yw->_userUnit == yw->_userRobo )
+            {
+                for ( NC_STACK_ypabact *k : yw->_userRobo->GetKidList() )
+                {
+                    if ( k->_bact_type == BACT_TYPES_GUN || k->_status == BACT_STATUS_DEAD )
+                        continue;
+                    yw->_userUnit->setBACT_viewer(false);
+                    yw->_userUnit->setBACT_inputting(false);
+                    k->setBACT_viewer(true);
+                    k->setBACT_inputting(true);
+                    swapStage = 1;
+                    ypa_log_out("TESTSWAP: to unit at %d\n", tNow);
+                    break;
+                }
+            }
+            else if ( swapStage == 1 && tNow > 12000 && yw->_userUnit != yw->_userRobo && !SDL_getenv("UA_TESTHUDALL") )
+            {
+                yw->_userUnit->setBACT_viewer(false);
+                yw->_userUnit->setBACT_inputting(false);
+                yw->_userRobo->setBACT_viewer(true);
+                yw->_userRobo->setBACT_inputting(true);
+                swapStage = 2;
+                ypa_log_out("TESTSWAP: back to the station at %d\n", tNow);
+            }
+        }
+        // UA_TESTUNIT=1: at 10 s it gets into the first own unit with a weapon (crosshair tests)
+        static bool unitTaken = false;
+        if ( !unitTaken && SDL_getenv("UA_TESTUNIT") && yw->_userRobo && yw->_userUnit && (yw->_userUnit == yw->_userRobo || yw->_userUnit->_bact_type == BACT_TYPES_GUN) && tNow > 10000 )
+        {
+            for ( NC_STACK_ypabact *k : yw->_userRobo->GetKidList() )
+            {
+                if ( k->_bact_type == BACT_TYPES_GUN || k->_status == BACT_STATUS_DEAD || k->_weapon == -1 )
+                    continue;
+                unitTaken = true;
+                yw->_userUnit->setBACT_viewer(false);
+                yw->_userUnit->setBACT_inputting(false);
+                k->setBACT_viewer(true);
+                k->setBACT_inputting(true);
+                break;
+            }
+        }
+        // UA_TESTGUN: the unit I drive fires its machine gun from 11 s. 1 = at an enemy put 400 ahead of it (it dies
+        // at UA_TESTGUNKILL ms, if given: its plasma), 2 = at the ground, 3 = at the sky (out of range)
+        // UA_TESTPIP=1 (with UA_TESTUNIT): from 12 s, every 2.5 s, the unit's weapon fired with the camera key
+        // (the small window of the shot in Remastered)
+        if ( SDL_getenv("UA_TESTPIP") && yw->_userUnit && yw->_userUnit != yw->_userRobo && yw->_userUnit->_weapon != -1 && tNow > 12000 )
+        {
+            static int pipNext = 0;
+            if ( tNow >= pipNext )
+            {
+                pipNext = tNow + 2500;
+                NC_STACK_ypabact *u = yw->_userUnit;
+                bact_arg79 a79;
+                a79.direction = u->_rotation.AxisZ() + vec3d(0, 0.08, 0);
+                a79.direction.normalise();
+                a79.tgType = BACT_TGT_TYPE_DRCT;
+                a79.tgt_pos = a79.direction;
+                a79.weapon = u->_weapon;
+                a79.g_time = u->_clock;
+                a79.start_point = u->_fire_pos;
+                a79.flags = 1 | 2;
+                u->LaunchMissile(&a79);
+                ypa_log_out("TESTPIP fired at %d, pip %p\n", tNow, (void *)yw->_pipMissile);
+            }
+        }
+        if ( const char *gunEnv = SDL_getenv("UA_TESTGUN") )
+        {
+            const int gunMode = atoi(gunEnv);
+            static int gunKill = SDL_getenv("UA_TESTGUNKILL") ? atoi(SDL_getenv("UA_TESTGUNKILL")) : 0;
+            static NC_STACK_ypabact *gunTgt = NULL;
+            static vec3d gunTgtAt;
+            static vec3d gunHold;
+            static bool gunHeld = false;
+            NC_STACK_ypabact *u = yw->_userUnit;
+            if ( u && u != yw->_userRobo && tNow > 11000 && u->_mgun != -1 )
+            {
+                // held still, high in the air: nobody of ours in the line, and the plasma stays in view
+                if ( !gunHeld )
+                {
+                    gunHeld = true;
+                    gunHold = u->_position;
+                    gunHold.y -= 350.0;
+                }
+                u->_position = gunHold;
+                u->_old_pos = gunHold;
+                u->_fly_dir_length = 0.0;
+                static int gunLogAt = 0;
+                if ( tNow > gunLogAt )
+                {
+                    gunLogAt = tNow + 1000;
+                    ypa_log_out("TESTGUN at %d: since enemy hit %d, ally %d, miss %d\n", tNow, yw->_timeStamp - yw->_coopGunHitAt, yw->_timeStamp - yw->_coopGunAllyAt, yw->_timeStamp - yw->_coopGunMissAt);
+                    if ( gunTgt )
+                        ypa_log_out("TESTGUN target: type %d status %d land %d extra %d left %d, %.0f %.0f %.0f (me %.0f %.0f %.0f)\n", gunTgt->_bact_type, gunTgt->_status, (gunTgt->_status_flg & BACT_STFLAG_LAND) ? 1 : 0, gunTgt->_vp_extra[0].flags, gunTgt->_scale_time, gunTgt->_position.x, gunTgt->_position.y, gunTgt->_position.z, u->_position.x, u->_position.y, u->_position.z);
+                }
+                vec3d dir = u->_rotation.AxisZ();
+                if ( gunMode == 1 )
+                {
+                    if ( !gunTgt )
+                    {
+                        for ( NC_STACK_ypabact *e : yw->_unitsList )
+                            if ( e->_owner != u->_owner && e->_bact_type == BACT_TYPES_ROBO )
+                                for ( NC_STACK_ypabact *k : e->GetKidList() )
+                                    if ( !gunTgt && k->_status != BACT_STATUS_DEAD && k->_bact_type != BACT_TYPES_GUN )
+                                        gunTgt = k;
+                        gunTgtAt = u->_position + dir * 400.0;
+                    }
+                    if ( gunTgt && gunTgt->_status != BACT_STATUS_DEAD )
+                    {
+                        gunTgt->_position = gunTgtAt;
+                        gunTgt->_old_pos = gunTgtAt;
+                        yw_130arg sec;
+                        sec.pos_x = gunTgtAt.x;
+                        sec.pos_z = gunTgtAt.z;
+                        if ( yw->GetSectorInfo(&sec) && gunTgt->_pSector != sec.pcell )
+                        {
+                            gunTgt->_cellRef.Detach();
+                            gunTgt->_pSector = sec.pcell;
+                            gunTgt->_cellRef = sec.pcell->unitsList.push_back(gunTgt);
+                        }
+                        dir = gunTgtAt - u->_position;
+                        dir.normalise();
+                        if ( gunKill && tNow > gunKill )
+                        {
+                            bact_arg84 killIt;
+                            killIt.unit = u;
+                            killIt.energy = -gunTgt->_energy - 1;
+                            gunTgt->ModifyEnergy(&killIt);
+                        }
+                    }
+                }
+                else
+                {
+                    dir.y += gunMode == 2 ? 0.9 : -0.6;
+                    dir.normalise();
+                }
+                if ( !gunKill || tNow <= gunKill )
+                {
+                    bact_arg105 a105;
+                    a105.field_0 = dir;
+                    a105.field_C = 0.016;
+                    a105.field_10 = u->_clock;
+                    u->FireMinigun(&a105);
+                }
+            }
+        }
+        // UA_TESTFX=<n>: explosions to look at (04-11). At 6 s, n own units and n of the first enemy
+        // station in front of the camera of the station, facing each other; the camera stays on them.
+        // UA_TESTFXSHOTS=<k>: from UA_TESTFXAT ms after they appear (3000), k shots, one every
+        // UA_TESTFXEVERY frames (3): env:snaps/<shot>_fx<i>.ppm
+        if ( const char *fxn = SDL_getenv("UA_TESTFX") )
+        {
+            static bool fxDone = false;
+            static vec3d fxAt;
+            static int fxT0 = -1, fxShot = 0, fxFrame = 0;
+            NC_STACK_yparobo *mine = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
+            if ( mine && yw->_userUnit == mine )
+            {
+                mine->_viewer_horiz_angle = 0.0f;
+                mine->_viewer_vert_angle = -0.18f;
+            }
+            NC_STACK_yparobo *foe = NULL;
+            if ( mine && !fxDone && tNow > 6000 )
+                for ( NC_STACK_ypabact *u : yw->_unitsList )
+                    if ( u->_bact_type == BACT_TYPES_ROBO && u->_owner != mine->_owner && u->_status != BACT_STATUS_DEAD )
+                    { foe = dynamic_cast<NC_STACK_yparobo *>(u); break; }
+            // the enemy station may come later than the start (08-11): wait for it up to 60 s
+            if ( mine && !fxDone && tNow > 6000 && (foe || tNow > 60000) )
+            {
+                fxDone = true;
+                vec3d fwd = mine->_rotation.AxisZ(); fwd.y = 0.0;
+                if ( fwd.length() < 0.01 ) fwd = vec3d(0.0, 0.0, 1.0);
+                fwd.normalise();
+                fxT0 = tNow;
+                fxAt = mine->_position + fwd * 700.0;
+                int n = std::max(1, atoi(fxn));
+                for ( NC_STACK_yparobo *r : {mine, foe} )
+                {
+                    if ( !r ) { ypa_log_out("TESTFX: no enemy station\n"); continue; }
+                    int vid = -1;
+                    for ( NC_STACK_ypabact *k : r->GetKidList() )
+                        if ( k->_bact_type != BACT_TYPES_GUN && k->_status != BACT_STATUS_DEAD ) { vid = k->_vehicleID; break; }
+                    if ( vid < 0 ) { ypa_log_out("TESTFX: owner %d has no unit to copy\n", r->_owner); continue; }
+                    vec3d p2 = fxAt + fwd * (r == mine ? -250.0 : 250.0);
+                    yw_130arg si; si.pos_x = p2.x; si.pos_z = p2.z;
+                    if ( !yw->GetSectorInfo(&si) ) continue;
+                    p2.y = si.pcell->height;
+                    r->MakeSquad(std::vector<int>(n, vid), p2, true);
+                    ypa_log_out("TESTFX: %d units of type %d for owner %d\n", n, vid, r->_owner);
+                }
+            }
+            auto envInt = [](const char *n, int def) { const char *v = SDL_getenv(n); return v ? atoi(v) : def; }; // SDL_getenv: one static buffer on Windows
+            // UA_TESTFXFAKE=1: no battle needed: every 700 ms, from left to right, a shot hit (kind 2, radius 40),
+            // a unit dying (kind 0, radius 50), a big death (kind 1) and a bullet on the ground (kind 4)
+            static int fakeNext = 0;
+            if ( fxT0 >= 0 && envInt("UA_TESTFXFAKE", 0) && tNow >= fakeNext )
+            {
+                fakeNext = tNow + 700;
+                vec3d side = mine ? mine->_rotation.AxisX() : vec3d(1.0, 0.0, 0.0);
+                side.y = 0.0;
+                const int kinds[4] = {2, 0, 1, 4};
+                const float radii[4] = {40.0f, 50.0f, 50.0f, 0.0f};
+                for ( int k = 0; k < 4; k++ )
+                {
+                    vec3d p = fxAt + side * (-450.0 + 300.0 * k);
+                    yw_130arg si; si.pos_x = p.x; si.pos_z = p.z;
+                    if ( yw->GetSectorInfo(&si) ) p.y = si.pcell->height - 20.0;
+                    HdFx::Spawn(p, radii[k], kinds[k], yw->_timeStamp);
+                }
+            }
+            // UA_TESTFXKILL=<ms>: that long after they appear, every unit near the spot dies (to look at the plasma)
+            static bool fxKilled = false;
+            if ( fxT0 >= 0 && !fxKilled && envInt("UA_TESTFXKILL", 0) && tNow - fxT0 > envInt("UA_TESTFXKILL", 0) )
+            {
+                fxKilled = true;
+                std::vector<NC_STACK_ypabact *> nearUnits;
+                std::function<void(NC_STACK_ypabact *)> findNear = [&](NC_STACK_ypabact *u)
+                {
+                    for ( NC_STACK_ypabact *k : u->GetKidList() )
+                        findNear(k);
+                    if ( u->_bact_type != BACT_TYPES_ROBO && u->_bact_type != BACT_TYPES_GUN && u->_status != BACT_STATUS_DEAD &&
+                         (u->_position.XZ() - fxAt.XZ()).length() < 900.0 )
+                        nearUnits.push_back(u);
+                };
+                for ( NC_STACK_ypabact *u : yw->_unitsList )
+                    findNear(u);
+                for ( NC_STACK_ypabact *u : nearUnits )
+                {
+                    bact_arg84 kill;
+                    kill.energy = -u->_energy - 1;
+                    kill.unit = yw->_userRobo;
+                    u->ModifyEnergy(&kill);
+                }
+                ypa_log_out("TESTFX: killed the units at %d\n", tNow);
+            }
+            const int fxShots = envInt("UA_TESTFXSHOTS", 0), fxAtMs = envInt("UA_TESTFXAT", 3000), fxEvery = std::max(1, envInt("UA_TESTFXEVERY", 3));
+            if ( fxShots && fxT0 >= 0 && tNow - fxT0 > fxAtMs && fxShot < fxShots && (fxFrame++ % fxEvery) == 0 )
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_fx%d", shot.c_str(), fxShot++) );
+        }
+        // UA_TESTBURST=N: from 13 s (UA_TESTBURSTAT=ms), one shot every UA_TESTBURSTEVERY frames (1)
+        // (N of them): env:snaps/<shot>_b<i>.ppm (looking for frames where a window is missing, 04-11)
+        if ( const char *bn = SDL_getenv("UA_TESTBURST") )
+        {
+            static int burst = 0, burstFrame = 0;
+            const int burstN = atoi(bn); // SDL_getenv: one static buffer on Windows
+            const char *ba = SDL_getenv("UA_TESTBURSTAT");
+            const int burstAt = ba ? atoi(ba) : 13000;
+            const char *be2 = SDL_getenv("UA_TESTBURSTEVERY");
+            const int every = be2 ? std::max(1, atoi(be2)) : 1;
+            if ( yw->_userRobo && tNow > burstAt && burst < burstN && (burstFrame++ % every) == 0 )
+            {
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_b%d", shot.c_str(), burst) );
+                burst++;
+                // UA_TESTMAPTOGGLE=1: the map opens and closes between shots (blinks doing that fast)
+                if ( SDL_getenv("UA_TESTMAPTOGGLE") )
+                {
+                    extern tehMap robo_map;
+                    if ( robo_map.IsOpen() )
+                        yw->GuiWinClose(&robo_map);
+                    else
+                    {
+                        yw->GuiWinOpen(&robo_map);
+                        yw->GuiWinToFront(&robo_map);
+                    }
+                }
+            }
+        }
+        // UA_TESTCREATE=1: opens the create-unit list (bottom bar) and saves 8 shots in a row
+        // env:snaps/<shot>_c0..7.ppm (04-11: the list blinked)
+        if ( SDL_getenv("UA_TESTCREATE") && yw->_userRobo && tNow > 11000 )
+        {
+            extern GuiList gui_lstvw;
+            extern bzd bzda;
+            static int createStage = 0;
+            if ( createStage == 0 && (bzda.field_1CC & 2) )
+            {
+                createStage = 1;
+                if ( SDL_getenv("UA_TESTCREATEMANY") ) // more vehicles than the test profile has
+                {
+                    extern void ypaworld_func64__sub16(NC_STACK_ypaworld *yw);
+                    const size_t many = std::max(9, atoi(SDL_getenv("UA_TESTCREATEMANY"))); // how many vehicles
+                    for (size_t v = 1; v < many && v < yw->_vhclProtos.size(); v++)
+                        yw->_vhclProtos[v].disable_enable_bitmask |= 1 << yw->_userRobo->_owner;
+                    ypaworld_func64__sub16(yw);
+                }
+                yw->GuiWinOpen( &gui_lstvw );
+                gui_lstvw.listFlags |= (GuiList::GLIST_FLAG_IN_SELECT | GuiList::GLIST_FLAG_NO_SCROLL);
+                bzda.field_1D0 = atoi(SDL_getenv("UA_TESTCREATE")) == 4 ? 4 : 2; // 4: buildings
+                if ( SDL_getenv("UA_TESTCREATEFIRST") ) // scrolled that far
+                    gui_lstvw.firstShownEntries = atoi(SDL_getenv("UA_TESTCREATEFIRST"));
+            }
+            else if ( SDL_getenv("UA_TESTCREATESPIN") && createStage >= 1 && createStage <= 40 && tNow > 15000 )
+            {
+                // turning towards the horizon, one shot per frame (04-11: the list blinks like that)
+                yw->_userRobo->_viewer_horiz_angle += 0.05f;
+                yw->_userRobo->_viewer_vert_angle = 0.0f;
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_c%d", shot.c_str(), createStage - 1) );
+                createStage++;
+            }
+            else if ( !SDL_getenv("UA_TESTCREATESPIN") && createStage >= 1 && createStage <= 8 && tNow > 15000 + 130 * createStage )
+            {
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_c%d", shot.c_str(), createStage - 1) );
+                createStage++;
+            }
+        }
+        if ( uiOpened && yw->_userRobo && tNow > 16500 )
+        {
+            extern void yw_testDumpMap(NC_STACK_ypaworld *yw, const std::string &name);
+            static bool dumped = false;
+            if ( !dumped ) { dumped = true; yw_testDumpMap(yw, shot); GFX::Engine.TileDump = new std::map<uint32_t, std::string>; }
+        }
+        const char *shotAt = SDL_getenv("UA_TESTSHOTAT"); // ms of game (17000); later for long bursts
+        if ( yw->_userRobo && tNow > (shotAt ? atoi(shotAt) : 17000) )
+        {
+            GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", shot.c_str()) );
+            if ( GFX::Engine.TileDump )
+            {
+                if ( FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("env:snaps/%s_tiles.txt", shot.c_str()), "w") )
+                {
+                    for (const auto &t : *GFX::Engine.TileDump)
+                        f->printf("%s\n", t.second.c_str());
+                    delete f;
+                }
+            }
+            exit(0);
+        }
+    }
+
     if ( inpt->KbdLastHit == Input::KC_NUMMUL && (inpt->ClickInf.flag & TClickBoxInf::FLAG_RM_HOLD || yw->_easyCheatKeys) )
     {
         sub_4476AC(yw);
@@ -4677,8 +6253,62 @@ void NC_STACK_ypaworld::debug_count_units()
         _dbgTotalRoboCountMax = _dbgTotalRoboCount;
 }
 
+// COOP: fps counter (F11 in a game turns it on/off; saved), top right (Remastered) / top left (Classic).
+// Frames counted over half a second of real time, plus the slowest frame of that half second.
+static void yw_DrawFpsCounter(NC_STACK_ypaworld *yw, TInputState *inpt)
+{
+    // F11 alone (sub_449678 is the cheats one: it also wants the right mouse button)
+    if ( inpt && inpt->KbdLastHit == Input::KC_F11 )
+        GFX::Engine.SetShowFps( !GFX::Engine.ShowFps() );
+
+    static uint64_t t0 = 0;
+    static int frames = 0, shownFps = 0;
+    const uint64_t now = SDL_GetPerformanceCounter(), freq = SDL_GetPerformanceFrequency();
+    if ( !t0 )
+        t0 = now;
+    frames++;
+    if ( now - t0 >= freq / 2 )
+    {
+        shownFps = (int)(frames * (double)freq / (now - t0) + 0.5);
+        frames = 0;
+        t0 = now;
+    }
+
+    if ( !GFX::Engine.ShowFps() || !shownFps )
+        return;
+
+    const std::string txt = fmt::sprintf("%d fps", shownFps);
+    const float y = yw->_upScreenBorder + 4;
+    if ( GFX::Engine.Remaster() )
+    {
+        float kx = 1, ky = 1;
+        if ( SDL_Surface *img = GFX::Engine.HudTextImage(txt, 255, 255, 255, &kx, &ky) )
+        {
+            // stuck to the top right corner (the top bar is centred; the map opens on
+            // the left)
+            const float w = img->w / kx, h = img->h / ky;
+            const float bw = w + 8, bh = h + 2, bx = yw->_screenSize.x - bw;
+            GFX::Engine.HudFillRectPx(bx, 0, bw, bh, 0, 0, 0, 140);
+            GFX::Engine.HudImagePx(img, bx + 4, 1, w, h);
+            return;
+        }
+    }
+
+    CmdStream cmd;
+    cmd.reserve(256);
+    FontUA::select_tileset(&cmd, 15);
+    FontUA::set_xpos(&cmd, 8);
+    FontUA::set_ypos(&cmd, (int16_t)y);
+    FontUA::copy_position(&cmd);
+    FontUA::add_txt(&cmd, yw->_screenSize.x, 1, txt);
+    FontUA::set_end(&cmd);
+    GFX::Engine.ProcessDrawSeq(cmd);
+}
+
 void NC_STACK_ypaworld::debug_info_draw(TInputState *inpt)
 {
+    yw_DrawFpsCounter(this, inpt);
+
     if ( _showDebugMode == 0)
     {
         if ( sub_449678(inpt, Input::KC_F9) )
@@ -5145,6 +6775,137 @@ void NC_STACK_ypaworld::debug_info_draw(TInputState *inpt)
 
 
 
+// Tests: UA_TESTGEMS=1 (with UA_TESTDEBRIEF or UA_TESTWIN): every tech upgrade of the level taken when it is won
+void yw_testTakeGems(NC_STACK_ypaworld *yw) // (also the coop copilot when the end arrives, yw.cpp: its own protos)
+{
+    if ( !SDL_getenv("UA_TESTGEMS") )
+        return;
+    for (size_t g = 0; g < yw->_techUpgrades.size(); g++)
+    {
+        cellArea &c = yw->_cells(yw->_techUpgrades[g].CellId.x, yw->_techUpgrades[g].CellId.y);
+        ypa_log_out("TESTGEMS: gem %d purpose %d owner %d\n", (int)g, (int)c.PurposeType, (int)c.owner);
+        yw->yw_ActivateWunderstein(&c, (int)g);
+        if ( !yw->_coopCopilot ) // (the copilot shows the station's history)
+            yw->HistoryEventAdd( World::History::Upgrade(c.CellId.x, c.CellId.y, yw->_userRobo->_owner, yw->_techUpgrades[g].Type, yw->_upgradeVehicleId, yw->_upgradeWeaponId, yw->_upgradeBuildId) );
+        ypa_log_out("TESTGEMS: gem %d type %d vhcl %d weapon %d bld %d\n", (int)g, yw->_techUpgrades[g].Type, yw->_upgradeVehicleId, yw->_upgradeWeaponId, yw->_upgradeBuildId);
+    }
+    if ( yw->_weaponProtos.size() > 7 )
+        ypa_log_out("TESTGEMS: weapon 7 energy %d\n", yw->_weaponProtos[7].energy);
+}
+
+// Tests: UA_TESTDEBRIEF=1 with UA_TESTLEVEL=N: at 3 s the level is won with a made-up history
+// (deterministic: 12 min of a moving front, kills, power stations and upgrades) to see the
+// debriefing without playing. See UA_TESTDEBRIEFAT in main.cpp
+static void yw_testDebriefHistory(NC_STACK_ypaworld *yw)
+{
+    using namespace World::History;
+    const int W = yw->_mapSize.x, H = yw->_mapSize.y;
+    std::vector<int> own(W * H, 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            own[y * W + x] = yw->_lvlPrimevalOwnMap(x, y);
+
+    int enemies[8], nEn = 0;
+    for (int i = 2; i < 7; i++)
+        if ( (1 << i) & yw->_levelInfo.OwnerMask )
+            enemies[nEn++] = i;
+    if ( !nEn )
+        enemies[nEn++] = 6;
+
+    uint32_t rs = 12345;
+    auto rnd = [&rs](int n) { rs = rs * 1103515245u + 12345u; return (int)((rs >> 16) % (uint32_t)std::max(1, n)); };
+
+    yw->_history.Clear();
+    yw->CoopClearKills();
+    const int nPl = SDL_getenv("UA_TESTDEBRIEF4") ? 4 : 2; // UA_TESTDEBRIEF4=1: four players
+
+    const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    auto front = [&](int who, int &fx, int &fy) // a sector of someone else next to one of who
+    {
+        for (int tries = 0; tries < 400; tries++)
+        {
+            int x = 1 + rnd(W - 2), y = 1 + rnd(H - 2);
+            if ( own[y * W + x] == who )
+                continue;
+            for (auto &d : dirs)
+                if ( own[(y + d[1]) * W + x + d[0]] == who ) { fx = x; fy = y; return true; }
+        }
+        return false;
+    };
+    const uint32_t durMs = 12 * 60 * 1024;
+    uint32_t endMs = durMs;
+    int upg = 0;
+    const int upgAt[6] = {90, 170, 230, 300, 370, 430};
+    const int upgType[6] = {World::UPGRADE_WEAPON, World::UPGRADE_ARMOR, World::UPGRADE_VEHICLE, World::UPGRADE_BUILDING, World::UPGRADE_RADARE, World::UPGRADE_VEHICLE};
+    int step = 0;
+    for (uint32_t t = 1500; t < durMs; t += 1500, step++)
+    {
+        int fx = W / 2, fy = H / 2;
+        int mine = 0, all = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                if ( yw->IsGamePlaySector({x, y}) )
+                {
+                    all++;
+                    mine += own[y * W + x] == 1;
+                }
+        if ( mine * 4 >= all * 3 || !front(1, fx, fy) )
+        {
+            endMs = t;
+            break; // three quarters taken: the mission is over, nobody fights on
+        }
+        yw->_history.Write( Frame(t).MakeByteArray() );
+        if ( rnd(100) < 22 )
+        {
+            own[fy * W + fx] = 1;
+            yw->_history.Write( Conq(fx, fy, 1).MakeByteArray() );
+            if ( rnd(100) < 6 )
+                yw->_history.Write( PowerST(fx, fy, 1).MakeByteArray() );
+        }
+        if ( rnd(100) < 5 )
+        {
+            int en = enemies[rnd(nEn)], ex, ey;
+            if ( front(en, ex, ey) && own[ey * W + ex] == 1 )
+            {
+                own[ey * W + ex] = en;
+                yw->_history.Write( Conq(ex, ey, en).MakeByteArray() );
+            }
+        }
+        for (int k = rnd(100) < 45 ? 1 + rnd(2) : 0; k > 0; k--)
+        {
+            int en = enemies[rnd(nEn)];
+            bool ours = rnd(100) < 70;
+            uint8_t owners = ours ? (1 << 3) | en : (en << 3) | 1;
+            if ( ours && rnd(100) < 40 )
+            {
+                owners |= 0x80;
+                int drv = nPl == 2 ? (rnd(100) < 58 ? 0 : 1) : (rnd(100) < 40 ? 0 : 1 + rnd(3));
+                yw->_coopKills[drv]++;
+                yw->_coopKillSeq.push_back(drv);
+            }
+            int px = (fx * 256 + rnd(256)) / W, py = (fy * 256 + rnd(256)) / H;
+            yw->_history.Write( VhclKill(owners, 1, px, py).MakeByteArray() );
+        }
+        if ( rnd(100) < 25 )
+            yw->_history.Write( VhclCreate(1, 1, (fx * 256 + rnd(256)) / W, (fy * 256 + rnd(256)) / H).MakeByteArray() );
+        if ( upg < 6 && step == upgAt[upg] )
+        {
+            int v = 1 + upg, b = 1;
+            yw->_history.Write( Upgrade(fx, fy, 1, upgType[upg], upgType[upg] == World::UPGRADE_BUILDING ? 0 : v, 0,
+                                        upgType[upg] == World::UPGRADE_BUILDING ? b : 0).MakeByteArray() );
+            upg++;
+        }
+    }
+    yw->_history.Write( Frame(endMs).MakeByteArray() );
+    yw->_coopNames[0] = "Lukimator";
+    yw->_coopNames[1] = "Copilot";
+    if ( nPl == 4 )
+    {
+        yw->_coopNames[2] = "Third";
+        yw->_coopNames[3] = "Fourth";
+    }
+}
+
 void NC_STACK_ypaworld::HistoryAktCreate(NC_STACK_ypabact *bact)
 {
     HistoryEventAdd( World::History::VhclCreate(bact->_owner, bact->_vehicleID, bact->_position.x * 256.0 / bact->_wrldSize.x, bact->_position.z * 256.0 / bact->_wrldSize.y) );
@@ -5156,8 +6917,55 @@ void NC_STACK_ypaworld::HistoryAktKill(NC_STACK_ypabact *bact)
     {
         uint8_t owners = (bact->_killer->_owner << 3) | bact->_owner;
 
-        if ( bact->_killer->getBACT_viewer() || (bact->_killer->_status_flg & BACT_STFLAG_ISVIEW) )
+        if ( !_coopCampaign && (bact->_killer->getBACT_viewer() || (bact->_killer->_status_flg & BACT_STFLAG_ISVIEW)) )
+        {
             owners |= 0x80;
+        }
+
+        // COOP campaign: who of the two drove the killer (the station machine counts).
+        // Copilot = the unit it simulates; station player = his unit, also while he
+        // looks through one of its missiles (the launcher keeps USERINPT, not VIEWER).
+        // A missile still in flight after the player left the unit counts for the
+        // last driver for 10 s. The units that die because their station was destroyed
+        // are no one's kill. The "player kill" flag of the history follows the same
+        // rule, so the debriefing can count each player's kills up as it replays.
+        if ( _coopCampaign && bact->_killer->_owner == _coopStationOwner && bact->_owner != _coopStationOwner && !bact->_coopDiedWithHost )
+        {
+            NC_STACK_ypabact *k = bact->_killer;
+            int drv = -1;
+
+            // Only a direct kill counts (20-11): the unit is driven by that player, or its missile was fired
+            // by them less than 10 s ago. Someone only looking through it (a copilot sitting in the station while a
+            // gun or the station kills by itself) does not: the bot got 3 kills like that (19-11), given to "player
+            // 1" (with two players, the other one), which at 3 was whoever reached the host first
+            if ( k->_coopDrive == NC_STACK_ypabact::COOPDRIVE_REMOTE )
+            {
+                for (int s = 1; s < COOP_MAXPLAYERS; s++)
+                    if ( _coopPlayers[s].DriveID == k->_gid )
+                        drv = s;
+                if ( drv < 0 && k->_coopLastDriver > 0 ) // its drive just timed out
+                    drv = k->_coopLastDriver;
+            }
+            else if ( k->getBACT_viewer() || (k->_oflags & BACT_OFLAG_USERINPT) )
+                drv = 0;
+            else if ( k->_coopLastDriver >= 0 && _timeStamp - k->_coopDriverStamp < 10000 )
+                drv = k->_coopLastDriver;
+
+            if ( drv >= 0 )
+            {
+                owners |= 0x80;
+                if ( !_coopCopilot )
+                {
+                    _coopKills[drv]++;
+                    _coopKillSeq.push_back(drv);
+                }
+            }
+            if ( !_coopCopilot ) // who gets each kill and why (the bot got 3 sitting in the station, 19-11)
+                log_netlog("COOP KILL: unit %x (owner %d) by %x type %d -> player %d (drive %d, viewer %d, input %d, looked at %d, last driver %d %d ms ago)\n",
+                           bact->_gid, bact->_owner, k->_gid, k->_bact_type, drv, (int)k->_coopDrive, (int)k->getBACT_viewer(),
+                           (k->_oflags & BACT_OFLAG_USERINPT) ? 1 : 0, (k->_status_flg & BACT_STFLAG_ISVIEW) ? 1 : 0,
+                           k->_coopLastDriver, k->_coopLastDriver >= 0 ? (int)(_timeStamp - k->_coopDriverStamp) : -1);
+        }
 
         if ( bact->getBACT_viewer() || (bact->_status_flg & BACT_STFLAG_ISVIEW) )
             owners |= 0x40;

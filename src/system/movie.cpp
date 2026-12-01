@@ -6,6 +6,8 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include <cstdlib>
+#include <cstring>
 #include "movie.h"
 #include "fsmgr.h"
 
@@ -15,6 +17,7 @@ extern "C" {
 #include <GL/gl.h>
 #endif
 #include "system.h"
+#include "../log.h"
 #include "sound.h"
 
 #if (LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(57, 33, 100))
@@ -122,7 +125,8 @@ int TMovie::EventsWatcher(void *, SDL_Event *event)
         break;
         
         case SDL_KEYDOWN:
-            Instance._ctx->playing = false;
+            if ( Instance._keySkip )
+                Instance._ctx->playing = false;
             return 0;
 
         case SDL_KEYUP:
@@ -141,21 +145,36 @@ bool TMovie::OpenFile(const std::string &fname)
 {
     FSMgr::iNode *file = FSMgr::iDir::findNode(fname);
     if (!file)
+    {
+        log_netlog("MOVIE: %s not found\n", fname.c_str()); // COOP: say why a video does not play
         return false;
+    }
     
     // Trying to open video file
-    if (avformat_open_input(&_ctx->FormatCtx, file->getPath().c_str(), NULL, NULL) != 0)
+    int err = avformat_open_input(&_ctx->FormatCtx, file->getPath().c_str(), NULL, NULL);
+    if (err != 0)
+    {
+        char eb[128] = {0};
+        av_strerror(err, eb, sizeof(eb));
+        log_netlog("MOVIE: %s cannot be opened (%s)\n", file->getPath().c_str(), eb);
         return false;
+    }
     
     _ctx->fileEOF = false;
     
     if (avformat_find_stream_info(_ctx->FormatCtx, NULL) < 0)
-      return false;
+    {
+        log_netlog("MOVIE: %s no stream info\n", file->getPath().c_str());
+        return false;
+    }
     
     _ctx->videoStream = av_find_best_stream(_ctx->FormatCtx, AVMEDIA_TYPE_VIDEO, -1, -1, &_ctx->VidCodec, 0);
     
-    if (_ctx->videoStream == -1)
+    if (_ctx->videoStream < 0)
+    {
+        log_netlog("MOVIE: %s no video stream\n", file->getPath().c_str());
         return false;
+    }
     
     _ctx->VidCodecCtx = avcodec_alloc_context3(_ctx->VidCodec);
 #ifndef OLDCTX
@@ -166,6 +185,7 @@ bool TMovie::OpenFile(const std::string &fname)
     
     if (avcodec_open2(_ctx->VidCodecCtx, _ctx->VidCodec, NULL) < 0)
     {
+        log_netlog("MOVIE: %s no video decoder\n", file->getPath().c_str());
         avcodec_free_context(&_ctx->VidCodecCtx);
         avformat_close_input(&_ctx->FormatCtx);
         return false;
@@ -252,7 +272,21 @@ void TMovie::Close()
     _ctx->videoStream = -1;
     
     if (_ctx->screenTex != 0)
+    {
+        // COOP: unbind it through GFX first. GFX caches the bound texture and the
+        // freed id is reused by the next glGenTextures (the line layer, created when
+        // the window is maximized): it skipped the bind, the texture was never
+        // allocated and an opaque black quad covered the menu.
+        GFX::GfxStates &pStates = GFX::Engine.States();
+        GFX::GfxStates saved = pStates;
+        pStates.Tex = 0;
+        GFX::Engine.SetRenderStates(0);
+        pStates = saved;
+        if (pStates.Tex == _ctx->screenTex)
+            pStates.Tex = 0;
         glDeleteTextures(1, &_ctx->screenTex);
+        _ctx->screenTex = 0;
+    }
     
     if (_ctx->swr_ctx)
     {
@@ -457,7 +491,8 @@ void TMovie::ProcessFrame(uint32_t tm)
     else if (scrAspect < frmAspect)
         qH = scrAspect / frmAspect;
 
-    static std::array<GFX::TVertex, 4> vtx = {
+    // COOP: not static, the window can change size (maximize) mid-video
+    std::array<GFX::TVertex, 4> vtx = {
         GFX::TVertex( vec3f(-1.0 * qW,  1.0 * qH, 0.0), tUtV(0.0, 0.0) ),
         GFX::TVertex( vec3f(-1.0 * qW, -1.0 * qH, 0.0), tUtV(0.0, 1.0) ),
         GFX::TVertex( vec3f( 1.0 * qW, -1.0 * qH, 0.0), tUtV(1.0, 1.0) ),
@@ -595,14 +630,39 @@ void TMovie::ProcessAudio()
     }
 }
 
-void TMovie::PlayMovie(const std::string &fname, int volume)
+// COOP: no video in an automatic test (any UA_TEST* or UA_NOVIDEO in the environment, or -cooptest): they
+// only eat its time. UA_TESTVIDEO keeps them, to test the videos themselves
+static bool MovieTestSkip()
 {
+    static const bool skip = []()
+    {
+        if ( SDL_getenv("UA_TESTVIDEO") )
+            return false;
+        if ( SDL_getenv("UA_NOVIDEO") || System::FindCmdLineArg("-cooptest") >= 0 )
+            return true;
+        for (char **e = environ; e && *e; e++)
+            if ( !strncmp(*e, "UA_TEST", 7) )
+                return true;
+        return false;
+    }();
+    return skip;
+}
+
+void TMovie::PlayMovie(const std::string &fname, int volume, bool keySkip, std::function<bool()> stopCheck)
+{
+    if (MovieTestSkip())
+    {
+        log_netlog("MOVIE: %s skipped (automatic test)\n", fname.c_str());
+        return;
+    }
+
     if (!OpenFile(fname))
         return;    
 
     SFXEngine::SFXe.AudioStream->stop();
     SFXEngine::SFXe.AudioStream->setMasterVolume(volume);
     _ctx->playing = true;
+    _keySkip = keySkip;
     
     System::EventsAddHandler(TMovie::EventsWatcher);
     
@@ -611,6 +671,8 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     
     int32_t stime = SDL_GetTicks();
     int32_t nextSync = 0;
+    const uint32_t movieStart = SDL_GetTicks();
+    log_netlog("MOVIE: %s (audio %s)\n", fname.c_str(), _ctx->audioStream >= 0 ? "yes" : "no");
     
     while( _ctx->playing )
     {
@@ -632,9 +694,15 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
                 nextSync = (curPts / 1000) + 1;
                 
                 int32_t ts = (int32_t)SFXEngine::SFXe.AudioStream->GetTS();
-                
+                int32_t oldStime = stime;
+
                 if (ts > 0)
                     stime = (((int32_t)SDL_GetTicks() - ts) + stime) / 2;
+
+                // COOP: the video ran too fast on one machine; this says why
+                log_netlog("MOVIE: t %d ms  video %d  audio %d  adjust %d  vid queue %d  aud queue %d\n",
+                           (int)(SDL_GetTicks() - movieStart), curPts, ts, oldStime - stime,
+                           (int)_ctx->vidFrames.size(), (int)_ctx->audFrames.size());
             }
         }
         
@@ -659,8 +727,12 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
             PostQuitMessage();
         }
         
+        if ( stopCheck && _ctx->playing && stopCheck() )
+            _ctx->playing = false;
+
         SDL_Delay(1);
     }
+    _keySkip = true;
     
     System::EventsDeleteHandler(TMovie::EventsWatcher);
     SFXEngine::SFXe.AudioStream->stop();

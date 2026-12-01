@@ -147,13 +147,14 @@ void NC_STACK_ypacar::DoKamikaze()
         }
     }
 
-    int v13 = v53 / World::CVSectorLength;
+    // COOP (09-11): the original looked only at its own sector and the next one in +y (i from 0 to
+    // v53/1200 - 1 = 0, j 0..1): a station just across any other border, a few metres away, took nothing.
+    // Now every sector within reach in every direction; the damage is by real distance as before, up to v53
+    int v13 = (int)ceil(v53 / World::CVSectorLength);
 
-    for (int i = 0; i < v13; i++)
+    for (int i = -v13; i <= v13; i++)
     {
-        int v59 = sqrt( POW2( i ) + POW2( v13 ) );
-
-        for (int j = 0; j <= v59; j++ )
+        for (int j = -v13; j <= v13; j++ )
         {
             Common::Point pt = _cellId + Common::Point(i, j);
 
@@ -162,6 +163,10 @@ void NC_STACK_ypacar::DoKamikaze()
                 for ( NC_STACK_ypabact* &v19 : _world->SectorAt(pt).unitsList )
                 {
                     int v63 = 0;
+
+                    // out of reach: nothing (also the missiles and the dying units below, now that more sectors are looked at)
+                    if ( (_position - v19->_position).length() > v53 )
+                        continue;
 
                     if ( v19 != this )
                     {
@@ -173,10 +178,20 @@ void NC_STACK_ypacar::DoKamikaze()
                             int v67 = ((1.0 - (float)v19->_shield * 0.01) * (float)v26);
 
                             v19->_energy -= v67;
+                            // COOP: who did it, as a shot does (UAMSG_VHCLENERGY): without it a station killed by a
+                            // kamikaze (rock sled) died with no killer and nobody took its sectors (08-11)
+                            if ( v67 > 0 && v19->_owner != _owner )
+                                v19->_killer_owner = _owner;
 
                             if ( _world->_isNetGame )
                             {
                                 v63 = 1;
+                            }
+
+                            // COOP: owner 0 has no station: the other machine always dropped it ("VE: Havent
+                            // found robo with owner 0", hundreds per level)
+                            if ( _world->_isNetGame && v19->_owner != 0 )
+                            {
 
                                 uamessage_vhclEnergy veMsg;
                                 veMsg.msgID = UAMSG_VHCLENERGY;
@@ -184,6 +199,8 @@ void NC_STACK_ypacar::DoKamikaze()
                                 veMsg.owner = v19->_owner;
                                 veMsg.id = v19->_gid;
                                 veMsg.energy = -v67;
+                                veMsg.killer = _gid;
+                                veMsg.killerOwner = _owner;
 
                                 _world->NetBroadcastMessage(&veMsg, sizeof(veMsg), true);
                             }

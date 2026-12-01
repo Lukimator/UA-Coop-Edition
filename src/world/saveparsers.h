@@ -154,6 +154,18 @@ protected:
     int _id;
 };
 
+// COOP join in progress: what a savegame does not keep (station gun ids, unit id
+// counter, buildings being built), see NC_STACK_ypaworld::CoopJipWrite
+class CoopJipParser : public ScriptParser::DataHandler
+{
+public:
+    CoopJipParser(NC_STACK_ypaworld *o) : _o(*o) {} ;
+    virtual int Handle(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2);
+    virtual bool IsScope(ScriptParser::Parser &parser, const std::string &word, const std::string &opt) { return !StriCmp(word, "begin_coopjip"); };
+protected:
+    NC_STACK_ypaworld &_o;
+};
+
 class SaveLuaScriptParser : public ScriptParser::DataHandler
 {
 public:

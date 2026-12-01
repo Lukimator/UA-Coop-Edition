@@ -12,11 +12,19 @@ int NC_STACK_wintimer::itimer_func64()
 
     int period = tik - ticks;
 
+    if ( period < -2000 || period > 2000 ) // first call, or a long stall: start again
+    {
+        ticks = tik;
+        return 1;
+    }
+
+    if ( period < 1 ) // COOP: over 1024 fps: lend a tick, the next frames pay it back (game time stays real time)
+    {
+        ticks += 1;
+        return 1;
+    }
+
     ticks = tik;
-
-    if ( period < 0 || period > 2000 )
-        period = 1;
-
     return period;
 }
 

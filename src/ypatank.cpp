@@ -328,6 +328,17 @@ void NC_STACK_ypatank::AI_layer3(update_msg *arg)
 
             float v217 = arg136.vect.length();
 
+            // COOP: look further the faster it goes (~1.2 s of travel, up to 900)
+            bool coopAI = CoopBetterAI();
+            if ( coopAI && v244 > 0.0 )
+            {
+                float want = v217 / v244 * 1.2;
+                if ( want > 900.0 )
+                    want = 900.0;
+                if ( want > v224 )
+                    v224 = want;
+            }
+
             if ( v217 > 5.0 && _status_flg & BACT_STFLAG_MOVE )
                 arg136.vect *= v224 / v217;
             else
@@ -337,13 +348,22 @@ void NC_STACK_ypatank::AI_layer3(update_msg *arg)
 
             _world->ypaworld_func136(&arg136);
 
+            // COOP: nothing ahead (or only a slope): forget the chosen side
+            if ( coopAI && (!arg136.isect || arg136.skel->polygons[ arg136.polyID ].Normal().y >= 0.6) )
+                _coopTankSide = 0;
+
             if ( arg136.isect )
             {
                 vec3d v55 = arg136.skel->polygons[ arg136.polyID ].Normal();
 
                 if ( v55.y < 0.6 && _tankCollisionAngle == 0.0)
                 {
-                    if ( arg136.tVal * v224 > (_radius + 50.0) && fabs(v240) < 1.0 && fabs(0.0) < 0.7 && v220 >= 840.0 )
+                    if ( coopAI )
+                    {
+                        if ( !CoopTankSteer(arg136.tVal * v224, v224, v244, v220) && arg136.tVal * v224 > _radius + 50.0 )
+                            _coopTankSide = 0;
+                    }
+                    else if ( arg136.tVal * v224 > (_radius + 50.0) && fabs(v240) < 1.0 && fabs(0.0) < 0.7 && v220 >= 840.0 )
                     {
                         if ( !_secndTtype )
                         {
@@ -715,23 +735,25 @@ void NC_STACK_ypatank::AI_layer3(update_msg *arg)
         {
             _fly_dir_length = 0;
 
-            if ( _tankWaitCount )
+            if ( _tankWaitCount > 0 ) // COOP: milliseconds now (was frames = frameTime / 5: 0 over 200 fps)
             {
                 if ( _status_flg & BACT_STFLAG_DODGE_LEFT )
                     _rotation = mat3x3::RotateY(v244 * 0.33333334) * _rotation;
                 else if ( _status_flg & BACT_STFLAG_DODGE_RIGHT )
                     _rotation = mat3x3::RotateY(-v244 * 0.33333334) * _rotation;
 
-                _tankWaitCount--;
+                _tankWaitCount -= arg->frameTime;
             }
             else
             {
                 _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
-                _tankWaitCount = arg->frameTime / 5;
+                _tankWaitCount = 51; // what 3 frames of 17 ms gave at 60 fps
 
                 if ( _tankFlags & FLAG_TANK_ROTWAIT )
                 {
-                    switch( ((size_t)this + _clock) % 7 ) //WAT!?
+                    // COOP: was ((size_t)this + _clock): the memory address, different on every run (and machine);
+                    // the unit id spreads the same way and is the same every time (deterministic bench, UA_TESTFIXEDDT)
+                    switch( ((size_t)_gid + _clock) % 7 )
                     {
                         case 0:
                             _status_flg |= BACT_STFLAG_DODGE_LEFT;
@@ -1190,6 +1212,11 @@ void NC_STACK_ypatank::ypatank_func87__sub0(NC_STACK_ypabact *bact2)
 
     float v3 = (float)bact2->_scale_time * 0.2 / (float)v23 * (float)bact2->_energy_max;
 
+    if ( _host_station && v3 > _host_station->_energy_max / 20 )
+        log_netlog("COOP: plasma of %x (owner %d, vehicle %d, max %d, left %d ms) absorbed by %x (vehicle %d): %d, station %d/%d\n",
+                   bact2->_gid, bact2->_owner, bact2->_vehicleID, bact2->_energy_max, bact2->_scale_time, _gid, _vehicleID, (int)v3,
+                   _host_station->_energy, _host_station->_energy_max);
+
     if ( v3 + _energy > _energy_max )
     {
         NC_STACK_yparobo *robo = _host_station;
@@ -1335,7 +1362,9 @@ size_t NC_STACK_ypatank::CollisionWithBact(int arg)
 
                                     _world->NetBroadcastMessage(&eplMsg, sizeof(eplMsg), true);
 
-                                    if ( _owner != v12->_owner )
+                                    // COOP: not where the dead unit is simulated: with the flag off, its next
+                                    // update starts the plasma again, at full value, every frame
+                                    if ( _owner != v12->_owner && !(_world->_isCoop && !_world->_coopCopilot) )
                                     {
                                         v12->_vp_extra[0].flags = 0;
                                         v12->_vp_extra[0].SetVP((NC_STACK_base::Instance *)NULL);
@@ -1430,7 +1459,7 @@ size_t NC_STACK_ypatank::CollisionWithBact(int arg)
 
                 for (int i = 0; i < v113; i++)
                 {
-                    if ( !_world->_isNetGame || _owner == v80[i]->_owner )
+                    if ( !_world->_isNetGame || _owner == v80[i]->_owner || _world->NetSimulatesOwner(v80[i]->_owner) )
                     {
                         float v40 = _mass * 8.0 * fabs(_fly_dir_length);
                         float v41 = _thraction * v124 * 100.0;
@@ -1604,6 +1633,76 @@ void NC_STACK_ypatank::Renew()
     NC_STACK_ypabact::Renew();
 
     _tankWaitCount = 0;
+    _coopTankSide = 0;
+}
+
+// COOP: the original only dodged from afar with no attack target and the goal
+// over 840 away, and turned very little: going to attack it reached the wall, stopped,
+// went round it and, facing the target again, crashed into it again. Here, with
+// something ahead (closer than the target), two rays at +-35 degrees pick the free
+// side and it turns towards it, harder and slower the closer it is, without
+// facing the target until it is past it (_tankCollisionWay). The side is
+// kept while there is an obstacle (no hesitating). Both sides closed: as
+// always (stop and go round on arrival).
+bool NC_STACK_ypatank::CoopTankSteer(float hitDist, float rayLen, float frameSec, float targetDist)
+{
+    if ( hitDist <= _radius + 50.0 || hitDist > targetDist + _radius )
+        return false;
+
+    vec3d fwd = _rotation.AxisZ().X0Z();
+    float fl = fwd.length();
+    if ( fl < 0.001 )
+        return false;
+    fwd /= fl;
+
+    if ( !_coopTankSide )
+    {
+        const float c = 0.81915; // cos 35
+        const float s = 0.57358; // sin 35
+        float sl = rayLen * 0.8;
+
+        vec3d d1(fwd.x * c - fwd.z * s, 0.0, fwd.z * c + fwd.x * s);
+        vec3d d2(fwd.x * c + fwd.z * s, 0.0, fwd.z * c - fwd.x * s);
+
+        ypaworld_arg136 r1, r2;
+        r1.stPos = r2.stPos = _position + vec3d::OY(-_radius * 0.5);
+        r1.vect = d1 * sl;
+        r2.vect = d2 * sl;
+        r1.flags = r2.flags = 1;
+        r1.isect = r2.isect = 0;
+
+        _world->ypaworld_func136(&r1);
+        _world->ypaworld_func136(&r2);
+
+        bool b1 = r1.isect && r1.skel->polygons[ r1.polyID ].B < 0.6;
+        bool b2 = r2.isect && r2.skel->polygons[ r2.polyID ].B < 0.6;
+
+        if ( b1 && b2 )
+            return false;
+
+        vec3d freeDir;
+        if ( b1 )
+            freeDir = d2;
+        else if ( b2 )
+            freeDir = d1;
+        else // both free: the one that gets closer to the target
+            freeDir = (d1.XZ().dot(_target_dir.XZ()) >= d2.XZ().dot(_target_dir.XZ())) ? d1 : d2;
+
+        float dPos = (mat3x3::RotateY(0.3) * _rotation).AxisZ().X0Z().dot(freeDir);
+        float dNeg = (mat3x3::RotateY(-0.3) * _rotation).AxisZ().X0Z().dot(freeDir);
+        _coopTankSide = (dPos >= dNeg) ? 1 : -1;
+    }
+
+    float closeK = 1.0 - (hitDist - _radius - 50.0) / rayLen; // 0 far .. 1 on top of it
+    if ( closeK < 0.35 )
+        closeK = 0.35;
+    if ( closeK > 1.0 )
+        closeK = 1.0;
+
+    _rotation = mat3x3::RotateY(_coopTankSide * _maxrot * frameSec * closeK) * _rotation;
+    _thraction *= 1.0 - 0.5 * closeK;
+    _tankCollisionWay = hitDist + _radius + 10.0;
+    return true;
 }
 
 size_t NC_STACK_ypatank::CheckFireAI(bact_arg101 *arg)

@@ -164,6 +164,17 @@ FSMgr::FileHandle *uaOpenFileAlloc(const std::string &src_path, const std::strin
     return v4;
 }
 
+FSMgr::FileHandle *uaOpenMachineFile(const std::string &name, const std::string &mode)
+{
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc("env/" + name, mode);
+    if ( f || mode.find('r') == std::string::npos )
+        return f;
+    f = FSMgr::iDir::openFileAlloc(correctSeparatorAndExt( Common::Env.ApplyPrefix("env:" + name) ), mode);
+    if ( f )
+        ypa_log_out("COOP: %s taken from the campaign's env (old place)\n", name.c_str());
+    return f;
+}
+
 FSMgr::FileHandle uaOpenFile(const std::string &src_path, const std::string &mode)
 {
     std::string path = correctSeparatorAndExt( Common::Env.ApplyPrefix(src_path) );

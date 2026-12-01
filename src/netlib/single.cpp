@@ -1,4 +1,5 @@
 #include "zndNet.h"
+#include "../log.h"
 
 namespace ZNDNet
 {
@@ -135,7 +136,21 @@ void ZNDSingle::ProcessSystemPkt(Pkt* pkt)
 
             CorrectName(nm);
 
-            if (users.FindByName(nm) || strcmp(ME.name.c_str(), nm.c_str()) == 0)
+            // COOP: the same player coming back (same IP, another port) before its old connection timed out:
+            // the old one goes now and the new one keeps the name. Renamed (NAME.1234), it took the late
+            // "destroy player" of the old one for its own and left (22-11 22:47 and 23-11 23:59)
+            if (NetUser *old = users.FindByName(nm))
+            {
+                uint32_t silent = (uint32_t)(ttime.GetTicks() - old->pongTime);
+                if (old->net && old->addr.host == pkt->addr.host && old->addr.port != pkt->addr.port && silent >= 2000)
+                {
+                    log_netlog("NETDBG: %s connects again (%u ms without news from the old connection): the old one goes\n", nm.c_str(), silent);
+                    DisconnectUser(old, 4); // COOP 24-11: 4 = the same player again (no "has left" note)
+                    users.Free(old);
+                }
+            }
+
+            if (users.FindByName(nm) || NetUsersPack::SameNameNoCase(ME.name, nm))
             {
                 if (nm.size() > ZNDNET_USER_NAME_MAX - 5)
                     nm.resize( ZNDNET_USER_NAME_MAX - 5 );
@@ -158,7 +173,7 @@ void ZNDSingle::ProcessSystemPkt(Pkt* pkt)
                         return;
                     }
                 }
-                while(users.FindByName(nm) || strcmp(ME.name.c_str(), nm.c_str()) == 0);
+                while(users.FindByName(nm) || NetUsersPack::SameNameNoCase(ME.name, nm));
             }
 
             NetUser *usr = users.Alloc();
@@ -169,6 +184,7 @@ void ZNDSingle::ProcessSystemPkt(Pkt* pkt)
                 return;
             }
             usr->addr = pkt->addr;
+            Delivered_Clear(pkt->addr); // a new connection numbers its packets from 0
             usr->pingTime = ttime.GetTicks();
             usr->pingSeq = 0;
             usr->pongTime = usr->pingTime;
@@ -233,6 +249,7 @@ void ZNDSingle::ProcessSystemPkt(Pkt* pkt)
 
             case SYS_MSG_SES_LEAVE:
                 {
+                    log_netlog("NETDBG: user %s says it leaves the session\n", pkt->user ? pkt->user->name.c_str() : "?");
                     DisconnectUser(pkt->user, 0);
                     users.Free(pkt->user);
                 }
@@ -240,7 +257,8 @@ void ZNDSingle::ProcessSystemPkt(Pkt* pkt)
 
             case SYS_MSG_DISCONNECT:
                 {
-                    DisconnectUser(pkt->user, 1);
+                    log_netlog("NETDBG: user %s says it disconnects\n", pkt->user ? pkt->user->name.c_str() : "?");
+                    DisconnectUser(pkt->user, 3); // COOP 24-11: 3 = it said so (quit), not a timeout
                     users.Free(pkt->user);
                 }
                 break;
@@ -330,6 +348,7 @@ void ZNDSingle::InterprocessUpdate()
             {
                 if (curTime > usr->pongTime + TIMEOUT_USER)
                 {
+                    log_netlog("NETDBG: user %s timed out\n", usr->name.c_str());
                     DisconnectUser(usr, 1);
 
                     it = users.erase(it);
@@ -346,6 +365,18 @@ void ZNDSingle::InterprocessUpdate()
                         usr->pingSeq++;
                         SrvSendPing(usr);
                     }
+
+                    // COOP: none of this is guaranteed and each goes once: with the first lost, the other side
+                    // never knew it was in, or who else was (no copilot, and the host waiting for it for ever)
+                    if (curTime > usr->stateTime + DELAY_USER_STATE)
+                    {
+                        usr->stateTime = curTime;
+                        SrvSendConnected(usr, false);
+                        SrvSendSessionJoin(usr, &session, false);
+                        RefData *dat = SrvDataGenUserList(&session);
+                        if (dat)
+                            Send_PushData( MkSendingData(usr, dat, 0, 0) );
+                    }
                 }
             }
         } // if (usr)
@@ -355,6 +386,11 @@ void ZNDSingle::InterprocessUpdate()
 
     if (session.closeTimer && curTime >= session.closeTimer)
         CloseSession();
+
+    // COOP: as ZNDClient and ZNDServer. Without this the host never sent again a guaranteed message lost
+    // whole, and never asked again for the parts missing from one of the copilot's
+    PendingCheck();
+    ConfirmQueueCheck();
 }
 
 
@@ -389,9 +425,14 @@ void ZNDSingle::DisconnectUser(NetUser *usr, uint8_t type)
     if (!usr || !usr->net)
         return;
 
+    // COOP: why the netlib drops a player (0 = it left the session, 1 = timed out, 2 = kicked, 3 = it disconnected, 4 = it connected again)
+    log_netlog("NETDBG: user %s out, type %d, %d ms since its last packet\n", usr->name.c_str(), (int)type,
+               (int)(ttime.GetTicks() - usr->pongTime));
+
     Send_Clear(usr->addr);
     Confirm_Clear(usr->addr);
     Pending_Clear(usr->addr);
+    Delivered_Clear(usr->addr);
 
     session.users.remove(usr); // Remove this luser
 

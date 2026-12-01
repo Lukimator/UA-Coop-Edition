@@ -7,6 +7,7 @@
 #include "system.h"
 #include "fsmgr.h"
 #include "../utils.h"
+#include "../log.h"
 
 
 namespace System
@@ -109,13 +110,42 @@ void ScanFonts()
 {
     FontsList.clear();
 
+    // COOP: as a mod (-mod <name>) that brings its own fonts/, only those: the game folder may hold other
+    // fonts with the exact names the locale asks for (the OpenUA Standalone Package: arial, mssans,
+    // small_font, dungeon), which would win over the substitutes the whole interface was laid out with
+    std::string modFonts;
+    {
+        int32_t i = FindCmdLineArg("-mod");
+        if ( i >= 0 && i + 1 < (int32_t)GetCmdLineArray().size() )
+        {
+            modFonts = "mods/" + GetCmdLineArray()[i + 1] + "/fonts/";
+            for (char &c : modFonts)
+                c = std::tolower(c);
+        }
+    }
+    auto inMod = [&modFonts](const std::string &path)
+    {
+        std::string p = path;
+        for (char &c : p)
+            c = (c == '\\') ? '/' : std::tolower(c);
+        return !modFonts.empty() && p.find(modFonts) != std::string::npos;
+    };
+    bool onlyMod = false;
+    {
+        FSMgr::DirIter d = FSMgr::iDir::readDir("fonts/");
+        FSMgr::iNode *n = NULL;
+        while ( d && d.getNext(&n) )
+            if ( n && n->getType() == FSMgr::iNode::NTYPE_FILE && inMod(n->getPath()) )
+                onlyMod = true;
+    }
+
     FSMgr::DirIter dir = FSMgr::iDir::readDir("fonts/");
     if (dir)
     {
         FSMgr::iNode *nod = NULL;
         while(dir.getNext(&nod))
         {
-            if (nod && nod->getType() == FSMgr::iNode::NTYPE_FILE)
+            if (nod && nod->getType() == FSMgr::iNode::NTYPE_FILE && (!onlyMod || inMod(nod->getPath())))
             {
                 std::string tmp = nod->getName();
                 for (size_t i = 0; i < tmp.length(); i++)
@@ -219,6 +249,11 @@ void Init(bool oldGL)
 {
     EventHandlers.clear();
 
+    // COOP: tell Windows we handle the scale ourselves. Without it, with the desktop at 125 % Windows gave
+    // the game 3440x1440 / 1.25 = 2752x1152 and stretched the picture: all blurred live (the in-game
+    // screenshots, taken before the stretch, were sharp). 03-11.
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
+
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC) < 0)
     {
         printf("Couldn't initialize SDL: %s", SDL_GetError());
@@ -276,6 +311,8 @@ void Deinit()
 
 bool ProcessEvents()
 {
+    log_main_alive();
+
     SDL_Event event;
     while (SDL_PollEvent(&event))
     {
@@ -330,8 +367,35 @@ Common::Point GetResolution()
     return Common::Point(winRes.W, winRes.H);
 }
 
+int TestDumpFrames = 0; // COOP test aid (UA_TESTDUMPFRAMES): frames left to save after each swap
+
 void Flip()
 {
+    if ( TestDumpFrames > 0 )
+    {
+        // a quarter-size picture of what is about to be shown (the back buffer: reading the front one
+        // after the swap gave the frame before, as Print Screen): env/snaps/f_NNN.ppm
+        static int n = 0;
+        TestDumpFrames--;
+        int w = winRes.W & ~3, h = winRes.H & ~3;
+        std::vector<uint8_t> buf(w * h * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
+        FSMgr::FileHandle *fil = uaOpenFileAlloc(fmt::sprintf("env:snaps/f_%03d.ppm", n++), "wb");
+        if ( fil )
+        {
+            fil->printf("P6\n%d %d\n255\n", w / 4, h / 4);
+            for (int y = h / 4 - 1; y >= 0; y--)
+                for (int x = 0; x < w / 4; x++)
+                {
+                    const uint8_t *px = &buf[((y * 4) * w + x * 4) * 3];
+                    fil->writeU8(px[0]); fil->writeU8(px[1]); fil->writeU8(px[2]);
+                }
+            delete fil;
+        }
+        ypa_log_out("TESTDUMP frame %d at %d ms\n", n - 1, (int)SDL_GetTicks());
+    }
     SDL_GL_SwapWindow(window);
 }
 

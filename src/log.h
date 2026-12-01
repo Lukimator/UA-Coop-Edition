@@ -18,5 +18,7 @@ void log_dinputlog(const char *format, ...);
 void log_dinput_error(const char *title, const char *msg, unsigned int msgid);
 
 void log_netlog(const char *format, ...);
+void log_install_crash_handler(); // COOP: write where the game crashed into the log
+void log_main_alive();            // COOP: the main thread is alive (it pumps the window's events)
 
 #endif // LOG_H_INCLUDED

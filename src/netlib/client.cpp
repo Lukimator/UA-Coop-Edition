@@ -1,4 +1,5 @@
 #include "zndNet.h"
+#include "../log.h"
 
 namespace ZNDNet
 {
@@ -101,6 +102,7 @@ void ZNDClient::ProcessSystemPkt(Pkt* pkt)
 
         case SYS_MSG_DISCONNECT:
             {
+                log_netlog("NETDBG: the host disconnects me\n");
                 eStatus = 0;
                 threadsEnd = true;
                 Events_Push( new Event(EVENT_DISCONNECT, ERR_DISCONNECT_SERVER) );
@@ -110,7 +112,10 @@ void ZNDClient::ProcessSystemPkt(Pkt* pkt)
         case SYS_MSG_SES_JOIN:
             {
                 cLeader = (rd.readU8() == 1);
-                cME.sesID = rd.readU64();
+                const uint64_t joinedID = rd.readU64();
+                if ( (eStatus & FLAGS_SESSION_JOINED) && cME.sesID == joinedID ) // COOP: the host repeats it
+                    break;
+                cME.sesID = joinedID;
                 rd.readSzStr( cJoinedSessionName );
                 eStatus &= ~(FLAGS_USERS_LIST_GET | FLAGS_USERS_LIST_UPD);
                 eStatus |= FLAGS_SESSION_JOINED;
@@ -300,8 +305,10 @@ void ZNDClient::ProcessRegularPkt(Pkt* pkt)
 
                 if (rd.size() == sz + rd.tell())
                 {
-                    if ( (cast == 0 && to == cME.ID) ||
-                         (cast == 1 && to == cME.sesID) )
+                    // COOP: while I do not know my id or session yet, it can only be for me: it had already been confirmed
+                    // to the host, and thrown away here it never came again
+                    if ( (cast == 0 && (to == cME.ID || cME.status == NetUser::STATUS_CONNECTING)) ||
+                         (cast == 1 && (to == cME.sesID || !(eStatus & FLAGS_SESSION_JOINED))) )
                     {
                         Events_Push( new EventData(EVENT_DATA, pkt->flags & (PKT_FLAG_GARANT | PKT_FLAG_ASYNC),
                                                    from, (cast == 1 ? true : false),  to,
@@ -339,6 +346,7 @@ void ZNDClient::Start(const std::string &name, const IPaddress &addr)
     threadsEnd = false;
 
     cTimeOut = ttime.GetTicks() + TIMEOUT_CONNECT;
+    cConnectRetry = ttime.GetTicks() + DELAY_CONNECT_RETRY;
 
     recvThread = SDL_CreateThread(_RecvThread, "", this);
     sendThread = SDL_CreateThread(_SendThread, "", this);
@@ -526,6 +534,7 @@ void ZNDClient::InterprocessUpdate()
 
     if (curTime > cTimeOut)
     {
+        log_netlog("NETDBG: nothing from the host in %d ms, I give up\n", (int)TIMEOUT_USER);
         threadsEnd = true;
 
         if (cME.status == NetUser::STATUS_CONNECTING)
@@ -543,6 +552,13 @@ void ZNDClient::InterprocessUpdate()
         cSessionsReqTimeNext = curTime + DELAY_SESS_REQ;
 
         RequestGamesList();
+    }
+
+    // COOP: the handshake went once: lost, and the connection failed after 10 s
+    if ( cME.status == NetUser::STATUS_CONNECTING && curTime > cConnectRetry )
+    {
+        cConnectRetry = curTime + DELAY_CONNECT_RETRY;
+        SendConnect();
     }
 
     PendingCheck(); // Delete timeout packets

@@ -269,6 +269,8 @@ public:
     void SetMusicIgnoreCommandsFlag(bool flag);
     void SetMusicTrack(int trackID, int minDelay, int maxDelay);
     void StopMusicTrack(bool reset = true);
+    int CloseMusicFile(); // COOP: stops the music and closes its .ogg; returns the track (0 = none)
+    void ReopenMusicFile(int trackID);
     void PlayMusicTrack();
 
     void UpdateSoundCarrier(TSndCarrier *smpls);

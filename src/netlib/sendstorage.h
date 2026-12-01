@@ -285,9 +285,23 @@ struct SendingData
 
     uint16_t tr_cnt;
     uint64_t timeout;
+    bool     fastDone = false; // COOP: the quick resend (TIMEOUT_GARANT_FAST) was already used for this one
+    uint64_t sentAt = 0;       // COOP: when the last try went out
 
     uint32_t  schnl;  //For sync sending
     uint8_t   uchnl;
+
+    // COOP: how long to wait for the confirmation of the try just sent: 2 s the first, twice as long each resend
+    uint64_t ConfirmWait() const
+    {
+        int done = (int)RETRY_GARANT - (int)tr_cnt;
+        if ( done < 0 )
+            done = 0;
+        uint64_t w = TIMEOUT_GARANT;
+        while ( done-- > 0 && w < TIMEOUT_GARANT_MAX )
+            w *= 2;
+        return w < TIMEOUT_GARANT_MAX ? w : (uint64_t)TIMEOUT_GARANT_MAX;
+    }
 
     SendingData(const AddrSeq &_addr, RefData *_data, uint8_t _flags)
     {

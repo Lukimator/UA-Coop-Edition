@@ -222,9 +222,47 @@ public:
     void ypabact_func65__sub0();
     
     bool IsPlayerRobo() const;
+
+    // COOP: the station flies to a place instead of teleporting (lobby option "Station: flies")
+    void CoopFlyTo(const vec3d &pos);
+    void CoopFlyUpdate(update_msg *arg);        // host, every frame: moves x, z and _roboYPos; wallow() does the rest
+    void CoopFlyTurn(const vec2d &dir, float dt); // it turns to where it goes
+    void CoopViewKeep(float angle);
+    void CoopFollowYaw();                       // copilot, every frame: the station has turned at the host
+    float CoopFlyTop(float x, float z, const vec2d *side = NULL) const;   // the highest y (up is -y) the station may have over that point
+    bool _coopFlying = false;                   // (the copilots get it with UAMSG_COOPSTATE, for the mark on the map)
+    vec3d _coopFlyTarget;
+    vec3d _coopFlyFrom;                         // where it took off from
+    bool _coopFlown = false;                    // it has flown in this level (_coopFlyFrom is valid)
+    vec3d _coopFlyVel;                          // units/s, x and z
+    float _coopFlyVelY = 0.0;
+    float _coopFlyWantY = 0.0;                  // height it goes for (_roboYPos)
+    float _coopFlyMaxSpd = 0.0;                 // limit for what it has ahead
+    int _coopFlyProbe = 0;                      // ms to the next look at the ground
+    int _coopFlyMs = 0;                         // ms in the air (log)
+    int _coopTurnSide = 0;                      // which way it is turning (-1, 0, 1) and for how long (ms)
+    int _coopTurnMs = 0;
+    float _coopYaw = 0.0;                       // copilot: the heading of the station in the last frame
+    bool _coopYawSet = false;
+
+    // COOP: batteries and fill mode of the shared station (owner -> copilot)
+    void CoopGetState(int32_t *life, int32_t *move, int32_t *state, uint8_t *fill, uint8_t *load, uint8_t *loss) const
+    {
+        *life = _roboEnergyLife; *move = _roboEnergyMove; *state = _roboState;
+        *fill = _roboFillMode; *load = _roboEnergyLoadFlags; *loss = _roboEnergyLossFlags;
+    }
+    void CoopSetReload(int32_t reloadPS) { _roboEnergyReloadPS = reloadPS; }
+    void CoopSetState(int32_t life, int32_t move, int32_t state, uint8_t fill, uint8_t load, uint8_t loss)
+    {
+        _roboEnergyLife = life; _roboEnergyMove = move;
+        // keep the local flags (player robo, ...) and only take the move state
+        _roboState = (_roboState & ~ROBOSTATE_MOVE) | (state & ROBOSTATE_MOVE);
+        _roboFillMode = fill; _roboEnergyLoadFlags = load; _roboEnergyLossFlags = loss;
+    }
     
 public:
     void HandleUserCommands(update_msg *arg);
+    void ExecRemoteUserCommands(update_msg *arg); // COOP: order from the copilot
     
 protected:
 
@@ -270,6 +308,10 @@ protected:
     int yparobo_func70__sub6__sub6(int *a2, Common::Point *pCellId);
     int yparobo_func70__sub6__sub5(int *a2, Common::Point *pCellId);
     int yparobo_func70__sub6__sub13();
+    int CoopThreatDefenseTarget(int *cmdID, Common::Point *pCellId);
+    bool CoopCampaignAI() const;                 // COOP campaign, AI on the host: the difficulty applies
+    float CoopForceScale() const;                // size of the forces by number of players (x1 at 2)
+    int32_t _coopDefenseClock = -100000; // last defence sent without waiting for the delay
     int yparobo_func70__sub6__sub12();
     int yparobo_func70__sub6__sub3(const Common::Point &sc);
     int yparobo_func70__sub6__sub4(const Common::Point &sc);
@@ -305,6 +347,10 @@ protected:
 
 
 public:
+    // COOP: the copilot only NetUpdates the shared station, so it turns its
+    // own (local) view here
+    void CoopCopilotViewUpdate(update_msg *arg);
+    void CoopPlaceGun(NC_STACK_ypabact *gun); // copilot: keep the gun it drives on the (mirrored) station
 
     //Data
     static constexpr const char * __ClassName = "yparobo.class";

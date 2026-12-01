@@ -49,6 +49,13 @@ public:
     float _ufoBoost       = 0.0;
     float _ufoProcAngle   = 0.0;
     int   _ufoFlags       = 0;
+
+    // COOP: better dodging (only in coop games, CoopBetterAI)
+    enum { UFO_COOP_TURN_POS = 0x10, UFO_COOP_TURN_NEG = 0x20, UFO_COOP_CLIMB = 0x40,
+           UFO_COOP_MASK = 0x70 };
+    float _ufoCoopSlow    = 1.0;
+
+    void CoopUfoDodge(float frameSec, float moved);
 };
 
 #endif // YUFO_H_INCLUDED

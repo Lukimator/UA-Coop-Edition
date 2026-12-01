@@ -4,6 +4,7 @@
 #include <deque>
 #include <list>
 #include <string>
+#include <cctype>
 #include <vector>
 
 #include "utils.h"
@@ -26,6 +27,7 @@ struct NetUser
     uint64_t sesID;
     uint8_t status;
 
+    uint64_t stateTime = 0;
     uint64_t pingTime;
     uint32_t pingSeq;
     uint64_t pongTime;
@@ -138,13 +140,25 @@ public:
         return NULL;
     }
 
+    static bool SameNameNoCase(const std::string &a, const std::string &b)
+    {
+        if ( a.size() != b.size() )
+            return false;
+        for (size_t i = 0; i < a.size(); i++)
+            if ( tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]) )
+                return false;
+        return true;
+    }
+
     NetUser *FindByName(const std::string &name)
     {
         for(NetUserList::iterator it = activeUsers.begin() ; it != activeUsers.end(); it++)
         {
             if ( (*it)->name.size() == name.size() )
             {
-                if ( strcmp((*it)->name.c_str(), name.c_str()) == 0 )
+                // COOP (01-12): without case, as the game compares player names (StriCmp: slot, marks, unit,
+                // end of level); "Alex" and "ALEX" were two users for the network and one player for the coop
+                if ( SameNameNoCase((*it)->name, name) )
                     return (*it);
             }
         }

@@ -5,6 +5,7 @@
 #include "system/movie.h"
 #include "yw.h"
 #include "yw_internal.h"
+#include "yw_net.h"
 #include "lstvw.h"
 #include "font.h"
 #include "button.h"
@@ -18,7 +19,16 @@ extern GuiList stru_5C91D0;
 
 TileMap * NC_STACK_ypaworld::yw_LoadFont(const std::string &fontname)
 {
-    FSMgr::FileHandle *fil = uaOpenFileAlloc("rsrc:hfonts/" + fontname, "r");
+    // COOP edition: a font can be replaced whole (glyph layout + page) by hfonts/<name>_coop.fon
+    // (our asset scripts: shell buttons with the bar look of the new main menu)
+    std::string fontPath = "rsrc:hfonts/" + fontname;
+    {
+        size_t dot = fontname.rfind('.');
+        std::string coopFont = "rsrc:hfonts/" + fontname.substr(0, dot) + "_coop" + (dot == std::string::npos ? "" : fontname.substr(dot));
+        if ( GFX::Engine.Remaster() && uaFileExist(coopFont) )
+            fontPath = coopFont;
+    }
+    FSMgr::FileHandle *fil = uaOpenFileAlloc(fontPath, "r");
     if ( !fil )
         return NULL;
 
@@ -50,6 +60,14 @@ TileMap * NC_STACK_ypaworld::yw_LoadFont(const std::string &fontname)
         ypa_log_out("yw_LoadFont(): font %s, font definition file corrupt.\n", fontname.c_str());
         delete fil;
         return NULL;
+    }
+
+    // COOP edition: UI tiles recoloured to the new menu art (res/coop/tiles_coop.py,
+    // put next to the originals by deploy.sh as <NAME>_coop.png)
+    {
+        std::string coopPic = bitmap_name.substr(0, bitmap_name.rfind('.')) + "_coop.png";
+        if ( GFX::Engine.Remaster() && uaFileExist("rsrc:" + coopPic) )
+            bitmap_name = coopPic;
     }
 
     tileset->img = Utils::ProxyLoadImage({
@@ -478,6 +496,11 @@ bool NC_STACK_ypaworld::sb_0x4e1a88__sub0(const std::string &fname, bool multipl
 
     for ( const MapRobo &robo : mapp.Robos )
         minf.FractionsBits |= 1 << robo.Owner;
+
+    // COOP: in the lobby a campaign level offers the four network fractions; the
+    // copilot's one is only its network identity (only used by the lobby code)
+    if ( !multiplayer )
+        minf.FractionsBits |= World::OWNER_RESIST_BIT | World::OWNER_GHOR_BIT | World::OWNER_MYKO_BIT | World::OWNER_TAER_BIT;
 
     minf.MapSize = mapp.MapSize;
     minf.SlowConnection = mapp.SlowConnection;
@@ -1175,14 +1198,24 @@ void NC_STACK_ypaworld::GameShellBlitBkg(NC_STACK_bitmap *bitm)
     GFX::rstr_arg204 a4;
     a4.pbitm = bitm->GetBitmap();
 
+    // COOP (Remastered): drawn on the GPU at native resolution under the 2D surface
+    if ( GFX::Engine.Remaster() && GFX::Engine.HasHudLayer() && a4.pbitm && a4.pbitm->swTex )
+    {
+        GFX::Engine.SetShellBkg(a4.pbitm->swTex);
+        return;
+    }
+
     a4.float14 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
     a4.float4 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
 
     GFX::Engine.raster_func202(&a4);
 }
 
-void NC_STACK_ypaworld::sub_4491A0(const std::string &movie_fname)
+void NC_STACK_ypaworld::sub_4491A0(const std::string &movie_fname, bool keySkip, std::function<bool()> stopCheck)
 {
+    if ( SDL_getenv("UA_TESTDEBRIEF") ) // test: straight to the debriefing, nobody has to skip a video
+        return;
+
     std::string buf = correctSeparatorAndExt( Common::Env.ApplyPrefix( movie_fname ) );
 
     if ( System::IniConf::GfxMoviePlayer.Get<bool>() )
@@ -1192,7 +1225,7 @@ void NC_STACK_ypaworld::sub_4491A0(const std::string &movie_fname)
         if ( _preferences & World::PREF_CDMUSICDISABLE )
                 SFXEngine::SFXe.StopMusicTrack(false); // Stop music without reset track ID
         
-        System::Movie.PlayMovie(buf, _GameShell->soundVolume);
+        System::Movie.PlayMovie(buf, _GameShell->soundVolume, keySkip, stopCheck);
         
         if ( _preferences & World::PREF_CDMUSICDISABLE )
             SFXEngine::SFXe.PlayMusicTrack();
@@ -1363,17 +1396,50 @@ void splashScreen_OutText(NC_STACK_ypaworld *yw, const std::string &txt, int x, 
     }
 }
 
+// COOP (Remastered): campaign map pictures in HD on the GPU under the 2D surface (TMapRegionsNet::Hd*)
+bool NC_STACK_ypaworld::MapRegionsHdBkg()
+{
+    if ( !_globalMapRegions.HdMenu || !GFX::Engine.HasHudLayer() )
+        return false;
+    GFX::Engine.SetShellBkg(_globalMapRegions.HdMenu);
+    return true;
+}
+
+bool NC_STACK_ypaworld::MapRegionHd(const GFX::rstr_218_arg &a)
+{
+    if ( !GFX::Engine.HasHudLayer() || !_globalMapRegions.HdMenu )
+        return false;
+    SDL_Surface *hd = NULL;
+    if ( _globalMapRegions.RolloverImage && a.bitm_intern == _globalMapRegions.RolloverImage->GetBitmap() )
+        hd = _globalMapRegions.HdRollover;
+    else if ( _globalMapRegions.FinishedImage && a.bitm_intern == _globalMapRegions.FinishedImage->GetBitmap() )
+        hd = _globalMapRegions.HdFinished;
+    else if ( _globalMapRegions.EnabledImage && a.bitm_intern == _globalMapRegions.EnabledImage->GetBitmap() )
+        hd = _globalMapRegions.HdEnabled;
+    if ( !hd || !a.bitm_intern2 || !a.bitm_intern2->swTex )
+        return false;
+    // the same rectangles as raster_func218
+    Common::Rect sRect( (a.rect1.left + 1.0) * (a.bitm_intern2->width / 2), (a.rect1.top + 1.0) * (a.bitm_intern2->height / 2),
+                        (a.rect1.right + 1.0) * (a.bitm_intern2->width / 2), (a.rect1.bottom + 1.0) * (a.bitm_intern2->height / 2) );
+    int hw = _screenSize.x / 2, hh = _screenSize.y / 2;
+    Common::Rect dRect( (a.rect2.left + 1.0) * hw, (a.rect2.top + 1.0) * hh, (a.rect2.right + 1.0) * hw, (a.rect2.bottom + 1.0) * hh );
+    return GFX::Engine.ShellUnderMasked(hd, a.bitm_intern2->swTex, a.flg, sRect, dRect, _globalMapRegions.HdMenu);
+}
+
 void NC_STACK_ypaworld::DrawMapRegionsTutorial()
 {
     if ( _globalMapRegions.MenuImage && _globalMapRegions.MaskImage && _globalMapRegions.RolloverImage )
     {
-        GFX::rstr_arg204 a4;
-        a4.pbitm = _globalMapRegions.MenuImage->GetBitmap();
+        if ( !MapRegionsHdBkg() )
+        {
+            GFX::rstr_arg204 a4;
+            a4.pbitm = _globalMapRegions.MenuImage->GetBitmap();
 
-        a4.float4 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
-        a4.float14 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
+            a4.float4 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
+            a4.float14 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
 
-        GFX::Engine.raster_func202(&a4);
+            GFX::Engine.raster_func202(&a4);
+        }
 
         for (size_t i = 0; i < _globalMapRegions.MapRegions.size(); i++)
         {
@@ -1401,7 +1467,8 @@ void NC_STACK_ypaworld::DrawMapRegionsTutorial()
                     v17.rect2 = region.Rect;
                     v17.rect1 = v17.rect2;
 
-                    GFX::Engine.raster_func218(&v17);
+                    if ( !MapRegionHd(v17) )
+                        GFX::Engine.raster_func218(&v17);
                 }
             }
         }
@@ -1437,13 +1504,16 @@ void NC_STACK_ypaworld::DrawMapRegions()
 {
     if ( _globalMapRegions.MenuImage && _globalMapRegions.MaskImage && _globalMapRegions.RolloverImage && _globalMapRegions.FinishedImage && _globalMapRegions.EnabledImage )
     {
-        GFX::rstr_arg204 a4;
-        a4.pbitm = _globalMapRegions.MenuImage->GetBitmap();
+        if ( !MapRegionsHdBkg() )
+        {
+            GFX::rstr_arg204 a4;
+            a4.pbitm = _globalMapRegions.MenuImage->GetBitmap();
 
-        a4.float4 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
-        a4.float14 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
+            a4.float4 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
+            a4.float14 = Common::FRect(-1.0, -1.0, 1.0, 1.0);
 
-        GFX::Engine.raster_func202(&a4);
+            GFX::Engine.raster_func202(&a4);
+        }
         //printf("field_BE38 %d \n",yw->LevelNet->field_BE38);
 
         for (size_t i = 0; i < _globalMapRegions.MapRegions.size(); i++)
@@ -1480,7 +1550,8 @@ void NC_STACK_ypaworld::DrawMapRegions()
                     v17.rect2 = region.Rect;
                     v17.rect1 = v17.rect2;
 
-                    GFX::Engine.raster_func218(&v17);
+                    if ( !MapRegionHd(v17) )
+                        GFX::Engine.raster_func218(&v17);
                 }
             }
         }
@@ -1508,8 +1579,13 @@ void NC_STACK_ypaworld::DrawMapRegions()
 
             GFX::Engine.ProcessDrawSeq(cmdBuff);
         }
-        const std::string &v13 = Locale::Text::ToD(_tipOfDayId, " ");
-        splashScreen_OutText(this, v13, _screenSize.x / 20, _screenSize.x / 20);
+        if ( _GameShell->CoopMapActive() )
+            splashScreen_OutText(this, CoopMapNamesText(), _screenSize.x / 20, _screenSize.x / 20); // COOP map: who plays
+        else
+        {
+            const std::string &v13 = Locale::Text::ToD(_tipOfDayId, " ");
+            splashScreen_OutText(this, v13, _screenSize.x / 20, _screenSize.x / 20);
+        }
     }
 }
 
@@ -1541,10 +1617,24 @@ int NC_STACK_ypaworld::ypaworld_func158__sub4__sub1__sub3__sub0()
     if ( !result )
         return 0;
 
+    // Remastered: list and scroll bar centred in the dark glass of the background (made by our asset scripts)
+    if ( GFX::Engine.Remaster() )
+        top += 5;
+
     stru_5C91D0.SetRect(this, lft, top);
     GuiWinOpen( &stru_5C91D0 );
 
     return 1;
+}
+
+// COOP (Remastered): briefing / debriefing map made again from the level (made by our asset scripts):
+// mbpix:MB_05.IFF -> mbpix:MB_05_hd.jpg if it is there
+static std::string BriefMapName(const std::string &pic)
+{
+    if ( !GFX::Engine.Remaster() || pic.empty() )
+        return pic;
+    std::string hd = pic.substr(0, pic.rfind('.')) + "_hd.jpg";
+    return uaFileExist("rsrc:" + hd) ? hd : pic;
 }
 
 bool NC_STACK_ypaworld::InitBriefing(int lvlid)
@@ -1646,10 +1736,16 @@ bool NC_STACK_ypaworld::InitBriefing(int lvlid)
             {NC_STACK_rsrc::RSRC_ATT_NAME, _globalMapRegions.brief_map[0].PicName},
             {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1}} );
 
+    if ( _briefScreen.BriefingMapImg && GFX::Engine.Remaster() )
+    {
+        std::string pic = _globalMapRegions.brief_map[0].PicName;
+        _briefScreen.BriefingHd = GFX::Engine.LoadHdPicture("rsrc:" + pic.substr(0, pic.rfind('.')) + "_hd.jpg");
+    }
+
     Common::Env.SetPrefix("rsrc", "mbpix:");
 
     _briefScreen.MbmapImg = Utils::ProxyLoadImage( {
-        {NC_STACK_rsrc::RSRC_ATT_NAME, mproto.Mbmaps[0].PicName},
+        {NC_STACK_rsrc::RSRC_ATT_NAME, BriefMapName(mproto.Mbmaps[0].PicName)},
         {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1}} );
 
     if ( !_briefScreen.MbmapImg )
@@ -1729,6 +1825,7 @@ bool NC_STACK_ypaworld::InitDebrief()
     //brief._owner = playerOwner;
 
     _levelInfo.State = TLevelInfo::STATE_DEBRIEFING;
+    ypa_log_out("DEBRIEF: open, level %d\n", _levelInfo.LevelID); // tests (network test scripts, end of level)
 
     Common::Env.SetPrefix("rsrc", "data:");
 
@@ -1763,10 +1860,16 @@ bool NC_STACK_ypaworld::InitDebrief()
             {NC_STACK_rsrc::RSRC_ATT_NAME, _globalMapRegions.debrief_map[0].PicName},
             {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1}});
 
+    if ( _briefScreen.BriefingMapImg && GFX::Engine.Remaster() )
+    {
+        std::string pic = _globalMapRegions.debrief_map[0].PicName;
+        _briefScreen.BriefingHd = GFX::Engine.LoadHdPicture("rsrc:" + pic.substr(0, pic.rfind('.')) + "_hd.jpg");
+    }
+
     Common::Env.SetPrefix("rsrc", "mbpix:");
 
     _briefScreen.MbmapImg = Utils::ProxyLoadImage( {
-        {NC_STACK_rsrc::RSRC_ATT_NAME, mapImg->PicName},
+        {NC_STACK_rsrc::RSRC_ATT_NAME, BriefMapName(mapImg->PicName)},
         {NC_STACK_bitmap::BMD_ATT_CONVCOLOR, (int32_t)1}});
     if ( !_briefScreen.MbmapImg )
         goto ON_ERR;
@@ -1785,7 +1888,8 @@ ON_ERR:
 
 void yw_calcPlayerScore(NC_STACK_ypaworld *yw)
 {
-    if ( !yw->_gameWasNetGame )
+    // COOP campaign: the score goes to the station player, as in the campaign
+    if ( !yw->_gameWasNetGame || (yw->_gameWasCoopCampaign && !yw->_coopCopilot) )
     {
         int last_time = 0;
 
@@ -1847,8 +1951,14 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
         {
             if ( _levelInfo.State == TLevelInfo::STATE_BRIEFING )
             {
-                if ( _GameShell->Input->KbdLastHit == Input::KC_RETURN )
+                bool coopCopilot = _GameShell->CoopMapActive() && !_GameShell->isHost;
+
+                // COOP map: only the host starts the level
+                if ( _GameShell->Input->KbdLastHit == Input::KC_RETURN && !coopCopilot )
                     _briefScreen.Stage = TBriefengScreen::STAGE_PLAYLEVEL;
+
+                if ( coopCopilot && _briefScreen.Stage == TBriefengScreen::STAGE_PLAYLEVEL )
+                    _briefScreen.Stage = TBriefengScreen::STAGE_LOADED;
 
                 if ( _briefScreen.Stage == TBriefengScreen::STAGE_PLAYLEVEL )
                 {
@@ -1859,6 +1969,8 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
                 }
                 else if ( _briefScreen.Stage == TBriefengScreen::STAGE_CANCEL )
                 {
+                    if ( _GameShell->CoopMapActive() && _GameShell->isHost )
+                        CoopSendBrief(COOPBRIEF_CANCEL, _levelInfo.LevelID, ""); // the copilot closes it too
                     FreeBriefing();
                     _levelInfo.State = TLevelInfo::STATE_MENU;
                 }
@@ -1882,7 +1994,82 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
         }
         else
         {
-            ypaworld_func158__sub4__sub1__sub0(this, _GameShell->Input);
+            // COOP map: the copilot's mouse does not point (it shows the host's pointer)
+            if ( !(_GameShell->CoopMapActive() && !_GameShell->isHost) )
+                ypaworld_func158__sub4__sub1__sub0(this, _GameShell->Input);
+
+            if ( _GameShell->CoopMapActive() )
+            {
+                if ( _GameShell->isHost && _GameShell->coopRestartLevel && _netDriver->GetPlayerCount() <= 1 )
+                    _GameShell->coopRestartGo = true; // alone: nobody to wait for
+
+                if ( _GameShell->isHost && _GameShell->coopRestartGo )
+                {
+                    // COOP restart: the copilot is here, start the same level again (no briefing)
+                    int lvl = _GameShell->coopRestartLevel;
+                    _GameShell->coopRestartGo = false;
+                    _GameShell->coopRestartLevel = 0;
+                    log_netlog("COOP: restarting level %d\n", lvl);
+                    _GameShell->envAction.action = EnvAction::ACTION_PLAY;
+                    _GameShell->envAction.params[0] = lvl;
+                    _GameShell->envAction.params[1] = lvl;
+                    return;
+                }
+                else if ( !_GameShell->isHost && _GameShell->coopRestartLevel )
+                {
+                    // COOP restart: tell the host I am on the map
+                    _GameShell->coopRestartLevel = 0;
+                    uamessage_coopMap m;
+                    m.msgID = UAMSG_COOPMAP;
+                    m.owner = 0;
+                    m.open = 2;
+                    NetBroadcastMessage(&m, sizeof(m), true);
+                    _netDriver->FlushBroadcastBuffer();
+                    log_netlog("COOP: on the map, the host may restart\n");
+                }
+
+                if ( _GameShell->isHost )
+                {
+                    // COOP map: my progress and what I point at, to the copilot
+                    if ( _globalMapRegions.SelectedRegion != _coopMapLastSel || _GameShell->GlobalTime - _coopMapSendTime > 1000 )
+                    {
+                        _coopMapLastSel = _globalMapRegions.SelectedRegion;
+                        _coopMapSendTime = _GameShell->GlobalTime;
+                        CoopSendMapState();
+                    }
+
+                    // and that I am on the map, every 2 s: a copilot left in the lobby comes (19-11: it stayed there
+                    // after a level it had joined from the lobby, while the host went back to the map)
+                    static uint32_t s_onMapSent = 0;
+                    if ( _GameShell->GlobalTime - s_onMapSent > 2000 || _GameShell->GlobalTime < s_onMapSent )
+                    {
+                        s_onMapSent = _GameShell->GlobalTime;
+                        uamessage_coopMap m;
+                        m.msgID = UAMSG_COOPMAP;
+                        m.owner = 0;
+                        m.open = 3;
+                        NetBroadcastMessage(&m, sizeof(m), false);
+                    }
+                }
+                else
+                {
+                    // the copilot sees the host's pointer, with its sound
+                    int sel = _coopHostSelected >= 0 ? _coopHostSelected : 0;
+                    if ( sel && sel != _globalMapRegions.SelectedRegion )
+                        SFXEngine::SFXe.startSound(&_GameShell->samples1_info, 8);
+                    _globalMapRegions.SelectedRegion = sel;
+                }
+            }
+
+            // COOP map: the copilot opens the briefing the host opened
+            if ( _coopBriefPending && _GameShell->CoopMapActive() && !_GameShell->isHost )
+            {
+                int lvl = _coopBriefPending;
+                _coopBriefPending = 0;
+                CoopOpenBriefing(lvl);
+                if ( _levelInfo.State == TLevelInfo::STATE_BRIEFING )
+                    return;
+            }
 
             if ( _GameShell->EnvMode == ENVMODE_TUTORIAL )
                 DrawMapRegionsTutorial();
@@ -1890,7 +2077,8 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
                 DrawMapRegions();
 
 
-            if ( _globalMapRegions.SelectedRegion )
+            // COOP map: only the host picks the level
+            if ( _globalMapRegions.SelectedRegion && !(_GameShell->CoopMapActive() && !_GameShell->isHost) )
             {
                 if ( _GameShell->Input->ClickInf.flag & TClickBoxInf::FLAG_LM_DOWN )
                 {
@@ -1917,6 +2105,12 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
                             _GameShell->envAction.params[0] = _globalMapRegions.SelectedRegion;
                             _GameShell->envAction.params[1] = _globalMapRegions.SelectedRegion;
                         }
+                        else if ( _GameShell->CoopMapActive() && _GameShell->isHost )
+                        {
+                            // COOP map: the copilot gets the same briefing and video
+                            CoopSendBrief(COOPBRIEF_OPEN, _globalMapRegions.SelectedRegion,
+                                          _briefScreen.Stage == TBriefengScreen::STAGE_MOVIE ? _briefScreen.MovieStr : std::string());
+                        }
 //            }
                     }
                 }
@@ -1938,8 +2132,33 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
     {
         if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
         {
-            if ( _levelInfo.MovieWinStr[0] )
-                sub_4491A0(_levelInfo.MovieWinStr);
+            // Metropolis Dawn: the ending of the whole game moves to the last campaign
+            std::string winMovie = _levelInfo.MovieWinStr;
+            std::string next = CampaignNextEnv(_campaignEnv, _levelInfo.LevelID);
+            auto exists = [](const std::string &f) {
+                FSMgr::FileHandle *h = uaOpenFileAlloc(f, "rb");
+                delete h;
+                return h != NULL;
+            };
+
+            if ( next == "Ghor_env" && exists("Ghor_env/assign.txt") )
+            {
+                // Parasite City: only the victory, without the developers ("too easy?") and the credits
+                winMovie = exists("data:mov/win_pc.mpg") ? std::string("data:mov/win_pc.mpg") : std::string();
+            }
+            else if ( !next.empty() )
+            {
+                winMovie.clear(); // Parasite Dome: its video is only the credits of the expansion
+            }
+            else if ( !StriCmp(_campaignEnv, "Taer_env") && _levelInfo.LevelID == 78 && exists("Data/MOV/WIN.MPG") )
+            {
+                // The Fight for Liberation: the end of the game (victory, "too easy?", credits of UA),
+                // then the credits of Metropolis Dawn (its own win_movie)
+                sub_4491A0("Data/MOV/WIN.MPG");
+            }
+
+            if ( !winMovie.empty() )
+                sub_4491A0(winMovie);
         }
 
         if ( _levelInfo.State == TLevelInfo::STATE_ABORTED )
@@ -2054,30 +2273,21 @@ void ypaworld_func158__d3d_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 
     usr->d3d_listvw.ItemsPreLayout(yw, &usr->d3d_listvw.itemBlock, 0, "uvw");
 
-    const std::vector<GFX::TGFXDeviceInfo> &devices = GFX::Engine.GetDevices();
-    
-    usr->d3d_listvw.numEntries = devices.size();
-    usr->d3d_listvw.shownEntries = MMIN(4, devices.size());
+    // COOP: the list is the style now (Classic / Remastered)
+    static const char *styles[2] = {"Classic", "Remastered"};
+
+    usr->d3d_listvw.numEntries = 2;
+    usr->d3d_listvw.shownEntries = 2;
     int j = MMIN(usr->d3d_listvw.firstShownEntries + usr->d3d_listvw.shownEntries, usr->d3d_listvw.numEntries);
-    
+
     for (int i = usr->d3d_listvw.firstShownEntries; i < j; i++)
     {
-        const GFX::TGFXDeviceInfo &dev = devices.at(i);
-        
-        std::string name;
-
-        if ( !StriCmp(dev.name, "software") )
-            name = Locale::Text::Advanced(Locale::ADV_SOFTWARE);
-        else
-            name = dev.name;
-
         if ( usr->d3d_listvw.selectedEntry == i )
-            sub_4C4284(yw, &usr->d3d_listvw, &usr->d3d_listvw.itemBlock, name);
+            sub_4C4284(yw, &usr->d3d_listvw, &usr->d3d_listvw.itemBlock, styles[i]);
         else
-            sub_4C41DC(yw, &usr->d3d_listvw, &usr->d3d_listvw.itemBlock, name);
+            sub_4C41DC(yw, &usr->d3d_listvw, &usr->d3d_listvw.itemBlock, styles[i]);
     }
 
-    
     usr->d3d_listvw.ItemsPostLayout(yw, &usr->d3d_listvw.itemBlock, 0, "xyz");
 
     FontUA::set_end(&usr->d3d_listvw.itemBlock);
@@ -2158,6 +2368,8 @@ void ypaworld_func158__network_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
                 int lvlid = std::stoi(str1);
 
                 str1 = yw->GetLevelName(lvlid);
+                if ( lvlid > 0 && lvlid < 256 && yw->_globalMapRegions.MapRegions[lvlid].Status != TMapRegionInfo::STATUS_NETWORK )
+                    str1 = "COOP CAMPAIGN"; // only coop campaign sessions use a campaign level
 
                 if (msg.name[j] == 0)
                     str4 = "";
@@ -2201,14 +2413,19 @@ void ypaworld_func158__network_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
             {
                 TMapRegionInfo &lvl = yw->_globalMapRegions.MapRegions[ usr->mapDescriptions[i].id ];
 
-                if ( lvl.RoboCount < yw->_netDriver->GetPlayerCount() )
+                bool coopCampaignRow = usr->mapDescriptions[i].id == 0; // COOP campaign entry
+
+                if ( !coopCampaignRow && lvl.RoboCount < yw->_netDriver->GetPlayerCount() )
                     continue;
 
                 str1 = usr->mapDescriptions[i].pstring;
 
                 brk = false;
 
-                str2 = fmt::sprintf("%d X %d", lvl.MapSize.x, lvl.MapSize.y);
+                if ( coopCampaignRow )
+                    str2 = "2 PLAYERS";
+                else
+                    str2 = fmt::sprintf("%d X %d", lvl.MapSize.x, lvl.MapSize.y);
 
                 cnt++;
 
@@ -2789,10 +3006,16 @@ void sb_0x44ac24(NC_STACK_ypaworld *yw)
     }
 
     if ( yw->_colsubSkeleton )
+    {
         yw->_colsubSkeleton->Delete();
+        yw->_colsubSkeleton = NULL; // COOP: a level that fails to load came here again (double delete)
+    }
 
     if ( yw->_colcompSkeleton )
+    {
         yw->_colcompSkeleton->Delete();
+        yw->_colcompSkeleton = NULL; // COOP: a level that fails to load came here again (double delete)
+    }
 
     if ( yw->_tracyBitmap )
     {
@@ -2815,6 +3038,21 @@ void sb_0x44ac24(NC_STACK_ypaworld *yw)
         yw->_setData = NULL;
         yw->_setId = 0;
     }
+}
+
+UserData::TNetPlayerLobbyData &UserData::TLobbyPlayers::operator[](size_t i)
+{
+    if ( i < size() )
+        return std::array<TNetPlayerLobbyData, World::CVMaxNetPlayers>::operator[](i);
+
+    static int logged = 0;
+    if ( logged < 20 )
+    {
+        logged++;
+        log_netlog("LOBBY: player slot %d out of range (max %d), ignored\n", (int)i, (int)size());
+    }
+    spare = TNetPlayerLobbyData();
+    return spare;
 }
 
 void UserData::clear()

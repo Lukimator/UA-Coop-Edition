@@ -92,6 +92,9 @@ int yw_write_input(FSMgr::FileHandle *fil, UserData *usr)
     else
         fil->printf("    forcefeedback = yes\n");
 
+    // COOP: invert the vertical axis of planes and turrets
+    fil->printf("    invert_y = %s\n", (usr->p_YW->_preferences & World::PREF_INVERTY) ? "yes" : "no");
+
     for (size_t i = 1; i < usr->InputConfig.size(); i++)
     {
         if ( usr->InputConfig[i].Type == World::INPUT_BIND_TYPE_BUTTON )
@@ -211,6 +214,9 @@ int yw_write_video(FSMgr::FileHandle *fil, UserData *usr)
     else
         fil->printf("    softmouse = no\n");
 
+    // COOP 24-11: Options, «Intro video»
+    fil->printf("    intro = %s\n", (usr->p_YW->_preferences & World::PREF_NOINTRO) ? "no" : "yes");
+
     if ( usr->enemyIndicator )
         fil->printf("    enemyindicator = yes\n");
     else
@@ -218,7 +224,9 @@ int yw_write_video(FSMgr::FileHandle *fil, UserData *usr)
 
     fil->printf("    fxnumber = %d\n", usr->fxnumber);
     
-    if (usr->IsWindowedFlag())
+    if (!usr->gfxModeProfile.empty())
+        fil->printf("    ;#!gfxmode = %s\n", usr->gfxModeProfile.c_str());
+    else if (usr->IsWindowedFlag())
         fil->printf("    ;#!gfxmode = %d_%d_1\n", usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h);
     else
         fil->printf("    ;#!gfxmode = %d_%d_0\n", usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h);
@@ -540,7 +548,7 @@ int yw_write_bact(NC_STACK_ypabact *bct, FSMgr::FileHandle *fil)
     fil->printf("    commandID      = %d\n", (bct->_commandID & 0xFFFFFF));
     fil->printf("    aggression     = %d\n", bct->_aggr);
     fil->printf("    mainstate      = %d\n", bct->_status);
-    fil->printf("    extrastate     = %d\n", bct->_status_flg);
+    fil->printf("    extrastate     = %d\n", bct->_status_flg & ~BACT_STFLAG_ISVIEW); // COOP (30-11): see saveparsers
     fil->printf("    ident          = %d\n", bct->_gid);
     fil->printf("    killerowner    = %d\n", bct->_killer_owner);
 
@@ -693,7 +701,10 @@ bool NC_STACK_ypaworld::yw_write_units(FSMgr::FileHandle *fil)
     {
         NC_STACK_ypabact *station = *staIt;
         
-        if ( station->_status != BACT_STATUS_DEAD )
+        // COOP: only the stations. When a station dies its squads hang from the world list for a while (and the
+        // bombs of a falling building too): written as stations (a tank read as a yparobo), the copilot that
+        // joined then got them as stations of its own: "19 stations" instead of 4
+        if ( station->_status != BACT_STATUS_DEAD && station->_bact_type == BACT_TYPES_ROBO )
         {
             if ( !yw_write_robo((NC_STACK_yparobo *)station, fil) )
                 return false;
@@ -897,4 +908,74 @@ int yw_write_masks(NC_STACK_ypaworld *yw, FSMgr::FileHandle *fil)
     fil->printf("    usermask  = %d\n", yw->_levelInfo.UserMask);
     fil->printf("end\n");
     return 1;
+}
+
+
+// COOP campaign, join in progress: the running level for a copilot that comes in.
+// The savegame sections (no user/profile data, no history: the debriefing comes
+// from the host at the end) plus begin_coopjip with what a savegame does not keep.
+extern uint32_t bact_id;
+extern uint32_t dword_5A7A80;
+
+bool NC_STACK_ypaworld::CoopJipWrite(const std::string &file)
+{
+    FSMgr::FileHandle *fil = uaOpenFileAlloc(file, "w");
+
+    if ( !fil )
+    {
+        ypa_log_out("COOP JIP: unable to write %s\n", file.c_str());
+        return false;
+    }
+
+    bool ok = yw_write_item_modifers(this, fil) && yw_write_levelnum(this, fil);
+
+    if ( ok )
+    {
+        yw_write_ownermap(this, fil);
+        yw_write_buildmap(this, fil);
+        yw_write_energymap(this, fil);
+
+        ok = yw_write_units(fil)
+             && yw_write_wunderinfo(this, fil)
+             && yw_write_kwfactor(this, fil)
+             && yw_write_globals(this, fil)
+             && yw_write_superbomb(this, fil)
+             && yw_write_masks(this, fil);
+    }
+
+    if ( ok )
+    {
+        fil->printf("\nbegin_coopjip\n");
+        fil->printf("    bactid = %d\n", (int)bact_id);
+        fil->printf("    commcount = %d\n", (int)dword_5A7A80);
+
+        // the station guns get new ids when a station is created
+        for ( NC_STACK_ypabact *b : _unitsList )
+        {
+            if ( b->_bact_type != BACT_TYPES_ROBO || b->_status == BACT_STATUS_DEAD )
+                continue;
+
+            NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(b);
+            if ( !robo )
+                continue;
+
+            for ( size_t i = 0; i < robo->_roboGuns.size(); i++ )
+            {
+                if ( robo->_roboGuns[i].gun_obj )
+                    fil->printf("    robogun = %d_%d_%d\n", (int)robo->_gid, (int)i, (int)robo->_roboGuns[i].gun_obj->_gid);
+            }
+        }
+
+        // buildings being built (each machine runs its own building timer)
+        for ( const auto &it : _inBuildProcess )
+        {
+            const TConstructInfo &bp = it.second;
+            fil->printf("    build = %d_%d_%d_%d_%d_%d\n", (int)bp.CellID.x, (int)bp.CellID.y, (int)bp.BuildID, (int)bp.Owner, (int)bp.Time, (int)bp.EndTime);
+        }
+
+        fil->printf("end\n");
+    }
+
+    delete fil;
+    return ok;
 }

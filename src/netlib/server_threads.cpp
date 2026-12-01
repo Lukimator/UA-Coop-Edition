@@ -1,4 +1,6 @@
 #include "zndNet.h"
+#include "../log.h"
+#include "../netdiag.h"
 
 namespace ZNDNet
 {
@@ -144,7 +146,7 @@ int ZNDServer::_SendThread(void *data)
                                     {
                                         if (dta->tr_cnt)
                                         {
-                                            dta->timeout = TIMEOUT_GARANT + _this->ttime.GetTicks();
+                                            dta->sentAt = _this->ttime.GetTicks(); dta->timeout = dta->sentAt + dta->ConfirmWait();
 
                                             if ( SDL_LockMutex(_this->confirmQueueMutex) == 0 )
                                             {
@@ -153,7 +155,11 @@ int ZNDServer::_SendThread(void *data)
                                             }
                                         }
                                         else
+                                        {
+                                            log_netlog("NETDBG: seq %u (%d bytes) GIVEN UP: not acknowledged after all the attempts\n", dta->addr.seq, (int)dta->pdata->size());
+                                            NetDiag::C.lostPkts++;
                                             delete dta;
+                                        }
                                     }
                                     else
                                         delete dta;
@@ -229,6 +235,8 @@ int ZNDServer::_UpdateThread(void *data)
                     {
                         if (pkt->flags & PKT_FLAG_GARANT)
                             _this->SendDelivered(pkt->seqid, pkt->addr);
+
+                        _this->DbgCheckOrder(pkt->addr, pkt->seqid);
 
                         _this->ProcessRegularPkt(pkt);
                     }

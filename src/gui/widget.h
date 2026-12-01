@@ -103,6 +103,8 @@ public:
     virtual void MouseEnter();
     virtual void MouseLeave();
     virtual void Draw(SDL_Surface *surface, const Common::Rect &dirt) {};
+    // COOP: picture at native resolution composed instead of the widget's surface, and where it goes (screen coords)
+    virtual SDL_Surface *HwHdSurface(Common::Rect *rect) { return NULL; };
     virtual void FocusOff() {};
     virtual void FocusOn() {};
     

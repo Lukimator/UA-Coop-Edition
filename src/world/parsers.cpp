@@ -204,6 +204,17 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             _o._preferences &= ~World::PREF_ALTJOYSTICK;
         }
     }
+    else if ( !StriCmp(p1, "invert_x") ) // COOP
+    {
+        _o._preferences &= ~World::PREF_INVERTX; // removed (01-11): ignored
+    }
+    else if ( !StriCmp(p1, "invert_y") ) // COOP
+    {
+        if ( StrGetBool(p2) )
+            _o._preferences |= World::PREF_INVERTY;
+        else
+            _o._preferences &= ~World::PREF_INVERTY;
+    }
     else if ( !StriCmp(p1, "forcefeedback") )
     {
         if ( StrGetBool(p2) )
@@ -534,7 +545,7 @@ int VhclProtoParser::Handle(ScriptParser::Parser &parser, const std::string &p1,
         else
             _vhcl->field_1D6F = (_vhcl->force) / _vhcl->airconst;
 
-        _vhcl->field_1D6D = (_vhcl->field_1D6F / 10) * 1200.0;
+        _vhcl->field_1D6D = (int)((_vhcl->field_1D6F / 10) * 1200.0); // via int: it does not fit in 16 bits (unused)
 
         return ScriptParser::RESULT_SCOPE_END;
     }
@@ -1742,35 +1753,35 @@ int BkgParser::Handle(ScriptParser::Parser &parser, const std::string &p1, const
     }
     else if ( !StriCmp(p1, "menu_map") )
     {
-        _o.menu_map[_o.NumSets].PicName = p2;
+        _o.menu_map[_o.NumSets].PicName = "bg/startup.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "input_map") )
     {
-        _o.input_map[_o.NumSets].PicName = p2;
+        _o.input_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "settings_map") )
     {
-        _o.settings_map[_o.NumSets].PicName = p2;
+        _o.settings_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "network_map") )
     {
-        _o.network_map[_o.NumSets].PicName = p2;
+        _o.network_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "locale_map") )
     {
-        _o.locale_map[_o.NumSets].PicName = p2;
+        _o.locale_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "save_map") )
     {
-        _o.save_map[_o.NumSets].PicName = p2;
+        _o.save_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "about_map") )
     {
-        _o.about_map[_o.NumSets].PicName = p2;
+        _o.about_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "help_map") )
     {
-        _o.help_map[_o.NumSets].PicName = p2;
+        _o.help_map[_o.NumSets].PicName = "bg/settings.iff"; // COOP: one game, the same menus in every campaign
     }
     else if ( !StriCmp(p1, "brief_map") )
     {
@@ -3303,6 +3314,7 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
     }
     else if ( !StriCmp(p1, "farview") )
     {
+        ypa_log_out("COOP VIEW: profile far view %s\n", p2.c_str());
         if ( StrGetBool(p2) )
         {
             _o._GameShell->GFXFlags |= World::GFX_FLAG_FARVIEW;
@@ -3330,6 +3342,13 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             _o._GameShell->GFXFlags |= World::GFX_FLAG_16BITTEXTURE;
         else
             _o._GameShell->GFXFlags &= ~World::GFX_FLAG_16BITTEXTURE;
+    }
+    else if ( !StriCmp(p1, "intro") ) // COOP 24-11: Options, «Intro video»
+    {
+        if ( StrGetBool(p2) )
+            _o._preferences &= ~World::PREF_NOINTRO;
+        else
+            _o._preferences |= World::PREF_NOINTRO;
     }
     else if ( !StriCmp(p1, "softmouse") )
     {
@@ -3389,6 +3408,9 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
         
         if ( stok.GetNext(&resW) && stok.GetNext(&resH) && stok.GetNext(&resWin))
         {
+            // If this display hasn't got the mode (remote desktop from a phone...), keep the line so
+            // saving the profile doesn't overwrite the player's resolution with whatever we fell back to
+            _o._GameShell->gfxModeProfile = resW + "_" + resH + "_" + resWin;
             int w = parser.stoi(resW);
             int h = parser.stoi(resH);
             int win = parser.stoi(resWin);
@@ -3408,6 +3430,7 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
                         _o._GameShell->GFXFlags &= ~World::GFX_FLAG_WINDOWED;
 
                     _o._GameShell->_gfxMode = mode;
+                    _o._GameShell->gfxModeProfile.clear();
                     break;
                 }
             }

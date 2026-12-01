@@ -113,6 +113,7 @@ public:
     //Data
 public:
     static constexpr const char * __ClassName = "ypamissile.class";
+    bool _netMirror = false; // created from UAMSG_NEWWEAPON: another machine computes its damage
     
 protected:
     int _mislType = 0;

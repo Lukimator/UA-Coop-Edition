@@ -24,7 +24,10 @@ Common::Ini::Key IniConf::GfxBlending("gfx.blending", Common::Ini::KT_DIGIT, (in
 Common::Ini::Key IniConf::GfxSolidFont("gfx.solidfont", Common::Ini::KT_BOOL, false);
 Common::Ini::Key IniConf::GfxVsync("gfx.vsync", Common::Ini::KT_DIGIT, (int32_t)1);
 Common::Ini::Key IniConf::GfxMaxFps("gfx.maxfps", Common::Ini::KT_DIGIT, (int32_t)60);
+Common::Ini::Key IniConf::GfxUiScale("gfx.uiscale", Common::Ini::KT_DIGIT, (int32_t)0); // COOP: interface scale in %, 0 = automatic
+Common::Ini::Key IniConf::GfxBarScale("gfx.barscale", Common::Ini::KT_DIGIT, (int32_t)0); // COOP: top energy bar scale in %, 0 = automatic
 Common::Ini::Key IniConf::GfxNewSky("gfx.newsky", Common::Ini::KT_BOOL, false);
+Common::Ini::Key IniConf::GfxWideFov("gfx.widefov", Common::Ini::KT_BOOL, true); // COOP: wider than 16:9 sees more to the sides (vertical kept as in 16:9)
 Common::Ini::Key IniConf::GfxSkyDistance("gfx.skydistance", Common::Ini::KT_DIGIT, (int32_t)3000);
 Common::Ini::Key IniConf::GfxSkyLength("gfx.skylength", Common::Ini::KT_DIGIT, (int32_t)500);
 Common::Ini::Key IniConf::GfxAdditionalModes("gfx.custommodes", Common::Ini::KT_STRING);
@@ -182,6 +185,7 @@ Common::Ini::Key IniConf::TformZoomy("tform.zoomy", Common::Ini::KT_DIGIT, (int3
 // Windp keys
 Common::Ini::Key IniConf::NetGmode("net.gmode",  Common::Ini::KT_DIGIT);
 Common::Ini::Key IniConf::NetVersionCheck("net.versioncheck", Common::Ini::KT_BOOL, true);
+Common::Ini::Key IniConf::NetPort("net.port", Common::Ini::KT_DIGIT, (int32_t)61234); // UDP port the host listens on
 
 Common::Ini::Key IniConf::GameDebug("game.debug", Common::Ini::KT_BOOL);
 
@@ -192,6 +196,7 @@ Common::Ini::Key IniConf::GameTimeLine("game.timeline", Common::Ini::KT_DIGIT, (
 // Ypaworld keys
 Common::Ini::Key IniConf::NetGameExclusiveGem("netgame.exclusivegem", Common::Ini::KT_BOOL, true);
 Common::Ini::Key IniConf::NetWaitStart("net.waitstart", Common::Ini::KT_DIGIT, (int32_t)150000);
+Common::Ini::Key IniConf::NetCoop("net.coop", Common::Ini::KT_BOOL, false);
 Common::Ini::Key IniConf::NetKickoff("net.kickoff", Common::Ini::KT_DIGIT, (int32_t)20000);
 
 // Particles
@@ -223,7 +228,10 @@ void IniConf::Init()
         , &GfxSolidFont
         , &GfxVsync
         , &GfxMaxFps
+        , &GfxUiScale
+        , &GfxBarScale
         , &GfxNewSky
+        , &GfxWideFov
         , &GfxSkyDistance
         , &GfxSkyLength
 
@@ -363,6 +371,7 @@ void IniConf::Init()
 
         , &NetGmode
         , &NetVersionCheck
+        , &NetPort
 
         , &GameDebug
 
@@ -371,6 +380,7 @@ void IniConf::Init()
 
         , &NetGameExclusiveGem
         , &NetWaitStart
+        , &NetCoop
         , &NetKickoff
 
         , &GfxColorEffects

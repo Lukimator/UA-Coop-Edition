@@ -230,6 +230,11 @@ struct InPartedPkt
         }
         else
         {
+            // COOP: the first part was lost or is late: timeout was still 0, so the very next check took the
+            // packet as expired (one retry wasted; a non-guaranteed one thrown away)
+            if (!timeout)
+                timeout = timestamp + ((pkt->hdr.flags & PKT_FLAG_GARANT) ? TIMEOUT_PENDING_GARANT : TIMEOUT_PENDING);
+
             parts.push_back(pkt);
         }
 

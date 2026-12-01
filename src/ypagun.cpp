@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include "log.h"
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
@@ -547,17 +548,26 @@ void NC_STACK_ypagun::FightWithBact(bact_arg75 *arg)
     }
 }
 
+extern "C" const char __ImageBase; // (MinGW) start of the exe, for the log of Die
 void NC_STACK_ypagun::Die()
 {
     if ( !(_status_flg & BACT_STFLAG_DEATH1) )
     {
         NC_STACK_ypabact::Die();
 
+        // COOP: the copilot does not kill the gun it drives (the station machine does)
+        if ( !(_status_flg & BACT_STFLAG_DEATH1) )
+            return;
+
         int v6 = 1;
         HandleVisChildrens(&v6);
 
         if ( (_gunFlags & GUN_FLAGS_ROBO) && _host_station )
         {
+            // (18-11) station guns have shield 100 and missiles skip them: who kills them? (long game at 4)
+            ypa_log_out("COOP GUNS: station gun %x of %x dies (energy %d, killer %x, station status %d), called from exe+0x%x\n", _gid,
+                        _host_station->_gid, _energy, _killer ? _killer->_gid : 0, _host_station->_status,
+                        (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
             for (World::TRoboGun &gun : _host_station->GetGuns())
             {
                 if ( this == gun.gun_obj )
@@ -607,8 +617,20 @@ void NC_STACK_ypagun::EnergyInteract(update_msg *arg)
 {
     if ( _status != BACT_STATUS_DEAD )
     {
-        if ( _pSector->owner == _owner )
-            _energy += _energy_max * (arg->frameTime / 1000.0) * _pSector->energy_power / 40000.0;
+        // COOP: added every 250 ms with the time elapsed: per frame the int truncated most of it away
+        // (and more the higher the fps)
+        int dt = _clock - _energy_time;
+        if ( dt < 0 || dt > 5000 )
+        {
+            _energy_time = _clock;
+            dt = 0;
+        }
+        if ( dt >= 250 )
+        {
+            _energy_time = _clock;
+            if ( _pSector->owner == _owner )
+                _energy += _energy_max * (dt / 1000.0) * _pSector->energy_power / 40000.0;
+        }
 
         if ( _energy > _energy_max )
             _energy = _energy_max;

@@ -221,6 +221,14 @@ void FontUA::set_txtColor(CmdStream *pos, uint8_t r, uint8_t g, uint8_t b)
     FontUA::store_u16(pos, b);
 }
 
+void FontUA::set_tileRecolor(CmdStream *pos, uint8_t r, uint8_t g, uint8_t b, bool whites)
+{
+    FontUA::store_u16(pos, 23);
+    FontUA::store_u16(pos, r | (whites ? 0x100 : 0)); // (bit 8: the whites too)
+    FontUA::store_u16(pos, g);
+    FontUA::store_u16(pos, b);
+}
+
 
 
 

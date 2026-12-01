@@ -1,11 +1,41 @@
+#include <atomic>
 #include "../fmtlib/printf.h"
 #include <SDL2/SDL_opengl.h>
+#include <SDL2/SDL_image.h> // COOP: HD tiles (Remastered)
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <OpenGL/glext.h>
 #else
 #include <GL/glext.h>
 #include <queue>
+#include <stack>
+#include <map>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include "../log.h"
+#include "../env.h"
+namespace
+{
+// COOP (tests): UA_LOADLOG=1 logs what is loaded during play and takes over 0.3 ms (a hitch)
+struct LoadTimer
+{
+    const char *what;
+    std::string name;
+    uint64_t t0;
+    LoadTimer(const char *w, const std::string &n) : what(w), name(n), t0(SDL_GetPerformanceCounter()) {}
+    ~LoadTimer()
+    {
+        static const bool on = SDL_getenv("UA_LOADLOG") != NULL;
+        if ( !on )
+            return;
+        double ms = (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
+        if ( ms > 0.3 )
+            ypa_log_out("LOADLOG %.2f ms %s %s\n", ms, what, name.c_str());
+    }
+};
+}
+
 #endif
 
 #include "gfx.h"
@@ -13,6 +43,15 @@
 #include "common/common.h"
 #include "../ini.h"
 #include "../gui/root.h"
+#include <unordered_set>
+
+// Remaster HD: textures over 256 px get mipmaps down to 256 (GL_TEXTURE_MAX_LEVEL), so neighbouring
+// pieces of the atlases do not bleed more than in the original, and anisotropic filtering if available.
+static std::unordered_set<GLuint> s_mipTex;
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
 #include "../bitmap.h"
 #include "../ilbm.h"
 #include "../log.h"
@@ -28,6 +67,8 @@ int GFXEngine::can_srcblend;
 int GFXEngine::can_destblend;
 int GFXEngine::can_stippling;
 uint32_t GFXEngine::FpsMaxTicks = 1000/60;
+uint64_t GFXEngine::FpsPeriodUs = 1000000 / 60;
+uint64_t GFXEngine::PresentGapUs = 0;
 
 SDL_PixelFormat *GFXEngine::_pixfmt = NULL;
 GLint GFXEngine::_glPixfmt, GFXEngine::_glPixtype;
@@ -140,7 +181,7 @@ GFXEngine::GFXEngine()
 
     _solidFont = true;
     
-    _setFrustumClip(1.0, 8192.0);
+    _setFrustumClip(1.0, 12288.0);
     
     _normClr = vec3d(1.0, 1.0, 1.0);
     _invClr = vec3d(0.0, 0.0, 0.0);
@@ -194,7 +235,48 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
         }
         else
         {
-            if (!txt->string.empty())
+            if ( !txt->string.empty() && txt->string[0] == '\x01' )
+            {
+                // COOP: justified line: its words spread over the width of the box
+                std::vector<std::string> words;
+                std::string word;
+                for (size_t i = 1; i <= txt->string.size(); i++)
+                {
+                    if ( i == txt->string.size() || txt->string[i] == ' ' )
+                    {
+                        if ( !word.empty() )
+                            words.push_back(word);
+                        word.clear();
+                    }
+                    else
+                        word += txt->string[i];
+                }
+
+                std::vector<float> widths;
+                float sum = 0.0f;
+                for (const std::string &w : words)
+                {
+                    widths.push_back(MenuTextWidth(w));
+                    sum += widths.back();
+                }
+
+                const float gap = words.size() > 1 ? (txt->p3 - sum) / (words.size() - 1) : 0.0f;
+                float x = txt->p1;
+                for (size_t i = 0; i < words.size(); i++)
+                {
+                    ScreenText one;
+                    one.string = words[i];
+                    one.p1 = (int)floor(x);
+                    one.xFine = x - one.p1;
+                    one.p2 = txt->p2;
+                    one.p3 = (int)ceil(widths[i]) + 4;
+                    one.p4 = txt->p4;
+                    one.flag = txt->flag & 0x10;
+                    DrawTextEntry(&one);
+                    x += widths[i] + gap;
+                }
+            }
+            else if (!txt->string.empty())
             {
 
                 int cx = 0, cy = 0;
@@ -246,15 +328,44 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     }
                 }
 
-                SDL_SetClipRect(Screen(), &clipRect);
-
-
                 int v10 = ((p4 - _font.height) / 2) - 2 + p2;
                 if ( txt->flag & 0x10 )
                 {
                     v10++;
                     p1++;
                 }
+
+                // COOP (Remastered): with the HD window skin the text goes on the native layer, on top of
+                // the HD backgrounds (the 2D surface is below them). Rendered once and cached.
+                if ( (HdSkin || HdText) && LineSurface )
+                {
+                    float k = 1.0f, ky = 1.0f; // image px per interface px (rendered at native size: sharp)
+                    SDL_Surface *img = HudTextImage(txt->string, _font.r, _font.g, _font.b, &k, &ky);
+                    if ( img )
+                    {
+                        float x0 = p1 + 1 + txt->xFine, y0 = v10;
+                        if ( !HdSkin && !HdTextTitle )
+                        {
+                            // COOP (Remastered, menus): the smaller text keeps the alignment of the box of the
+                            // small font and its capitals are centred in the row (the -2 above pushes it up)
+                            const float tw = img->w / k;
+                            if ( txt->flag & 2 )
+                                x0 += cx - tw;
+                            else if ( txt->flag & 4 )
+                                x0 += (cx - tw) / 2.0f;
+                            y0 = p2 + p4 / 2.0f - HudTextCapMid() / ky + ((txt->flag & 0x10) ? 1 : 0);
+                        }
+                        float x1 = x0 + img->w / k, y1 = y0 + img->h / ky;
+                        float cx0 = std::max(x0, (float)clipRect.x), cy0 = std::max(y0, (float)clipRect.y);
+                        float cx1 = std::min(x1, (float)(clipRect.x + clipRect.w)), cy1 = std::min(y1, (float)(clipRect.y + clipRect.h));
+                        if ( cx1 > cx0 && cy1 > cy0 )
+                            HudImagePxSub(img, (cx0 - x0) / (x1 - x0), (cy0 - y0) / (y1 - y0), (cx1 - x0) / (x1 - x0), (cy1 - y0) / (y1 - y0),
+                                          cx0, cy0, cx1 - cx0, cy1 - cy0);
+                    }
+                    return;
+                }
+
+                SDL_SetClipRect(Screen(), &clipRect);
 
                 SDL_Color clr;
                 clr.a = 255;
@@ -283,6 +394,7 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     want.x = p1 + 2;
                     want.y = v10 + 1;
 
+                    MarkScreenRect(want);
                     SDL_BlitSurface(tmp, NULL, Screen(), &want);
 
                     clr.a = 255;
@@ -306,6 +418,7 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     want.x = p1 + 1;
                     want.y = v10;
 
+                    MarkScreenRect(want);
                     SDL_BlitSurface(tmp, NULL, Screen(), &want);
                     SDL_FreeSurface(tmp);
 
@@ -315,6 +428,167 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
             }
         }
     }
+}
+
+float GFXEngine::MenuTextWidth(const std::string &str)
+{
+    if ( !Remaster() || !HasHudLayer() )
+        return TextWidthPx(str);
+
+    const bool hdText = HdText, hdSkin = HdSkin;
+    HdText = true;
+    HdSkin = false;
+    float k = 1.0f, ky = 1.0f;
+    SDL_Surface *img = HudTextImage(str, 255, 255, 255, &k, &ky);
+    HdText = hdText;
+    HdSkin = hdSkin;
+    if ( !img )
+        return TextWidthPx(str);
+    return (img->w - std::max(1, (int)(k * 0.5f + 0.5f))) / k;
+}
+
+float GFXEngine::HudTextCapMid()
+{
+    TTF_Font *font = (HudNativeScale() > 1.05f && _font.hiFont) ? _font.hiFont : _font.ttfFont;
+    int maxy = 0;
+    if ( !font || TTF_GlyphMetrics(font, 'H', NULL, NULL, NULL, &maxy, NULL) != 0 )
+        return _font.height / 2.0f;
+    return TTF_FontAscent(font) - maxy / 2.0f;
+}
+
+int GFXEngine::TextWidthPx(const std::string &str)
+{
+    int cx = 0, cy = 0;
+    if ( !_font.ttfFont || TTF_SizeUTF8(_font.ttfFont, str.c_str(), &cx, &cy) != 0 )
+        return -1;
+    return cx;
+}
+
+
+SDL_Surface *GFXEngine::HudTextImage(const std::string &str, uint8_t r, uint8_t g, uint8_t b, float *pxPerUnit, float *pxPerUnitY)
+{
+    // COOP: rendered with the font at native size (the interface is stretched over the window:
+    // text rendered at interface size and stretched looked blurry)
+    TTF_Font *font = _font.ttfFont;
+    float k = 1.0f, ky = 1.0f;
+    float sc = HudNativeScale();
+    // COOP (Remastered, menus): smaller than the size of the original, with its true proportions
+    const bool shellText = HdText && !HdSkin && !HdTextTitle;
+    int sizedHeight = 0;
+    if ( sc > 1.05f && _font.height > 0 && !_font.face.empty() )
+    {
+        int hh = (int)(_font.height * sc * (shellText ? ShellTextBase : 1.0f) + 0.5f);
+        if ( !_font.hiFont || _font.hiHeight != hh )
+        {
+            if ( _font.hiFont )
+                TTF_CloseFont(_font.hiFont);
+            _font.hiFont = System::LoadFont(_font.face, hh);
+            _font.hiHeight = hh;
+            if ( _font.hiFont )
+                TTF_SetFontHinting(_font.hiFont, TTF_HINTING_LIGHT);
+        }
+        // the big font is not exactly sc times the small one (hinting, bitmap fonts):
+        // its text is fitted into the box the small one takes, so nothing moves or gets cut
+        int lw = 0, lh = 0, hw = 0, hh2 = 0;
+        // other sizes (debriefing) keep their own open font: the same frame uses several
+        static std::map<int, TTF_Font *> sized;
+        if ( shellText && ShellTextScale != 1.0f )
+        {
+            int hs = (int)(hh * ShellTextScale + 0.5f);
+            auto fi = sized.find(hs);
+            TTF_Font *fs = NULL;
+            if ( fi != sized.end() )
+                fs = fi->second;
+            else
+            {
+                fs = System::LoadFont(_font.face, hs);
+                if ( fs )
+                    TTF_SetFontHinting(fs, TTF_HINTING_LIGHT);
+                sized[hs] = fs;
+            }
+            if ( fs )
+            {
+                font = fs;
+                k = ky = sc;
+                sizedHeight = hs;
+            }
+        }
+        if ( sizedHeight )
+            ;
+        else if ( shellText && _font.hiFont )
+        {
+            font = _font.hiFont;
+            k = ky = sc;
+        }
+        else if ( _font.hiFont && TTF_SizeUTF8(_font.ttfFont, str.c_str(), &lw, &lh) == 0 && TTF_SizeUTF8(_font.hiFont, str.c_str(), &hw, &hh2) == 0 &&
+             lw > 0 && lh > 0 && hw > lw && hh2 > lh )
+        {
+            font = _font.hiFont;
+            k = (float)hw / lw;
+            ky = (float)hh2 / lh;
+        }
+    }
+    if ( pxPerUnit )
+        *pxPerUnit = k;
+    if ( pxPerUnitY )
+        *pxPerUnitY = ky;
+
+    // COOP: texts with the time they were last used. Numbers that change fill it up: then the ones not
+    // used for 3 s go (before, everything was freed at once, also the texts already queued for this
+    // frame: the HUD blinked, e.g. with the countdown of a Stoudson bomb)
+    struct TCached { SDL_Surface *img; uint32_t used; };
+    static std::map<std::string, TCached> cache;
+    const uint32_t now = SDL_GetTicks();
+    std::string key = fmt::sprintf("%d|%d|%d,%d,%d|", _font.height, font == _font.ttfFont ? 0 : (sizedHeight ? sizedHeight : _font.hiHeight), r, g, b) + str;
+    auto it = cache.find(key);
+    if ( it != cache.end() )
+    {
+        it->second.used = now;
+        return it->second.img;
+    }
+
+    static uint32_t lastTrim = 0;
+    if ( cache.size() > 2048 && now - lastTrim > 1000 )
+    {
+        lastTrim = now;
+        size_t before = cache.size();
+        for (auto e = cache.begin(); e != cache.end(); )
+        {
+            if ( now - e->second.used > 3000 )
+            {
+                HudForget(e->second.img);
+                SDL_FreeSurface(e->second.img);
+                e = cache.erase(e);
+            }
+            else
+                e++;
+        }
+        ypa_log_out("COOP HUD text cache: %d -> %d\n", (int)before, (int)cache.size());
+    }
+
+    LoadTimer lt("HudTextImage", str);
+    SDL_Color fg = {r, g, b, 255}, bk = {0, 0, 0, 255};
+    SDL_Surface *f = TTF_RenderUTF8_Blended(font, str.c_str(), fg);
+    SDL_Surface *s = TTF_RenderUTF8_Blended(font, str.c_str(), bk);
+    SDL_Surface *img = NULL;
+    int sh = std::max(1, (int)(k * (shellText ? 0.5f : 1.0f) + 0.5f)); // shadow 1 interface px (half in the menus)
+    if ( f && s )
+    {
+        img = SDL_CreateRGBSurfaceWithFormat(0, f->w + sh, f->h + sh, 32, SDL_PIXELFORMAT_RGBA32);
+        SDL_FillRect(img, NULL, 0);
+        SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_BLEND);
+        SDL_SetSurfaceBlendMode(f, SDL_BLENDMODE_BLEND);
+        SDL_Rect d = {sh, sh, s->w, s->h};
+        SDL_BlitSurface(s, NULL, img, &d); // shadow, as the 2D text
+        d = {0, 0, f->w, f->h};
+        SDL_BlitSurface(f, NULL, img, &d);
+    }
+    if ( f ) SDL_FreeSurface(f);
+    if ( s ) SDL_FreeSurface(s);
+    cache[key] = {img, now};
+    if ( img )
+        HudName(img, "'" + str + "'");
+    return img;
 }
 
 void GFXEngine::AddScreenText(const std::string &string, int p1, int p2, int p3, int p4, int flag)
@@ -395,6 +669,14 @@ int GFXEngine::LoadFontByDescr(const std::string &fontname)
         TTF_CloseFont(_font.ttfFont);
         _font.ttfFont = NULL;
     }
+
+    if ( _font.hiFont )
+    {
+        TTF_CloseFont(_font.hiFont);
+        _font.hiFont = NULL;
+    }
+    _font.hiHeight = 0;
+    _font.face = facename;
 
     _font.height = height;
     _font.ttfFont = System::LoadFont(facename, height);
@@ -531,6 +813,16 @@ void GFXEngine::ApplyResolution()
         int half = (_resolution.x + _resolution.y) / 2;
         _corrW = (float)half * 1.1429 / (float)_resolution.x;
         _corrH = (float)half * 0.85715 / (float)_resolution.y;
+
+        // COOP: wider than 16:9 (ultrawide) - the original formula trades
+        // vertical view for very little horizontal. Keep the 16:9 vertical
+        // view and let the horizontal one grow with the screen width.
+        float aspect = (float)_resolution.x / (float)_resolution.y;
+        if ( aspect > 16.0 / 9.0 + 0.01 && System::IniConf::GfxWideFov.Get<bool>() )
+        {
+            _corrH = (16.0 / 9.0 + 1.0) * 0.5 * 0.85715; // same as 16:9
+            _corrW = _corrH / (0.75 * aspect);           // same pixel shape as 16:9
+        }
         _corrIW = 1.0 / _corrW;
         _corrIH = 1.0 / _corrH;
     }
@@ -554,7 +846,7 @@ size_t GFXEngine::raster_func198(const Common::FLine &arg)
     int x1 = (arg.x1 + 1.0) * tX;
     int x2 = (arg.x2 + 1.0) * tX;
 
-    DrawLine(Screen(),
+    UiLine(
                       Common::Line(x1, y1, x2, y2),
                       _field_4.r,
                       _field_4.g,
@@ -565,7 +857,7 @@ size_t GFXEngine::raster_func198(const Common::FLine &arg)
 
 size_t GFXEngine::raster_func199(const Common::Line &arg)
 {
-    DrawLine(Screen(),
+    UiLine(
                       Common::Line(_field_54c + arg.x1, _field_550 + arg.y1,
                                    _field_54c + arg.x2, _field_550 + arg.y2),
                       _field_4.r,
@@ -583,7 +875,7 @@ void GFXEngine::sub_420EDC(Common::Line line, uint8_t r, uint8_t g, uint8_t b)
 
         if ( _inverseClip.IsEmpty() || !tmp2.ClipBy(_inverseClip) )
         {
-            DrawLine(Screen(), line, r, g, b);
+            UiLine( line, r, g, b);
         }
         else
         {
@@ -591,17 +883,17 @@ void GFXEngine::sub_420EDC(Common::Line line, uint8_t r, uint8_t g, uint8_t b)
             {
                 if ( tmp2.P1() != line.P1() )
                 {
-                    DrawLine(Screen(), Common::Line(line.P1(), tmp2.P1()), r, g, b);
-                    DrawLine(Screen(), Common::Line(tmp2.P2(), line.P2()), r, g, b);
+                    UiLine( Common::Line(line.P1(), tmp2.P1()), r, g, b);
+                    UiLine( Common::Line(tmp2.P2(), line.P2()), r, g, b);
                 }
                 else
                 {
-                    DrawLine(Screen(), Common::Line(tmp2.P2(), line.P2()), r, g, b);
+                    UiLine( Common::Line(tmp2.P2(), line.P2()), r, g, b);
                 }
             }
             else
             {
-                DrawLine(Screen(), Common::Line(line.P1(), tmp2.P1()), r, g, b);
+                UiLine( Common::Line(line.P1(), tmp2.P1()), r, g, b);
             }
         }
     }
@@ -653,6 +945,7 @@ size_t GFXEngine::raster_func202(rstr_arg204 *arg)
     SDL_Rect src = r1;
     SDL_Rect dst = r2;
     
+    MarkScreenRect(dst);
     SDL_BlitScaled(arg->pbitm->swTex, &src, Screen(), &dst);
     
     return 1;
@@ -698,8 +991,24 @@ size_t GFXEngine::raster_func204(rstr_arg204 *arg)
             r2.bottom = _clip.bottom;
         }
     
+        // COOP (Remastered): in the shell (briefing maps) the picture goes on the GPU at native resolution
+        // under the 2D surface (what is drawn on top later stays on top)
+        if ( HdText && HasHudLayer() && arg->pbitm->swTex )
+        {
+            SDL_Surface *sw = arg->pbitm->swTex;
+            if ( r1.left <= 0 && r1.top <= 0 && r1.right >= sw->w && r1.bottom >= sw->h &&
+                 r2.left <= 0 && r2.top <= 0 && r2.right >= _resolution.x && r2.bottom >= _resolution.y )
+            {
+                SetShellBkg(sw); // whole screen: like the menu background (bands filled)
+                return 1;
+            }
+            if ( ShellUnder(sw, r1, r2) )
+                return 1;
+        }
+
         SDL_Rect src = r1;
         SDL_Rect dst = r2;
+        MarkScreenRect(dst);
         SDL_BlitScaled(arg->pbitm->swTex, &src, Screen(), &dst);
     }
 
@@ -787,29 +1096,31 @@ void GFXEngine::SetRenderStates(int setAll)
         }
         
         if ((forceSetShader || (newStates->Fog != _lastStates.Fog) ||
+            (newStates->FogClip != _lastStates.FogClip) ||
             (newStates->FogLength != _lastStates.FogLength) ||
             (newStates->FogStart != _lastStates.FogStart)) )
         {
             if (newStates->Fog)
             {
-                _vboStatesBlock.Fog = 1.0;
+                _vboStatesBlock.Fog = newStates->FogClip > 0.0 ? newStates->FogClip : 1.0;
                 _vboStatesBlock.FogStart = newStates->FogStart;
                 _vboStatesBlock.FogLength = newStates->FogLength;
             }
             else
             {
-                _vboStatesBlock.Fog = 0.0;
+                _vboStatesBlock.Fog = -newStates->FogClip;
             }
             _vboStatesChanged = true;
         }
         
         if ((forceSetShader || (newStates->AFog != _lastStates.AFog) ||
+            (newStates->FogClip != _lastStates.FogClip) ||
             (newStates->AFogLength != _lastStates.AFogLength) ||
             (newStates->AFogStart != _lastStates.AFogStart)) )
         {
             if (newStates->AFog)
             {
-                _vboStatesBlock.AFog = 1.0;
+                _vboStatesBlock.AFog = newStates->FogClip > 0.0 ? 2.0 : 1.0;
                 _vboStatesBlock.AFogStart = newStates->AFogStart;
                 _vboStatesBlock.AFogLength = newStates->AFogLength;
             }
@@ -932,15 +1243,16 @@ void GFXEngine::SetRenderStates(int setAll)
     {
         if (newStates->Tex)
         {
+            bool mip = s_mipTex.count(newStates->Tex) != 0;
             if (newStates->LinearFilter)
             {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
             }
             else
             {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
             }
         }
     }
@@ -1277,6 +1589,21 @@ void GFXEngine::RenderingMesh(TRenderNode *nod)
         _states.AFogLength = System::IniConf::GfxSkyLength.Get<int>();
     }
     
+    // COOP: with more view than the original the see-through things (the wall at the edge of the map, over the
+    // sky) fade too: they have no fog and ended in a straight cut where the sectors drawn end
+    _states.FogClip = (FogEnd > 0.0 && !(flags & RFLAGS_SKY)) ? FogClip : 0.0;
+    if (FogEnd > 0.0 && (flags & RFLAGS_LUMTRACY) && !(flags & (RFLAGS_SKY | RFLAGS_FALLOFF)))
+    {
+        // added light fades to black, blended one fades its alpha (black would darken the sky)
+        _states.Fog = _states.DstBlend == GL_ONE;
+        _states.FogStart = FogClip / 3.0;
+        _states.FogLength = FogClip - _states.FogStart; // gone at the edge, not where the rest is black
+        _states.AFog = !_states.Fog;
+        _states.AFogStart = _states.FogStart;
+        _states.AFogLength = _states.FogLength;
+        _states.Shaded = true;
+    }
+
     if (flags & RFLAGS_DISABLE_ZWRITE)
         _states.Zwrite = false;
 
@@ -1345,6 +1672,12 @@ void GFXEngine::QueueRenderMesh(TRenderNode *nod)
     
     uint32_t flags = nod->Flags;
     
+    if (FogEnd > 0.0 && !(flags & RFLAGS_SKY))
+    {
+        nod->FogStart = FogEnd - FogLen;
+        nod->FogLength = FogLen;
+    }
+
     if (flags & RFLAGS_SKY)
         _renderSkyBoxList.push_back(nod);
     else if (flags & RFLAGS_ZEROTRACY)
@@ -1393,13 +1726,85 @@ void GFXEngine::Rasterize(uint32_t RasterEtapes)
     if (RasterEtapes & RASTER_LUMATR)
     {
         _renderLumaTracyList.sort(TRenderNode::CompareTransparent);
-        
+
         while(!_renderLumaTracyList.empty())
         {
             RenderNode( _renderLumaTracyList.front() );
             _renderLumaTracyList.pop_front();
         }
+
+        DrawHdFx(); // COOP (Remastered): animated explosions (hdfx.cpp), over the game's transparent meshes
     }
+}
+
+void GFXEngine::DrawHdFx()
+{
+    if ( _hdFx.empty() )
+        return;
+    static SDL_Surface *img[2] = {NULL, NULL};
+    static bool tried = false;
+    if ( !tried )
+    {
+        tried = true;
+        img[0] = HdImage("data:hdui/FX_anim_fire.png");
+        img[1] = HdImage("data:hdui/FX_anim_smoke.png");
+    }
+    if ( !img[0] || !img[1] )
+    {
+        _hdFx.clear();
+        return;
+    }
+    GLuint tex[2] = {HudTexture(img[0]), HudTexture(img[1])};
+
+    // smoke first, far to near (alpha blending), then the fire light (added: order does not matter)
+    std::sort(_hdFx.begin(), _hdFx.end(), [](const HdFxQuad &a, const HdFxQuad &b)
+    {
+        if ( a.atlas != b.atlas )
+            return a.atlas > b.atlas;
+        return a.c.z > b.c.z;
+    });
+
+    GfxStates save = _states;
+    SetModelViewMatrix( mat4x4f() ); // the corners are already in camera space
+    _states.DepthTest = true;
+    _states.Zwrite = false;
+    _states.AlphaBlend = true;
+    _states.AlphaTest = false;
+    _states.TexBlend = 2;      // MODULATE: the vertex colour tints and fades
+    _states.Shaded = true;
+    _states.Fog = false;
+    _states.Stipple = false;
+    _states.LinearFilter = true;
+    _states.Prog = _stdShaderProg;
+    glDisable(GL_CULL_FACE); // these quads wind backwards: with culling on, the effects were not drawn at all
+    int cur = -1;
+    for (const HdFxQuad &q : _hdFx)
+    {
+        if ( q.atlas != cur )
+        {
+            cur = q.atlas;
+            _states.Tex = tex[cur];
+            _states.SrcBlend = GL_SRC_ALPHA;
+            _states.DstBlend = cur == 0 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA;
+            SetRenderStates(0);
+        }
+        float u0 = (q.frame % 4) / 4.0f, v0 = (q.frame / 4) / 4.0f, du = 0.25f;
+        float cs = cosf(q.rot) * q.s, sn = sinf(q.rot) * q.s;
+        // corners: (-1,-1) (1,-1) (1,1) (-1,1) turned by rot; camera y grows downwards (v grows downwards)
+        vec3f ax(cs, sn, 0), ay(-sn, cs, 0);
+        TGLColor cl(q.r, q.g, q.b, q.a);
+        std::array<TVertex, 4> vtx = {
+            TVertex( q.c - ax - ay, tUtV(u0, v0), cl ),
+            TVertex( q.c + ax - ay, tUtV(u0 + du, v0), cl ),
+            TVertex( q.c + ax + ay, tUtV(u0 + du, v0 + du), cl ),
+            TVertex( q.c - ax + ay, tUtV(u0, v0 + du), cl )
+        };
+        DrawVtxQuad(vtx);
+    }
+    glEnable(GL_CULL_FACE);
+    _hdFx.clear();
+    _states = save;
+    SetRenderStates(0);
 }
 
 
@@ -1424,6 +1829,86 @@ int GFXEngine::raster_func208(TileMap *t)
         }
     }
     return -1;
+}
+
+// COOP4: a player's mark in its colour. Warm saturated pixels (the orange of tile 136) take the colour,
+// keeping their light; white, grey, black and blue stay
+static inline void CoopRecolorPx(uint8_t &r, uint8_t &g, uint8_t &b, const SDL_Color &c)
+{
+    const int mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+    if ( c.a == 254 && mx - mn < 60 && mx > 150 ) // the whites too (op 23 with bit 8): white -> the colour itself
+    {
+        r = c.r * mx / 255;
+        g = c.g * mx / 255;
+        b = c.b * mx / 255;
+        return;
+    }
+    if ( mx - mn < 60 || r < g || g < b )
+        return;
+    r = mn + c.r * (mx - mn) / 255;
+    g = mn + c.g * (mx - mn) / 255;
+    b = mn + c.b * (mx - mn) / 255;
+}
+
+// COOP4 (Remastered): a recoloured copy of a part of an HD picture, kept for the next frames
+static SDL_Surface *CoopRecolorCopy(SDL_Surface *img, float u0, float v0, float u1, float v1, const SDL_Color &c)
+{
+    static std::map<std::tuple<SDL_Surface *, int, int, uint32_t>, SDL_Surface *> cache;
+    SDL_Rect r = {(int)(u0 * img->w + 0.5f), (int)(v0 * img->h + 0.5f), 0, 0};
+    r.w = (int)(u1 * img->w + 0.5f) - r.x;
+    r.h = (int)(v1 * img->h + 0.5f) - r.y;
+    if ( r.w <= 0 || r.h <= 0 )
+        return NULL;
+    const auto key = std::make_tuple(img, r.x, r.y, (uint32_t)((c.r << 16) | (c.g << 8) | c.b));
+    auto it = cache.find(key);
+    if ( it != cache.end() )
+        return it->second;
+
+    SDL_Surface *out = SDL_CreateRGBSurfaceWithFormat(0, r.w, r.h, 32, SDL_PIXELFORMAT_RGBA32);
+    if ( out )
+    {
+        SDL_BlendMode bm;
+        SDL_GetSurfaceBlendMode(img, &bm);
+        SDL_SetSurfaceBlendMode(img, SDL_BLENDMODE_NONE);
+        SDL_BlitSurface(img, &r, out, NULL);
+        SDL_SetSurfaceBlendMode(img, bm);
+        SDL_LockSurface(out);
+        for (int y = 0; y < out->h; y++)
+        {
+            uint8_t *p = (uint8_t *)out->pixels + y * out->pitch;
+            for (int x = 0; x < out->w; x++, p += 4)
+                CoopRecolorPx(p[0], p[1], p[2], c); // RGBA32: bytes R G B A
+        }
+        SDL_UnlockSurface(out);
+    }
+    cache[key] = out;
+    return out;
+}
+
+// COOP4 (Classic): the same on the pixels just drawn
+static void CoopRecolorRect(SDL_Surface *s, const Common::Rect &rc, const SDL_Color &c)
+{
+    const int x0 = std::max(0, rc.left), x1 = std::min(s->w, rc.right);
+    const int y0 = std::max(0, rc.top), y1 = std::min(s->h, rc.bottom);
+    const int bpp = s->format->BytesPerPixel;
+    if ( bpp != 2 && bpp != 4 )
+        return;
+    for (int y = y0; y < y1; y++)
+    {
+        uint8_t *row = (uint8_t *)s->pixels + y * s->pitch;
+        for (int x = x0; x < x1; x++)
+        {
+            uint32_t px = bpp == 4 ? ((uint32_t *)row)[x] : ((uint16_t *)row)[x];
+            uint8_t r, g, b;
+            SDL_GetRGB(px, s->format, &r, &g, &b);
+            CoopRecolorPx(r, g, b, c);
+            px = SDL_MapRGB(s->format, r, g, b);
+            if ( bpp == 4 )
+                ((uint32_t *)row)[x] = (((uint32_t *)row)[x] & s->format->Amask) | (px & ~s->format->Amask);
+            else
+                ((uint16_t *)row)[x] = px;
+        }
+    }
 }
 
 void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *includes)
@@ -1468,7 +1953,12 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
     int x_off = 0;
     int y_off = 0;
 
-    std::stack<CmdStkEntr> Stack;
+    int tileId = -1; // COOP: for the HD tiles (Remastered)
+    bool recol = false; // COOP4: op 23, the next tile in a player's colour
+    SDL_Color recolC = {255, 255, 255, 255};
+    const bool hdTiles = Remaster() && LineSurface && ScreenSurface != BarSurface; // the top bar has its own surface
+
+    std::stack<CmdStkEntr, std::vector<CmdStkEntr>> Stack; // COOP: vector (no heap until used; a deque allocated on every call)
 
     while ( 1 )
     {
@@ -1504,7 +1994,53 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
             else
                 srcR.right = chrr.x + x_off + 1;
             
-            DrawFill(tile->img->GetSwTex(), srcR, Screen(), dstR);
+            // COOP (Remastered): a whole tile with an HD picture (DATA/HDUI/T<tileset>_<code>.png)
+            // is drawn sharp at native resolution on the line layer instead
+            // (also a part of it: clipped at a window edge)
+            if ( TileDump && tileId >= 0 )
+            {
+                uint32_t key = (tileId << 16) | (v13 << 8) | (v11 ? 0 : 1);
+                if ( !TileDump->count(key) )
+                    (*TileDump)[key] = fmt::sprintf("ts %d code %d (%c) %s w %d h %d at %d,%d width %d", tileId, v13, v13 >= 32 && v13 < 127 ? v13 : '.',
+                                                    v11 ? "tile" : "STRETCH", chrr.w, tile->h, x_out, y_out, cpy_width);
+            }
+            HdTileRef hd;
+            const bool skinTs = tileId == 0 || tileId == 3 || tileId == 4 || tileId == 6 || tileId == 8 || tileId == 9 || (tileId >= 11 && tileId <= 13) || tileId == 24 || tileId == 25;
+            // shell (HdText without HdSkin): its own HD pictures (S<tileset>_<code>.png), every tileset
+            const bool shellHd = HdText && !HdSkin;
+            const int hdSet = shellHd ? tileId + 256 : tileId;
+            const bool hdOk = hdTiles && (!skinTs || HdSkin || shellHd);
+            if ( hdOk && v11 && cpy_width > 0 && cpy_height > 0 && srcR.left >= chrr.x && srcR.right <= chrr.x + chrr.w &&
+                 srcR.top >= chrr.y && srcR.bottom <= chrr.y + chrr.h )
+                hd = HdTileAt(hdSet, v13);
+            HdTileRef hdStretch; // a stretched tile (its first column repeated): the HD picture's middle column
+            if ( hdOk && !v11 && (skinTs || tileId == 28 || shellHd) && cpy_width > 0 && cpy_height > 0 && srcR.top >= chrr.y && srcR.bottom <= chrr.y + chrr.h )
+                hdStretch = HdTileAt(hdSet, v13);
+            if ( hdStretch.img )
+            {
+                float uc = (hdStretch.u0 + hdStretch.u1) * 0.5f, dv = hdStretch.v1 - hdStretch.v0;
+                HudImagePxSub(hdStretch.img, uc - 1e-5f, hdStretch.v0 + dv * (srcR.top - chrr.y) / chrr.h,
+                              uc + 1e-5f, hdStretch.v0 + dv * (srcR.bottom - chrr.y) / chrr.h, x_out, y_out, cpy_width, cpy_height);
+            }
+            else if ( hd.img )
+            {
+                float du = hd.u1 - hd.u0, dv = hd.v1 - hd.v0;
+                SDL_Surface *rc = recol ? CoopRecolorCopy(hd.img, hd.u0, hd.v0, hd.u1, hd.v1, recolC) : NULL;
+                if ( rc )
+                    HudImagePxSub(rc, (float)(srcR.left - chrr.x) / chrr.w, (float)(srcR.top - chrr.y) / chrr.h,
+                                  (float)(srcR.right - chrr.x) / chrr.w, (float)(srcR.bottom - chrr.y) / chrr.h, x_out, y_out, cpy_width, cpy_height);
+                else
+                    HudImagePxSub(hd.img, hd.u0 + du * (srcR.left - chrr.x) / chrr.w, hd.v0 + dv * (srcR.top - chrr.y) / chrr.h,
+                                  hd.u0 + du * (srcR.right - chrr.x) / chrr.w, hd.v0 + dv * (srcR.bottom - chrr.y) / chrr.h, x_out, y_out, cpy_width, cpy_height);
+            }
+            else
+            {
+                MarkScreenRect(dstR);
+                DrawFill(tile->img->GetSwTex(), srcR, Screen(), dstR);
+                if ( recol )
+                    CoopRecolorRect(Screen(), dstR, recolC);
+            }
+            recol = false;
                     
             /*srcR.h = cpy_height;
             
@@ -1606,7 +2142,8 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
                 break;
 
             case 8: // Select tileset
-                tile = _tiles[FontUA::get_u8(*curStream, &curPos)];
+                tileId = FontUA::get_u8(*curStream, &curPos);
+                tile = _tiles[tileId];
                 break;
 
             case 9: // Include another cmdlist source
@@ -1653,7 +2190,8 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
                 break;
 
             case 16: // Full reset tileset
-                tile = _tiles[FontUA::get_u8(*curStream, &curPos)];
+                tileId = FontUA::get_u8(*curStream, &curPos);
+                tile = _tiles[tileId];
                 line_height = tile->h;
                 y_off = 0;
                 break;
@@ -1705,6 +2243,17 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
                 AddScreenText("", r, g, b, 0, 0x20);
             }
             break;
+
+            case 23: // COOP4: the next tile in a player's colour
+            {
+                const uint16_t r16 = FontUA::get_u16(*curStream, &curPos);
+                recolC.r = r16 & 0xFF;
+                recolC.a = (r16 & 0x100) ? 254 : 255; // 254: the whites too (CoopRecolorPx)
+                recolC.g = FontUA::get_u16(*curStream, &curPos);
+                recolC.b = FontUA::get_u16(*curStream, &curPos);
+                recol = true;
+            }
+            break;
             }
         }
     }
@@ -1743,6 +2292,7 @@ void GFXEngine::EndScene()
 {
     _sceneBeginned = 0;
     
+    _states.FogClip = 0.0;
     _renderSkyBoxList.clear();
     _renderSolidList.clear();
     _renderZeroTracyList.clear();
@@ -1771,6 +2321,7 @@ void GFXEngine::raster_func218(rstr_218_arg *arg)
                         (arg->rect2.right + 1.0) * _field_554,
                         (arg->rect2.bottom + 1.0) * _field_558 );
 
+    MarkScreenRows(dRect.top, dRect.bottom);
     BlitScaleMasked(arg->bitm_intern->swTex, sRect, arg->bitm_intern2->swTex, arg->flg, Screen(), dRect);
 }
 
@@ -1784,11 +2335,14 @@ void GFXEngine::raster_func221(const Common::Rect &arg)
 
 void GFXEngine::BeginFrame()
 {
-    SDL_FillRect(Screen(), NULL, SDL_MapRGBA(Screen()->format, 0, 0, 0, 0) );
-    
-    Common::Point scrSz = System::GetResolution();
-    glViewport(0, 0, scrSz.x, scrSz.y);
-    
+    ClearScreenSurface();
+
+    UpdateLineSurface();
+    ClearLineSurface();
+    HudReset();
+
+    SetOutputViewport();
+
     bool saved = _states.Zwrite;
     
     _states.Zwrite = true;
@@ -1819,6 +2373,99 @@ void GFXEngine::BeginFrame()
     _states.Prog = _stdShaderProg;
 }
 
+// COOP tests: UA_TESTPIX=<shots>: reads every frame as it is about to be shown and logs the 16 px cells that change in
+// one frame and are back as they were in the next one or two (a blink that the list of what was drawn does not show).
+// The first <shots> blinks of 12 cells or more are saved whole: env:snaps/pix<k>_a/b/c.ppm (before, during, after)
+static void TestPixWatch(int W, int H)
+{
+    static const int shots = SDL_getenv("UA_TESTPIX") ? atoi(SDL_getenv("UA_TESTPIX")) : -1;
+    if ( shots < 0 )
+        return;
+    const int CELL = 16, N = 4;
+    const int cw = W / CELL, ch = H / CELL;
+    static std::vector<uint8_t> full[N];
+    static std::vector<uint8_t> sm[N];
+    static int frame = 0, saved = 0, lw = 0, lh = 0;
+    static uint32_t lastLog = 0;
+    static int skipped = 0;
+    if ( lw != W || lh != H ) { lw = W; lh = H; frame = 0; }
+    const int cur = frame % N;
+    full[cur].resize((size_t)W * H * 4);
+    sm[cur].assign(cw * ch * 3, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, full[cur].data());
+    for (int cy = 0; cy < ch; cy++)
+        for (int cx = 0; cx < cw; cx++)
+        {
+            int c[3] = {0, 0, 0};
+            for (int y = 1; y < CELL; y += 3)
+                for (int x = 1; x < CELL; x += 3)
+                {
+                    const uint8_t *px = &full[cur][((size_t)(cy * CELL + y) * W + cx * CELL + x) * 4];
+                    c[0] += px[0]; c[1] += px[1]; c[2] += px[2];
+                }
+            for (int k = 0; k < 3; k++) sm[cur][(cy * cw + cx) * 3 + k] = c[k] / 25;
+        }
+    frame++;
+    if ( frame < N )
+        return;
+    auto diff = [&](int a, int b, int i)
+    {
+        int d = 0;
+        for (int k = 0; k < 3; k++) d = std::max(d, abs((int)sm[a][i * 3 + k] - (int)sm[b][i * 3 + k]));
+        return d;
+    };
+    // frames: A = 3 ago, B = 2 ago, C = 1 ago, D = now
+    const int A = (frame) % N, B = (frame + 1) % N, C = (frame + 2) % N, D = (frame + 3) % N;
+    int n = 0, maxd = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+    for (int cy = 0; cy < ch; cy++)
+        for (int cx = 0; cx < cw; cx++)
+        {
+            const int i = cy * cw + cx;
+            const int d = diff(A, B, i);
+            if ( d < 8 ) continue;
+            if ( !((diff(A, C, i) <= 2) || (diff(A, D, i) <= 2 && diff(A, C, i) >= 8)) ) continue;
+            n++;
+            maxd = std::max(maxd, d);
+            x0 = std::min(x0, cx * CELL); x1 = std::max(x1, (cx + 1) * CELL);
+            y0 = std::min(y0, H - (cy + 1) * CELL); y1 = std::max(y1, H - cy * CELL);
+        }
+    if ( n < 3 )
+        return;
+    const uint32_t now = SDL_GetTicks();
+    if ( n >= 12 && saved < shots && !GFXEngine::FlickerContext.empty() )
+    {
+        const int idx[3] = {A, B, C};
+        for (int k = 0; k < 3; k++)
+        {
+            FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("env:snaps/pix%d_%c.ppm", saved, 'a' + k), "wb");
+            if ( !f ) continue;
+            std::string hd = fmt::sprintf("P6\n%d %d\n255\n", W, H);
+            f->write(hd.data(), hd.size());
+            std::vector<uint8_t> row(W * 3);
+            for (int y = H - 1; y >= 0; y--)
+            {
+                for (int x = 0; x < W; x++)
+                    for (int c = 0; c < 3; c++)
+                        row[x * 3 + c] = full[idx[k]][((size_t)y * W + x) * 4 + c];
+                f->write(row.data(), row.size());
+            }
+            delete f;
+        }
+        saved++;
+        ypa_log_out("TESTPIX saved %d\n", saved - 1);
+        frame = 0;
+    }
+    if ( now - lastLog < 200 )
+    {
+        skipped++;
+        return;
+    }
+    lastLog = now;
+    ypa_log_out("TESTPIX: %d cells blinked (max %d) at %d,%d-%d,%d, %d more since the last line | %s\n", n, maxd, x0, y0, x1, y1, skipped, GFXEngine::FlickerContext.c_str());
+    skipped = 0;
+}
+
 void GFXEngine::EndFrame()
 {       
     if (_colorEffects > 1)
@@ -1836,8 +2483,102 @@ void GFXEngine::EndFrame()
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);   
         DrawFBO();
     }
-    
+
+    {
+        const Common::Point real = System::GetResolution();
+        TestPixWatch(real.x, real.y);
+    }
+    PacePresent();
     System::Flip();
+    static uint64_t lastFlip = 0;
+    uint64_t nowFlip = SDL_GetPerformanceCounter();
+    PresentGapUs = lastFlip ? (nowFlip - lastFlip) * 1000000 / SDL_GetPerformanceFrequency() : 0;
+    lastFlip = nowFlip;
+}
+
+namespace
+{
+struct FramePacer
+{
+    uint64_t next = 0;      // when the next image goes out (performance counter)
+    uint64_t start = 0;     // when this frame started (after the first wait)
+    uint64_t work[32] = {0}; // what the last frames took from start to present
+    int wi = 0;
+    bool presented = true;  // an image went out in this loop (only the first EndFrame of a loop waits)
+};
+FramePacer s_pace;
+
+uint64_t PaceFreq()
+{
+    static const uint64_t f = SDL_GetPerformanceFrequency();
+    return f;
+}
+
+void PaceWaitUntil(uint64_t t)
+{
+    uint64_t now;
+    while ( (now = SDL_GetPerformanceCounter()) < t )
+    {
+        // sleep while far (Sleep(1) can take ~2 ms even with timeBeginPeriod(1)), then just yield
+        uint64_t leftUs = (t - now) * 1000000 / PaceFreq();
+        SDL_Delay(leftUs > 3000 ? 1 : 0);
+    }
+}
+}
+
+void GFXEngine::PaceFrameStart()
+{
+    const uint64_t period = FpsPeriodUs * PaceFreq() / 1000000;
+    if ( !period )
+    {
+        s_pace.next = 0;
+        s_pace.presented = false;
+        s_pace.start = SDL_GetPerformanceCounter();
+        return;
+    }
+
+    uint64_t now = SDL_GetPerformanceCounter();
+    if ( !s_pace.presented )
+    {
+        // no image in the last loop (loading...): limit it as the old limiter did
+        if ( s_pace.next == 0 || now > s_pace.next + period )
+            s_pace.next = now;
+        PaceWaitUntil(s_pace.next);
+        s_pace.next += period;
+        now = SDL_GetPerformanceCounter();
+    }
+
+    if ( s_pace.next == 0 || now > s_pace.next + period ) // late (loading, a slow frame): out as soon as ready
+        s_pace.next = now;
+    else
+    {
+        // start so as to be ready just in time: the slowest of the last 32 frames + 0.5 ms
+        uint64_t est = 0;
+        for (uint64_t w : s_pace.work)
+            est = std::max(est, w);
+        est += PaceFreq() / 2000;
+        if ( s_pace.next > est )
+            PaceWaitUntil(s_pace.next - est);
+    }
+
+    s_pace.presented = false;
+    s_pace.start = SDL_GetPerformanceCounter();
+}
+
+void GFXEngine::PacePresent()
+{
+    if ( s_pace.presented ) // a second image in the same loop (splash screens): no wait
+        return;
+    s_pace.presented = true;
+
+    const uint64_t period = FpsPeriodUs * PaceFreq() / 1000000;
+    if ( !period || !s_pace.next )
+        return;
+
+    s_pace.work[s_pace.wi] = SDL_GetPerformanceCounter() - s_pace.start;
+    s_pace.wi = (s_pace.wi + 1) % 32;
+    PaceWaitUntil(s_pace.next);
+    s_pace.next += period;
 }
 
 void GFXEngine::SetColorEffectsPowers(const std::vector<ColorFx> &arg)
@@ -1873,7 +2614,9 @@ bool GFXEngine::AllocTexture(ResBitmap *bitm)
 {
     if (bitm->swTex && !bitm->hwTex)
     {
+        LoadTimer lt("AllocTexture", std::to_string(bitm->width) + "x" + std::to_string(bitm->height));
         glGenTextures(1, &bitm->hwTex);
+        BindTexNow(bitm->hwTex); // COOP: see ForgetBoundTex
 
         if (!bitm->hwTex)
         {
@@ -1904,15 +2647,67 @@ bool GFXEngine::AllocTexture(ResBitmap *bitm)
             
             SDL_FreeSurface(conv);
         }
+
+        if (bitm->width > 256 && bitm->height > 256 && Glext::GLGenerateMipmap)
+        {
+            int levels = 0;
+            for (int w = bitm->width; w > 256; w /= 2)
+                levels++;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels);
+            Glext::GLGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+
+            static float maxAniso = -1.0;
+            if (maxAniso < 0.0)
+            {
+                maxAniso = 0.0;
+                if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic"))
+                    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+                if (maxAniso > 8.0)
+                    maxAniso = 8.0;
+            }
+            if (maxAniso > 1.0)
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+
+            s_mipTex.insert(bitm->hwTex);
+        }
     }
 
     return true;
 }
 
+// COOP: before deleting a texture. GL unbinds a deleted texture and gives its name to the next new one,
+// but the state cache still had it as bound: the next texture created with that name was not bound and
+// its pictures (or a layer upload) went elsewhere (blinking HUD, black patches on the ground, 04-11)
+void GFXEngine::ForgetBoundTex(GLuint t)
+{
+    if ( !t )
+        return;
+    if ( _lastStates.Tex == t )
+    {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        _lastStates.Tex = 0;
+    }
+    if ( _states.Tex == t )
+        _states.Tex = 0;
+}
+
+// COOP: bind for an upload without trusting the state cache
+void GFXEngine::BindTexNow(GLuint t)
+{
+    glBindTexture(GL_TEXTURE_2D, t);
+    _lastStates.Tex = t;
+}
+
 void GFXEngine::FreeTexture(ResBitmap *bitm)
 {
     if ( bitm->hwTex )
+    {
+        s_mipTex.erase(bitm->hwTex);
+        ForgetBoundTex(bitm->hwTex);
         glDeleteTextures(1, &bitm->hwTex);
+    }
 
     bitm->hwTex = 0;
 }
@@ -2134,8 +2929,10 @@ void GFXEngine::draw2DandFlush()
     DrawScreenSurface();
     Gui::Root::Instance.HwCompose();
 
-    SDL_FillRect(Screen(), NULL, SDL_MapRGBA(Screen()->format, 0, 0, 0, 0) );
-    
+    ClearScreenSurface();
+    ClearLineSurface();
+    HudReset();
+
     if (_colorEffects)
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _fbo);
 }
@@ -2286,6 +3083,68 @@ void GFXEngine::fpsLimitter(int value)
         FpsMaxTicks = 0;
     else
         FpsMaxTicks = 1000/value;
+    FpsPeriodUs = FpsMaxTicks ? 1000000 / value : 0;
+}
+
+const std::vector<int> &GFXEngine::MaxFpsSteps()
+{
+    static const std::vector<int> steps = {0, 30, 60, 75, 90, 120, 144, 165, 240, 1000};
+    return steps;
+}
+
+bool GFXEngine::VsyncSetting() const
+{
+    if ( _vsyncSet < 0 )
+        LoadScalePcts();
+    return _vsyncSet != 0;
+}
+
+int GFXEngine::MaxFpsSetting() const
+{
+    if ( _maxFpsSet < 0 )
+        LoadScalePcts();
+    return _maxFpsSet;
+}
+
+int GFXEngine::MonitorHz() const
+{
+    SDL_Window *win = SDL_GL_GetCurrentWindow();
+    SDL_DisplayMode m;
+    int idx = win ? SDL_GetWindowDisplayIndex(win) : 0;
+    if ( SDL_GetCurrentDisplayMode(idx < 0 ? 0 : idx, &m) == 0 && m.refresh_rate > 0 )
+        return m.refresh_rate;
+    return 60;
+}
+
+void GFXEngine::ApplyFrameRate()
+{
+    bool vs = VsyncSetting();
+    int fps = MaxFpsSetting();
+    SDL_GL_SetSwapInterval(vs ? 1 : 0);
+    if ( fps == 0 )
+        fps = vs ? 0 : MonitorHz(); // Auto
+    else if ( fps >= 1000 )
+        fps = 0;
+    FpsMaxTicks = fps ? std::max(1, 1000 / fps) : 0;
+    FpsPeriodUs = fps ? 1000000 / fps : 0;
+    ypa_log_out("COOP: vsync %d, max fps %d (setting %d, monitor %d Hz)\n", vs ? 1 : 0, fps, MaxFpsSetting(), MonitorHz());
+    static bool glLogged = false; // COOP: which card and driver (04-11: the HUD blinks with VSync on the copilot's PC)
+    if ( !glLogged )
+    {
+        glLogged = true;
+        const char *vnd = (const char *)glGetString(GL_VENDOR), *rnd = (const char *)glGetString(GL_RENDERER), *ver = (const char *)glGetString(GL_VERSION);
+        ypa_log_out("COOP GL: %s | %s | %s\n", vnd ? vnd : "?", rnd ? rnd : "?", ver ? ver : "?");
+    }
+}
+
+void GFXEngine::SetFrameRate(bool vsync, int maxFps)
+{
+    if ( _uiScalePct < 0 )
+        LoadScalePcts();
+    _vsyncSet = vsync ? 1 : 0;
+    _maxFpsSet = maxFps < 0 ? 0 : maxFps;
+    SaveScalePcts();
+    ApplyFrameRate();
 }
 
 
@@ -2784,6 +3643,7 @@ void GFXEngine::Init()
 
         Glext::GLBindRenderbuffer(GL_RENDERBUFFER, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
+        _lastStates.Tex = 0; // COOP: bound outside the state cache
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
 
         if (_vbo)
@@ -2823,6 +3683,7 @@ void GFXEngine::Deinit()
         SDL_FreeSurface(ScreenSurface);
     
     ScreenSurface = NULL;
+    _screenMain = NULL;
     
     if (_stdQuadDataBuf)
         Glext::GLDeleteBuffers(1, &_stdQuadDataBuf);
@@ -2866,6 +3727,14 @@ GFXEngine::~GFXEngine()
     Deinit();
 }
 
+static std::atomic<int> s_fullRefresh(0); // frames left that clear and upload the 2D and line layers whole
+// COOP: both layers cleared and uploaded whole every frame, as upstream (~0.5 ms). Uploading only the
+// bands drawn blinked with VSync on (HUD and black patches, mostly after changing windows or opening
+// and closing the map; 04-11, checked with a build doing this): the driver with frames queued
+// 05-11: ring of 3 textures instead (UploadRing; whole every frame = ~25 MB at 3440x1440, 74-120 fps on
+// an RTX 2070 Super); UA_FULLUPLOAD=1 goes back to whole layers every frame, to compare
+static const bool s_fullUpload = SDL_getenv("UA_FULLUPLOAD") && SDL_getenv("UA_FULLUPLOAD")[0] == '1';
+
 int GFXEngine::EventsWatcher(void *, SDL_Event *event)
 {
     switch(event->type)
@@ -2877,6 +3746,17 @@ int GFXEngine::EventsWatcher(void *, SDL_Event *event)
         case SDL_WINDOWEVENT_RESIZED:
         case SDL_WINDOWEVENT_SIZE_CHANGED:
             Instance.UpdateFBOSizes();
+            s_fullRefresh = 4;
+            break;
+        // COOP: coming back to the window the driver may have lost what the textures of the 2D and line
+        // layers had; only the bands drawn are uploaded each frame, so the rest stayed wrong (blinking
+        // after changing windows, 04-11): clear and upload everything for a few frames
+        case SDL_WINDOWEVENT_FOCUS_GAINED:
+        case SDL_WINDOWEVENT_SHOWN:
+        case SDL_WINDOWEVENT_EXPOSED:
+        case SDL_WINDOWEVENT_RESTORED:
+        case SDL_WINDOWEVENT_MAXIMIZED:
+            s_fullRefresh = 4;
             break;
         default:
             break;
@@ -2889,6 +3769,47 @@ int GFXEngine::EventsWatcher(void *, SDL_Event *event)
     return 1; // This event can be passed to another event watcher
 }
 
+// Size of the Remastered cursors for this screen (48 px at 1440 lines), 0 in Classic
+int GFXEngine::HdCursorPx() const
+{
+    if ( !Remaster() || !LineSurface )
+        return 0;
+    static const int sizes[] = {32, 40, 48, 56, 64, 80, 96};
+    const float want = LineSurface->h * 48.0f / 1440.0f;
+    int best = sizes[0];
+    for (int s : sizes)
+        if ( fabs(s - want) < fabs(best - want) )
+            best = s;
+    return best;
+}
+
+SDL_Cursor *GFXEngine::HdCursor(int id, int px)
+{
+    static const struct { const char *name; int hotX, hotY; } info[11] = {
+        {"Pointer", 0, 0}, {"Cancel", 8, 8}, {"Select", 3, 3}, {"Attack", 0, 0}, {"Goto", 0, 0}, {"Disk", 8, 8},
+        {"New", 0, 0}, {"Add", 0, 0}, {"Control", 0, 0}, {"Beam", 0, 0}, {"Build", 0, 0} };
+
+    if ( px != _hdCursorPx )
+    {
+        for (SDL_Cursor *&c : _hdCursors)
+        {
+            if ( c && SDL_GetCursor() != c )
+                SDL_FreeCursor(c);
+            c = NULL;
+        }
+        _hdCursorPx = px;
+    }
+
+    if ( !_hdCursors[id] )
+    {
+        SDL_Surface *img = HdImage( fmt::sprintf("data:hdui/CUR_%s_%d.png", info[id].name, px) );
+        if ( img )
+            _hdCursors[id] = SDL_CreateColorCursor(img, info[id].hotX * px / 32, info[id].hotY * px / 32);
+        ypa_log_out("COOP cursor %s %d px: %s\n", info[id].name, px, _hdCursors[id] ? "ok" : "missing");
+    }
+    return _hdCursors[id];
+}
+
 void GFXEngine::SetCursor(int curID, int force)
 {
     int sett = 0;
@@ -2897,6 +3818,8 @@ void GFXEngine::SetCursor(int curID, int force)
         sett = 1;
     else if ( curID != CurrentCursorID )
         sett = 1;
+    else if ( curID && HdCursorPx() != _shownCursorKey ) // COOP: the style or the screen changed
+        sett = 1;
 
     if ( sett )
     {
@@ -2904,8 +3827,15 @@ void GFXEngine::SetCursor(int curID, int force)
             SDL_ShowCursor(SDL_DISABLE);
         else if ( curID <= 11 )
         {
-            if ( cursors[curID - 1] )
-                SDL_SetCursor( cursors[curID - 1] );
+            // COOP (Remastered): the new ones; if one is missing, the original
+            const int hdPx = HdCursorPx();
+            SDL_Cursor *cur = hdPx ? HdCursor(curID - 1, hdPx) : NULL;
+            if ( !cur )
+                cur = cursors[curID - 1];
+            _shownCursorKey = hdPx;
+
+            if ( cur )
+                SDL_SetCursor( cur );
 
             if (!CurrentCursorID)
                 SDL_ShowCursor(SDL_ENABLE);
@@ -2981,7 +3911,10 @@ int GFXEngine::GetGfxModeIndex(const Common::Point &res)
 
 void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
 {
-    if (GfxSelectedMode == res && GfxSelectedMode.windowed == windowed)
+    const bool shell = _shellModeNext;
+    _shellModeNext = false;
+
+    if (GfxSelectedMode == res && GfxSelectedMode.windowed == windowed && !_scaleDirty && shell == _shellModeCur)
         return;
     
     UA_PALETTE *screen_palette = GetPalette();
@@ -3026,12 +3959,47 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
         picked = windd_func0__sub0("env/vid.def");
     }
     
+    if ( SDL_getenv("UA_TESTWINDOW") ) // tests: small and in a window, for running several games at once
+    {
+        picked.w = 640;
+        picked.h = 480;
+        int tw = 0, th = 0; // UA_TESTWINDOW=<w>x<h>: another size (comparing pictures)
+        if ( sscanf(SDL_getenv("UA_TESTWINDOW"), "%dx%d", &tw, &th) == 2 && tw >= 320 && th >= 240 )
+        {
+            picked.w = tw;
+            picked.h = th;
+        }
+        picked.windowed = true;
+    }
+
     if (!picked.windowed)
         System::SetVideoMode(Common::Point(picked.w, picked.h), SDL_WINDOW_FULLSCREEN_DESKTOP, &picked.mode);
     else
         System::SetVideoMode(Common::Point(picked.w, picked.h), 0, NULL);
     
-    SetResVariables(picked);        
+    // COOP: the 3D is drawn at the window/screen size, but the interface (a
+    // software surface of _resolution, stretched over the window) is made
+    // smaller so it does not look tiny at high resolutions. gfx.uiscale: % of
+    // enlargement, 0 = automatic (the interface about 900 lines high).
+    {
+        int pct = UiScalePct();
+        float sc = (pct > 0) ? pct / 100.0f : picked.h / 900.0f;
+        // COOP: Remastered, automatic: never smaller (in pixels) than at 1080 lines (1.2), so it stays
+        // readable on small screens (15-11, laptop 1366x768); the interface not below 640x480
+        if ( pct <= 0 && Remaster() )
+            sc = std::min( std::max(sc, 1.2f), std::min(picked.w / 640.0f, picked.h / 480.0f) );
+        _scaleDirty = false;
+
+        // COOP: the shell is laid out for its own size (640x480): exactly that, even when the
+        // screen has no such mode (then the window is the desktop and the menu goes centred, sharp
+        // text and pictures on the native layer)
+        if ( shell && res )
+            SetResVariables( res );
+        else if ( sc > 1.01f )
+            SetResVariables( Common::Point( (int)(picked.w / sc) & ~1, (int)(picked.h / sc) & ~1 ) );
+        else
+            SetResVariables(picked);
+    }
     ApplyResolution();
     
     RecreateScreenSurface();
@@ -3040,6 +4008,8 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
     SetPalette(palette_copy);
     
     GfxSelectedMode = picked;
+    _shellModeCur = shell;
+    ypa_log_out("COOP RES: asked %dx%d%s, window %dx%d %s, interface %dx%d\n", res.x, res.y, shell ? " (shell)" : "", picked.w, picked.h, picked.windowed ? "windowed" : "fullscreen", _resolution.x, _resolution.y);
     
     FSMgr::FileHandle *fil = uaOpenFileAlloc("env/vid.def", "w");
     if ( fil )
@@ -3820,9 +4790,14 @@ void GFXEngine::RecreateScreenSurface()
         SDL_FreeSurface(ScreenSurface);
 
     ScreenSurface = SDL_CreateRGBSurface(0, _resolution.x, _resolution.y, _pixfmt->BitsPerPixel, _pixfmt->Rmask, _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
+    _screenMain = ScreenSurface;
+    _scrDirty.assign((ScreenSurface->h + LINE_BAND - 1) / LINE_BAND, 0);
+    _scrDirtyPrev.assign(_scrDirty.size(), 1); // the new texture is undefined: uploaded whole once
+    _scrX.Reset(_scrDirty.size(), ScreenSurface->w);
 
     if ( !screenTex )
         glGenTextures(1, &screenTex);
+        BindTexNow(screenTex); // COOP: see ForgetBoundTex
 
     _states.Tex = screenTex;
     SetRenderStates(0);
@@ -3882,37 +4857,2264 @@ void GFXEngine::DrawVtxQuad(const std::array<GFX::TVertex, 4> &vtx)
     }
 }
 
-void GFXEngine::DrawScreenSurface()
+void GFXEngine::UpdateLineSurface()
 {
+    int ox, oy, ow, oh;
+    GetOutputRect(ox, oy, ow, oh); // COOP: lines only cover the image area
+    Common::Point real(ow, oh);
+    bool want = (real.x > _resolution.x + 2 && real.y > _resolution.y + 2) || Remaster(); // COOP: smooth HUD lines
+
+    if ( !want )
+    {
+        if ( LineSurface )
+        {
+            SDL_FreeSurface(LineSurface);
+            LineSurface = NULL;
+        }
+        return;
+    }
+
+    if ( LineSurface && LineSurface->w == real.x && LineSurface->h == real.y )
+        return;
+
+    if ( LineSurface )
+        SDL_FreeSurface(LineSurface);
+
+    LineSurface = SDL_CreateRGBSurface(0, real.x, real.y, _pixfmt->BitsPerPixel, _pixfmt->Rmask, _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
+
+    if ( !lineTex )
+        glGenTextures(1, &lineTex);
+        BindTexNow(lineTex); // COOP: see ForgetBoundTex
+
     GfxStates save = _states;
-    
-    Common::Point scrSz = System::GetResolution();
-    glViewport(0, 0, scrSz.x, scrSz.y);
-    
+    _states.Tex = lineTex;
+    SetRenderStates(0);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, LineSurface->w, LineSurface->h, 0, _glPixfmt, _glPixtype, NULL);
+
+    // the new texture is undefined: every band is uploaded once (the surface starts cleared)
+    _lineDirty.assign((LineSurface->h + LINE_BAND - 1) / LINE_BAND, 0);
+    _lineDirtyPrev.assign(_lineDirty.size(), 1);
+    _lineX.Reset(_lineDirty.size(), LineSurface->w);
+
+    _states = save;
+    SetRenderStates(0);
+}
+
+void GFXEngine::ClearBands(SDL_Surface *surf, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx)
+{
+    // clear what was drawn since the last clear (only its columns); those are uploaded once more (now empty)
+    const uint32_t zero = SDL_MapRGBA(surf->format, 0, 0, 0, 0);
+    const bool haveX = bx.x0.size() == dirty.size();
+    if ( haveX ) // what was drawn last frame, for the ring textures (UploadRing)
+    {
+        for (size_t b = 0; b < dirty.size(); b++)
+        {
+            bx.hx0[bx.hpos][b] = dirty[b] ? std::max(0, bx.x0[b]) : INT_MAX;
+            bx.hx1[bx.hpos][b] = dirty[b] ? std::min(surf->w - 1, bx.x1[b]) : -1;
+        }
+        bx.hpos = (bx.hpos + 1) % RING;
+    }
+    for (size_t b = 0; b < dirty.size(); b++)
+    {
+        if ( dirty[b] )
+        {
+            int x0 = 0, x1 = surf->w - 1;
+            if ( haveX )
+            {
+                x0 = std::max(0, bx.x0[b]); x1 = std::min(surf->w - 1, bx.x1[b]);
+                if ( !prev[b] ) { bx.px0[b] = x0; bx.px1[b] = x1; }
+                else { bx.px0[b] = std::min(bx.px0[b], x0); bx.px1[b] = std::max(bx.px1[b], x1); }
+                bx.x0[b] = INT_MAX; bx.x1[b] = -1;
+            }
+            if ( x1 >= x0 )
+            {
+                SDL_Rect r = {x0, (int)b * LINE_BAND, x1 - x0 + 1, std::min((int)LINE_BAND, surf->h - (int)b * LINE_BAND)};
+                SDL_FillRect(surf, &r, zero);
+            }
+            prev[b] = 1; // kept until uploaded
+        }
+        dirty[b] = 0;
+    }
+}
+
+GLuint GFXEngine::UploadRing(SDL_Surface *surf, std::vector<uint8_t> &dirty, BandX &bx, bool linear)
+{
+    const int n = dirty.size();
+    const int bpp = surf->format->BytesPerPixel;
+    if ( bx.x0.size() != dirty.size() || surf->pitch % bpp != 0 )
+        return 0;
+    // COOP: BindTexNow below leaves the state cache believing the ring texture is in use, so the
+    // SetRenderStates of the caller would skip turning texturing back on when the last draw had no
+    // texture (HudFillRectPx; the ratings of the create list drawn last = the layer as a white quad over
+    // the screen, copilot 05-11): put back what was bound
+    struct RestoreTex
+    {
+        GFXEngine &e; GLuint t;
+        ~RestoreTex() { e.BindTexNow(t); }
+    } restoreTex{*this, _lastStates.Tex};
+    if ( bx.ringW != surf->w || bx.ringH != surf->h )
+    {
+        for (int i = 0; i < RING; i++)
+        {
+            if ( !bx.ring[i] )
+                glGenTextures(1, &bx.ring[i]);
+            BindTexNow(bx.ring[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, surf->w, surf->h, 0, _glPixfmt, _glPixtype, NULL);
+            bx.ringFull[i] = true;
+        }
+        bx.ringW = surf->w;
+        bx.ringH = surf->h;
+    }
+    bx.slot = (bx.slot + 1) % RING;
+    const GLuint t = bx.ring[bx.slot];
+    BindTexNow(t);
+    // this texture was last filled RING frames ago: since then the clears of the last RING frames and
+    // what is drawn now changed
+    auto range = [&](int b, int &x0, int &x1)
+    {
+        x0 = INT_MAX; x1 = -1;
+        if ( dirty[b] ) { x0 = std::max(0, bx.x0[b]); x1 = std::min(surf->w - 1, bx.x1[b]); }
+        for (int i = 0; i < RING; i++)
+        {
+            x0 = std::min(x0, bx.hx0[i][b]);
+            x1 = std::max(x1, bx.hx1[i][b]);
+        }
+    };
+    long long area = 0;
+    if ( !bx.ringFull[bx.slot] )
+    {
+        for (int b = 0; b < n; b++)
+        {
+            int x0, x1; range(b, x0, x1);
+            if ( x1 >= x0 ) area += (long long)(x1 - x0 + 1) * LINE_BAND;
+        }
+    }
+    if ( bx.ringFull[bx.slot] || area * 2 > (long long)surf->w * surf->h )
+    {
+        if ( surf->pitch == surf->w * bpp )
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, surf->w, surf->h, 0, _glPixfmt, _glPixtype, surf->pixels);
+        else
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, surf->w, surf->h, _glPixfmt, _glPixtype, surf->pixels);
+        bx.ringFull[bx.slot] = false;
+        return t;
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, surf->pitch / bpp);
+    for (int b = 0; b < n; b++)
+    {
+        int x0, x1; range(b, x0, x1);
+        if ( x1 < x0 ) continue;
+        int y0 = b * LINE_BAND, y1 = std::min(surf->h, y0 + (int)LINE_BAND);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x1 - x0 + 1, y1 - y0, _glPixfmt, _glPixtype,
+                        (uint8_t *)surf->pixels + y0 * surf->pitch + x0 * bpp);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    return t;
+}
+
+void GFXEngine::UploadBands(SDL_Surface *surf, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx)
+{
+    // bound texture = the surface's (SetRenderStates): per band, the columns drawn now or cleared since the
+    // last upload
+    const int n = dirty.size();
+    const int bpp = surf->format->BytesPerPixel;
+    const bool haveX = bx.x0.size() == dirty.size() && surf->pitch % bpp == 0;
+    auto range = [&](int b, int &x0, int &x1)
+    {
+        x0 = surf->w; x1 = -1;
+        if ( !haveX ) { x0 = 0; x1 = surf->w - 1; return; }
+        if ( dirty[b] ) { x0 = std::min(x0, std::max(0, bx.x0[b])); x1 = std::max(x1, std::min(surf->w - 1, bx.x1[b])); }
+        if ( prev[b] ) { x0 = std::min(x0, std::max(0, bx.px0[b])); x1 = std::max(x1, std::min(surf->w - 1, bx.px1[b])); }
+    };
+    // more than half the picture to go: all of it as new storage (glTexSubImage2D into the texture the GPU
+    // is still drawing from makes the driver wait)
+    long long area = 0;
+    for (int b = 0; b < n; b++)
+    {
+        if ( !(dirty[b] | prev[b]) ) continue;
+        int x0, x1; range(b, x0, x1);
+        if ( x1 >= x0 ) area += (long long)(x1 - x0 + 1) * LINE_BAND;
+    }
+    static const bool bandLog = SDL_getenv("UA_BANDLOG") != NULL;
+    static int bandFrame = 0;
+    if ( bandLog && surf == LineSurface && ++bandFrame == 600 )
+    {
+        std::string l;
+        for (int b = 0; b < n; b++)
+        {
+            int x0, x1; range(b, x0, x1);
+            l += fmt::sprintf(" %d:%d-%d", b, x0, x1);
+        }
+        ypa_log_out("COOP BANDS %dx%d area %lld%%:%s\n", surf->w, surf->h, area * 100 / ((long long)surf->w * surf->h), l.c_str());
+    }
+    if ( !haveX || area * 2 > (long long)surf->w * surf->h )
+    {
+        if ( surf->pitch == surf->w * bpp )
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, surf->w, surf->h, 0, _glPixfmt, _glPixtype, surf->pixels);
+        else
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, surf->w, surf->h, _glPixfmt, _glPixtype, surf->pixels);
+        std::fill(prev.begin(), prev.end(), 0);
+        return;
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, surf->pitch / bpp);
+    for (int b = 0; b < n; b++)
+    {
+        if ( !(dirty[b] | prev[b]) ) continue;
+        int x0, x1; range(b, x0, x1);
+        if ( x1 < x0 ) continue;
+        int y0 = b * LINE_BAND, y1 = std::min(surf->h, y0 + (int)LINE_BAND);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x1 - x0 + 1, y1 - y0, _glPixfmt, _glPixtype,
+                        (uint8_t *)surf->pixels + y0 * surf->pitch + x0 * bpp);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    std::fill(prev.begin(), prev.end(), 0);
+}
+
+void GFXEngine::ClearLineSurface()
+{
+    _segOps.clear();
+    // COOP: in the menus the layers go whole into one texture as up to 152 (with the ring of textures
+    // the middle of the briefing went white for ~0.4 s when starting a mission, 05-11); the ring only
+    // in the game, where the fps count
+    if ( (s_fullUpload || _shellModeCur) && LineSurface )
+    {
+        std::fill(_lineDirty.begin(), _lineDirty.end(), 1);
+        _lineX.MarkAll(LineSurface->w);
+        _lineX.RingAllFull(); // stale when the game comes back
+    }
+    if ( s_fullRefresh > 0 && LineSurface ) // see EventsWatcher (the screen surface was done just before)
+    {
+        std::fill(_lineDirty.begin(), _lineDirty.end(), 1);
+        _lineX.MarkAll(LineSurface->w);
+        _lineX.RingAllFull();
+        s_fullRefresh--;
+    }
+    if ( LineSurface )
+        ClearBands(LineSurface, _lineDirty, _lineDirtyPrev, _lineX);
+}
+
+void GFXEngine::UploadLineSurface()
+{
+    UploadBands(LineSurface, _lineDirty, _lineDirtyPrev, _lineX);
+}
+
+void GFXEngine::ClearScreenSurface()
+{
+    SDL_Surface *s = _screenMain;
+    if ( !s )
+        return;
+    if ( s_fullRefresh > 0 || s_fullUpload || _shellModeCur ) // see ClearLineSurface
+    {
+        std::fill(_scrDirty.begin(), _scrDirty.end(), 1);
+        _scrX.MarkAll(s->w);
+        if ( s_fullRefresh > 0 || _shellModeCur )
+            _scrX.RingAllFull();
+    }
+    if ( _scrDirty.empty() )
+    {
+        SDL_FillRect(s, NULL, SDL_MapRGBA(s->format, 0, 0, 0, 0));
+        return;
+    }
+
+    static const bool check = SDL_getenv("UA_SCRCHECK") != NULL;
+    if ( check && s->format->BytesPerPixel == 4 )
+    {
+        // test mode: something drew without MarkScreenRows -> it would not be seen
+        static int reported = 0;
+        for (size_t b = 0; b < _scrDirty.size() && reported < 50; b++)
+        {
+            if ( _scrDirty[b] )
+                continue;
+            int y1 = std::min(s->h, (int)(b + 1) * LINE_BAND);
+            for (int y = b * LINE_BAND; y < y1; y++)
+            {
+                const uint32_t *row = (const uint32_t *)((const uint8_t *)s->pixels + y * s->pitch);
+                int x = 0;
+                while ( x < s->w && !row[x] ) x++;
+                if ( x < s->w )
+                {
+                    ypa_log_out("SCRCHECK unmarked pixel at %d,%d (band %d)\n", x, y, (int)b);
+                    reported++;
+                    _scrDirty[b] = 1; // cleared anyway
+                    _scrX.Mark(b, 0, s->w - 1);
+                    break;
+                }
+            }
+        }
+    }
+
+    ClearBands(s, _scrDirty, _scrDirtyPrev, _scrX);
+}
+
+void GFXEngine::UiLine(const Common::Line &line, uint8_t r, uint8_t g, uint8_t b)
+{
+    if ( !LineSurface )
+    {
+        MarkScreenRows(std::min(line.y1, line.y2), std::max(line.y1, line.y2));
+        DrawLine(Screen(), line, r, g, b);
+        return;
+    }
+
+    // interface coordinates -> native ones (pixel centres)
+    float sx = (float)LineSurface->w / _resolution.x;
+    float sy = (float)LineSurface->h / _resolution.y;
+
+    Common::Line n( (int)((line.x1 + 0.5) * sx), (int)((line.y1 + 0.5) * sy),
+                    (int)((line.x2 + 0.5) * sx), (int)((line.y2 + 0.5) * sy) );
+
+    if ( n.ClipBy( Common::Rect(0, 0, LineSurface->w - 1, LineSurface->h - 1) ) )
+    {
+        MarkLineRows(std::min(n.y1, n.y2), std::max(n.y1, n.y2), std::min(n.x1, n.x2), std::max(n.x1, n.x2));
+        DrawLine(LineSurface, n, r, g, b);
+    }
+}
+
+namespace
+{
+// COOP: the window skin with the colour of the faction: the same picture with another hue and saturation,
+// as mock-up 5 does it (11a-d). Only the blue of the skin changes.
+SDL_Surface *HdFactionCopy(SDL_Surface *src, int faction)
+{
+    static const float hue[4] = {213.0f, 44.0f, 2.0f, 210.0f};
+    static const float sat[4] = {1.0f, 1.0f, 1.0f, 0.12f};
+    SDL_Surface *d = src ? SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
+    if ( !d )
+        return src;
+    SDL_LockSurface(d);
+    for (int y = 0; y < d->h; y++)
+    {
+        uint8_t *p = (uint8_t *)d->pixels + y * d->pitch;
+        for (int x = 0; x < d->w; x++, p += 4)
+        {
+            const int r = p[0], g = p[1], b = p[2];
+            const int mn = std::min(r, g);
+            if ( b <= mn || b < std::max(r, g) )
+                continue;
+            const float h = 240.0f + 60.0f * (r - g) / (b - mn);
+            if ( h < 190.0f || h > 235.0f )
+                continue;
+            const float v = b / 255.0f;
+            const float s = (float)(b - mn) / b * sat[faction];
+            const float hh = hue[faction] / 60.0f;
+            const int i = (int)hh;
+            const float f = hh - i;
+            const float P = v * (1.0f - s), Q = v * (1.0f - s * f), T = v * (1.0f - s * (1.0f - f));
+            float R = v, G = T, B = P;
+            if ( i == 3 ) { R = P; G = Q; B = v; }
+            p[0] = (uint8_t)(R * 255.0f + 0.5f);
+            p[1] = (uint8_t)(G * 255.0f + 0.5f);
+            p[2] = (uint8_t)(B * 255.0f + 0.5f);
+        }
+    }
+    SDL_UnlockSurface(d);
+    return d;
+}
+
+// The game interface that takes the colour of the faction (T28: only the frame of the Squadron Manager)
+bool HdFactionTile(int tileset, int code)
+{
+    switch ( tileset )
+    {
+    case 0: case 3: case 4: case 6: case 8: case 9: case 10: case 11: case 12: case 13:
+    case 21: case 22: case 23: case 24: case 25:
+        return true;
+    case 28:
+        return code == '&' || code == '/' || code == '=';
+    default:
+        return false;
+    }
+}
+}
+
+SDL_Surface *GFXEngine::HdTile(int tileset, int code, int faction)
+{
+    if ( tileset < 0 || tileset > 511 || code < 0 || code > 255 || faction < 0 || faction > 3 )
+        return NULL;
+    // called for every tile drawn: cache by number (no string per tile)
+    static std::vector<int8_t> known(4 * 512 * 256, -1);
+    static std::vector<SDL_Surface *> img(4 * 512 * 256, NULL);
+    int k = (faction * 512 + tileset) * 256 + code;
+    if ( known[k] < 0 )
+    {
+        if ( faction )
+            img[k] = HdFactionCopy(HdTile(tileset, code), faction);
+        else
+            img[k] = tileset < 256 ? HdImage( fmt::sprintf("data:hdui/T%d_%d.png", tileset, code) )
+                                   : HdImage( fmt::sprintf("data:hdui/S%d_%d.png", tileset - 256, code) );
+        known[k] = 1;
+    }
+    return img[k];
+}
+
+GFXEngine::HdTileRef GFXEngine::HdTileAt(int tileset, int code)
+{
+    HdTileRef ref;
+    if ( tileset < 0 || tileset > 511 || code < 0 || code > 255 )
+        return ref;
+
+    struct Atlas { bool built = false; SDL_Surface *img = NULL; float uv[256][4]; bool has[256]; };
+    // one atlas per faction for the tilesets that change colour (see HdFactionTile)
+    const int faction = (HdSkin && tileset < 256 && HudFaction >= 1 && HudFaction <= 3 && (HdFactionTile(tileset, 0) || tileset == 28)) ? HudFaction : 0;
+    static std::vector<Atlas> atlases(4 * 512);
+    Atlas &a = atlases[faction * 512 + tileset];
+    if ( !a.built )
+    {
+        LoadTimer lt("HdTileAt atlas", std::to_string(tileset));
+        a.built = true;
+        SDL_Surface *one[256];
+        int cw = 0, ch = 0, n = 0;
+        for (int i = 0; i < 256; i++)
+        {
+            one[i] = HdTile(tileset, i, HdFactionTile(tileset, i) ? faction : 0);
+            a.has[i] = one[i] != NULL;
+            if ( one[i] )
+            {
+                cw = std::max(cw, one[i]->w);
+                ch = std::max(ch, one[i]->h);
+                n++;
+            }
+        }
+        if ( n )
+        {
+            const int P = 4; // padding, edges repeated (no bleeding with filtering)
+            int cols = std::min(n, std::max(1, 4096 / (cw + 2 * P)));
+            int rows = (n + cols - 1) / cols;
+            int W = cols * (cw + 2 * P), H = rows * (ch + 2 * P);
+            a.img = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_RGBA32);
+            SDL_FillRect(a.img, NULL, 0);
+            SDL_LockSurface(a.img);
+            int k = 0;
+            for (int i = 0; i < 256; i++)
+            {
+                SDL_Surface *s = one[i];
+                if ( !s )
+                    continue;
+                int ox = (k % cols) * (cw + 2 * P) + P, oy = (k / cols) * (ch + 2 * P) + P;
+                k++;
+                SDL_LockSurface(s);
+                for (int y = -P; y < s->h + P; y++)
+                {
+                    int sy = std::min(std::max(y, 0), s->h - 1);
+                    uint32_t *dst = (uint32_t *)((uint8_t *)a.img->pixels + (oy + y) * a.img->pitch);
+                    const uint32_t *src = (const uint32_t *)((const uint8_t *)s->pixels + sy * s->pitch);
+                    for (int x = -P; x < s->w + P; x++)
+                        dst[ox + x] = src[std::min(std::max(x, 0), s->w - 1)];
+                }
+                SDL_UnlockSurface(s);
+                a.uv[i][0] = (float)ox / W;
+                a.uv[i][1] = (float)oy / H;
+                a.uv[i][2] = (float)(ox + s->w) / W;
+                a.uv[i][3] = (float)(oy + s->h) / H;
+            }
+            SDL_UnlockSurface(a.img);
+        }
+    }
+    if ( a.img && a.has[code] )
+    {
+        ref.img = a.img;
+        ref.u0 = a.uv[code][0];
+        ref.v0 = a.uv[code][1];
+        ref.u1 = a.uv[code][2];
+        ref.v1 = a.uv[code][3];
+    }
+    return ref;
+}
+
+namespace
+{
+std::string HdLower(std::string s)
+{
+    for (char &c : s)
+        if ( c >= 'A' && c <= 'Z' )
+            c += 'a' - 'A';
+    return s;
+}
+
+// COOP: data:hdui has ~2900 files and the virtual file system finds a name by walking the whole
+// folder (~65 us each): its names are read once, so asking for a picture that is not there (most of
+// the 256 tiles of each font) costs nothing. Empty if the folder could not be read (then: ask the FS)
+std::vector<std::string> s_hdDiskNames; // as on disk (HdNames fills it)
+
+// COOP (08-11): the ~3200 pictures come in one file, data:hdui.pak (made by our packing script):
+// "UAPK", u32 version 1, u32 count; per file u16 name length, name, u32 offset, u32 size; the data.
+// Without it, the folder data:hdui as before.
+const char *HD_PAK = "data:hdui.pak";
+std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> s_hdPak; // lower-case name -> offset, size
+
+bool HdPakRead(std::unordered_set<std::string> &names)
+{
+    FSMgr::FileHandle *f = uaOpenFileAlloc(HD_PAK, "rb");
+    if ( !f )
+        return false;
+    auto rd = [f](void *p, size_t n) { return f->read(p, n) == n; };
+    char magic[4];
+    uint32_t ver = 0, count = 0;
+    bool ok = rd(magic, 4) && !memcmp(magic, "UAPK", 4) && rd(&ver, 4) && ver == 1 && rd(&count, 4) && count < 100000;
+    for ( uint32_t i = 0; ok && i < count; i++ )
+    {
+        uint16_t len = 0;
+        uint32_t off = 0, size = 0;
+        std::string n;
+        ok = rd(&len, 2);
+        if ( ok )
+        {
+            n.resize(len);
+            ok = (len == 0 || rd(&n[0], len)) && rd(&off, 4) && rd(&size, 4);
+        }
+        if ( ok )
+        {
+            std::string l = HdLower(n);
+            names.insert(l);
+            s_hdDiskNames.push_back(n);
+            s_hdPak[l] = {off, size};
+        }
+    }
+    delete f;
+    if ( !ok )
+    {
+        ypa_log_out("HD: %s is damaged, using the folder\n", HD_PAK);
+        names.clear();
+        s_hdDiskNames.clear();
+        s_hdPak.clear();
+    }
+    return ok;
+}
+
+// the bytes of data:hdui/<name> from the pack (false: not in it, or no pack)
+bool HdPakLoad(const std::string &name, std::vector<uint8_t> *out)
+{
+    static const std::string pre = "data:hdui/";
+    if ( s_hdPak.empty() || name.compare(0, pre.size(), pre) != 0 )
+        return false;
+    auto it = s_hdPak.find( HdLower(name.substr(pre.size())) );
+    if ( it == s_hdPak.end() )
+        return false;
+    FSMgr::FileHandle *f = uaOpenFileAlloc(HD_PAK, "rb");
+    if ( !f )
+        return false;
+    out->resize(it->second.second);
+    bool ok = f->seek(it->second.first, SEEK_SET) == 0 && (out->empty() || f->read(out->data(), out->size()) == out->size());
+    delete f;
+    return ok;
+}
+
+const std::unordered_set<std::string> &HdNames()
+{
+    static std::unordered_set<std::string> names;
+    static bool listed = false;
+    if ( !listed )
+    {
+        listed = true;
+        if ( HdPakRead(names) )
+            return names;
+        FSMgr::DirIter it = FSMgr::iDir::readDir( correctSeparatorAndExt(Common::Env.ApplyPrefix("data:hdui")) );
+        FSMgr::iNode *n = NULL;
+        while ( it.getNext(&n) )
+            if ( n && n->getType() == FSMgr::iNode::NTYPE_FILE )
+            {
+                names.insert( HdLower(n->getName()) );
+                s_hdDiskNames.push_back( n->getName() );
+            }
+    }
+    return names;
+}
+}
+
+bool GFXEngine::HdMayExist(const std::string &name)
+{
+    static const std::string pre = "data:hdui/";
+    if ( name.compare(0, pre.size(), pre) != 0 || name.find('/', pre.size()) != std::string::npos )
+        return true; // somewhere else: ask the file system
+    const std::unordered_set<std::string> &names = HdNames();
+    if ( names.empty() )
+        return true;
+    return names.count( HdLower(correctSeparatorAndExt(name.substr(pre.size()))) ) != 0;
+}
+
+void GFXEngine::PreloadHdTiles()
+{
+    // COOP: the HD atlas of each font was built the first time it was drawn (16-117 ms each, 30 of
+    // them: hitches when a window or the map opened for the first time). Now during the level load
+    if ( !Remaster() )
+        return;
+    LoadTimer lt("PreloadHdTiles", "");
+    bool has[256] = {false};
+    for (const std::string &n : HdNames())
+    {
+        int ts = -1, code = -1;
+        if ( sscanf(n.c_str(), "t%d_%d.png", &ts, &code) == 2 && ts >= 0 && ts < 256 && code >= 0 && code < 256 )
+            has[ts] = true;
+    }
+    for (int ts = 0; ts < 256; ts++)
+    {
+        if ( !has[ts] )
+            continue;
+        for (int code = 0; code < 256; code++)
+        {
+            HdTileRef ref = HdTileAt(ts, code);
+            if ( ref.img )
+            {
+                HudTexture(ref.img);
+                break;
+            }
+        }
+    }
+
+    // and the top bar's pictures (panels, icons, fills: ~90, ~1 ms each the first time); not its
+    // glyphs (~1000, at every size: only one size is used and each one costs little)
+    for (const std::string &n : s_hdDiskNames)
+    {
+        std::string l = HdLower(n);
+        if ( l.compare(0, 4, "top_") == 0 && l.compare(0, 6, "top_ch") != 0 )
+            if ( SDL_Surface *img = HdImage("data:hdui/" + n) )
+                HudTexture(img);
+    }
+}
+
+SDL_Surface *GFXEngine::HdTopChar(int N, uint8_t c)
+{
+    // COOP: the top bar's glyphs are asked for every frame: cached by number (no string per glyph).
+    // N = 0 -> TOP_ch_<c>.png, 8..64 -> TOP_ch<N>_<c>.png
+    if ( N < 0 || N > 64 )
+        return NULL;
+    static std::vector<int8_t> known(65 * 256, 0);
+    static std::vector<SDL_Surface *> img(65 * 256, NULL);
+    int k = N * 256 + c;
+    if ( !known[k] )
+    {
+        img[k] = HdImage( N ? fmt::sprintf("data:hdui/TOP_ch%d_%d.png", N, (int)c) : fmt::sprintf("data:hdui/TOP_ch_%d.png", (int)c) );
+        known[k] = 1;
+    }
+    return img[k];
+}
+
+SDL_Surface *GFXEngine::HdImage(const std::string &name)
+{
+    static std::unordered_map<std::string, SDL_Surface *> cache; // COOP: asked for many times per frame
+    auto it = cache.find(name);
+    if ( it != cache.end() )
+        return it->second;
+
+    LoadTimer lt("HdImage", name);
+    SDL_Surface *res = NULL;
+    if ( !HdMayExist(name) )
+    {
+        cache[name] = NULL;
+        return NULL;
+    }
+    std::vector<uint8_t> pak;
+    if ( HdPakLoad(name, &pak) )
+    {
+        SDL_Surface *img = pak.empty() ? NULL : IMG_Load_RW(SDL_RWFromConstMem(pak.data(), pak.size()), 1);
+        if ( img )
+        {
+            res = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
+            SDL_FreeSurface(img);
+        }
+    }
+    else if ( uaFileExist(name) )
+    {
+        FSMgr::FileHandle *fil = uaOpenFileAlloc(name, "rb");
+        if ( fil )
+        {
+            std::vector<uint8_t> buf;
+            uint8_t tmp[65536];
+            size_t n;
+            while ( (n = fil->read(tmp, sizeof(tmp))) > 0 )
+                buf.insert(buf.end(), tmp, tmp + n);
+            delete fil;
+            SDL_Surface *img = buf.empty() ? NULL : IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
+            if ( img )
+            {
+                res = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
+                SDL_FreeSurface(img);
+            }
+        }
+    }
+    cache[name] = res;
+    if ( res )
+        HudName(res, name.substr(name.rfind('/') + 1));
+    return res;
+}
+
+void GFXEngine::HudBounds(int &bx0, int &by0, int &bx1, int &by1) const
+{
+    if ( !_hudClipOn )
+        return;
+    bx0 = std::max(bx0, (int)ceilf(_hudClip[0]));
+    by0 = std::max(by0, (int)ceilf(_hudClip[1]));
+    bx1 = std::min(bx1, (int)floorf(_hudClip[2]) - 1);
+    by1 = std::min(by1, (int)floorf(_hudClip[3]) - 1);
+}
+
+void GFXEngine::SetHudClip(float x0, float y0, float x1, float y1)
+{
+    if ( !LineSurface )
+        return;
+    float sx = (float)LineSurface->w / _resolution.x, sy = (float)LineSurface->h / _resolution.y;
+    _hudClip[0] = x0 * sx;
+    _hudClip[1] = y0 * sy;
+    _hudClip[2] = x1 * sx;
+    _hudClip[3] = y1 * sy;
+    _hudClipOn = true;
+}
+
+void GFXEngine::SetHudClipFromRaster()
+{
+    SetHudClip(_clip.left, _clip.top, _clip.right + 1, _clip.bottom + 1);
+}
+
+void GFXEngine::HudClearRect(float x, float y, float w, float h)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s || w <= 0 || h <= 0 )
+        return;
+    float sx = (float)s->w / _resolution.x, sy = (float)s->h / _resolution.y;
+    SDL_Rect r;
+    r.x = (int)floorf(x * sx);
+    r.y = (int)floorf(y * sy);
+    r.w = (int)ceilf((x + w) * sx) - r.x;
+    r.h = (int)ceilf((y + h) * sy) - r.y;
+    if ( !_segOps.empty() ) // the GPU lines drawn before go too
+    {
+        SegOp c = {};
+        c.clear = true;
+        c.x1 = r.x; c.y1 = r.y; c.x2 = r.x + r.w; c.y2 = r.y + r.h;
+        _segOps.push_back(c);
+    }
+    // the layer starts every frame empty: only what was drawn this frame under the window is cleared
+    // (it marked and cleared whole windows, the bottom bar = the whole width, every frame)
+    const uint32_t zero = SDL_MapRGBA(s->format, 0, 0, 0, 0);
+    if ( _lineX.x0.size() == _lineDirty.size() )
+    {
+        int b0 = std::max(0, r.y / (int)LINE_BAND), b1 = std::min((int)_lineDirty.size() - 1, (r.y + r.h - 1) / (int)LINE_BAND);
+        for (int b = b0; b <= b1; b++)
+        {
+            if ( !_lineDirty[b] )
+                continue;
+            int x0 = std::max(r.x, _lineX.x0[b]), x1 = std::min(r.x + r.w - 1, _lineX.x1[b]);
+            int y0 = std::max(r.y, b * (int)LINE_BAND), y1 = std::min(r.y + r.h, (b + 1) * (int)LINE_BAND);
+            if ( x1 < x0 || y1 <= y0 )
+                continue;
+            SDL_Rect c = {x0, y0, x1 - x0 + 1, y1 - y0};
+            SDL_FillRect(s, &c, zero);
+        }
+    }
+    else
+    {
+        MarkLineRows(r.y, r.y + r.h - 1, r.x, r.x + r.w - 1);
+        SDL_FillRect(s, &r, zero);
+    }
+    _hudLevel++;
+    _hudCuts.push_back({_hudLevel, (float)r.x, (float)r.y, (float)(r.x + r.w), (float)(r.y + r.h)});
+}
+
+void GFXEngine::HudFillRectPx(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    if ( !LineSurface || w <= 0 || h <= 0 || !a )
+        return;
+    float sx = (float)LineSurface->w / _resolution.x, sy = (float)LineSurface->h / _resolution.y;
+    HudQueue(0, 0, 0, 1, 1, x * sx, y * sy, (x + w) * sx, (y + h) * sy, r, g, b, a);
+}
+
+static std::map<SDL_Surface *, GLuint> s_hudTexs;
+
+// COOP: HUD blink detector (24-11: the Remastered HUD blinks at times, not known when). In the game, whatever
+// the HUD drew for a while, is missing for a moment and comes back on its own goes to the log (COOP FLICKER), with
+// what it was, where, and what was going on. What blinks on purpose is missing 200 ms or more: not logged.
+// It sees what is sent to draw (pictures and texts queued; not lines nor the 2D layers), not what the driver
+// does with it (UA_TESTPIX sees that). Only logs; UA_TESTFLICKER=<n> drops something on purpose every n frames, to test it.
+std::string GFXEngine::FlickerContext;
+
+namespace
+{
+std::unordered_map<SDL_Surface *, std::string> s_hudNames; // pictures and texts, to name them in the log
+std::unordered_map<GLuint, std::string> s_hudTexNames;
+
+struct HudWatch
+{
+    static const int GAP_MS = 120;    // missing longer than this = on purpose (or a slow frame)
+    static const int STABLE_MS = 250; // must have been there this long before
+    // fixed table (~3000 pieces per frame): a piece not seen for GAP_MS leaves its place to another
+    static const uint32_t SIZE = 1 << 15, PROBE = 8;
+    struct Rec { uint64_t key = 0; uint32_t first = 0, last = 0; int lastFrame = 0; };
+    std::vector<Rec> recs;
+    int frame = 0;
+    uint32_t now = 0, lastLog = 0;
+    int logged = 0, skipped = 0;
+    bool on = false;
+    // COOP 25-11: not a blink: what only moved (an icon of the map one pixel away, the map scrolled one sector) or
+    // changed in its place (a figure, a bar): something new of about its size appeared right there while it was
+    // missing. Where each new piece appeared, by cells and three sizes. And the tooltips while a mouse button is down.
+    static const int CELL = 16, GRIDW = 256, GRIDH = 128;
+    struct New { int frame = 0; uint16_t cx = 0, cy = 0, w = 0, h = 0; };
+    std::vector<New> grid;
+    std::vector<std::pair<int, New>> fresh; // of this frame, into the grid at its end
+    int mouseFrame = 0, moved = 0;
+    // what came back in this frame
+    int n = 0, gapMs = 0, gapFrames = 0;
+    float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    std::string names;
+
+    void Reset()
+    {
+        recs.assign(SIZE, Rec());
+        grid.assign(3 * GRIDW * GRIDH, New());
+        fresh.clear();
+        moved = 0;
+        logged = skipped = 0; // COOP 27-11: the 200 lines are per level (it resets on leaving the menus), not per run
+    }
+
+    static int CellOf(int x, int y, float w, float h)
+    {
+        const float big = std::max(w, h);
+        const int layer = big < 24 ? 0 : (big < 96 ? 1 : 2);
+        return (layer * GRIDH + (y & (GRIDH - 1))) * GRIDW + (x & (GRIDW - 1));
+    }
+
+    static New NewOf(float x0, float y0, float x1, float y1, int frame)
+    {
+        New k;
+        k.frame = frame;
+        k.cx = (uint16_t)std::max(0.0f, (x0 + x1) / 2);
+        k.cy = (uint16_t)std::max(0.0f, (y0 + y1) / 2);
+        k.w = (uint16_t)std::max(1.0f, x1 - x0 + 0.5f);
+        k.h = (uint16_t)std::max(1.0f, y1 - y0 + 0.5f);
+        return k;
+    }
+
+    void Fresh(const New &k)
+    {
+        fresh.emplace_back(CellOf(k.cx / CELL, k.cy / CELL, k.w, k.h), k);
+    }
+
+    // Something new took the place of this one after that frame?
+    bool Replaced(const New &k, int lastFrame) const
+    {
+        // the size may put it in the next layer (a figure 23 px high for one of 25)
+        for (int layer = 0; layer < 3; layer++)
+        {
+            const float lw = layer == 0 ? 1 : (layer == 1 ? 24 : 96);
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    const New &o = grid[CellOf(k.cx / CELL + dx, k.cy / CELL + dy, lw, lw)];
+                    if ( o.frame <= lastFrame )
+                        continue;
+                    if ( o.w > 2 * k.w || k.w > 2 * o.w || o.h > 2 * k.h || k.h > 2 * o.h )
+                        continue;
+                    const int lim = std::max(CELL, (int)std::min(k.w, k.h) / 2);
+                    if ( std::abs((int)o.cx - k.cx) <= std::max(lim, k.w / 4) && std::abs((int)o.cy - k.cy) <= lim )
+                        return true;
+                }
+        }
+        return false;
+    }
+
+    void Begin()
+    {
+        frame++;
+        now = SDL_GetTicks();
+        n = gapMs = gapFrames = 0;
+        names.clear();
+        if ( SDL_GetMouseState(NULL, NULL) )
+            mouseFrame = frame;
+    }
+
+    void Back(int ms, int frames, float x0, float y0, float x1, float y1)
+    {
+        if ( !n )
+        {
+            bx0 = x0; by0 = y0; bx1 = x1; by1 = y1;
+        }
+        else
+        {
+            bx0 = std::min(bx0, x0); by0 = std::min(by0, y0);
+            bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
+        }
+        n++;
+        gapMs = std::max(gapMs, ms);
+        gapFrames = std::max(gapFrames, frames);
+    }
+
+    void Op(GLuint tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1)
+    {
+        uint64_t k = 1469598103934665603ull;
+        auto mix = [&](uint32_t v) { k = (k ^ v) * 1099511628211ull; };
+        mix(tex);
+        mix((int)floorf(x0 + 0.5f));
+        mix((int)floorf(y0 + 0.5f));
+        mix((int)floorf(x1 + 0.5f));
+        mix((int)floorf(y1 + 0.5f));
+        if ( tex ) // which picture of the sheet
+        {
+            mix((int)floorf(u0 * 8192 + 0.5f));
+            mix((int)floorf(v0 * 8192 + 0.5f));
+            mix((int)floorf(u1 * 8192 + 0.5f));
+            mix((int)floorf(v1 * 8192 + 0.5f));
+        }
+        k ^= k >> 29;
+        if ( !k ) k = 1;
+        Rec *found = NULL, *room = NULL;
+        for (uint32_t i = 0; i < PROBE; i++)
+        {
+            Rec &e = recs[(uint32_t)(k + i) & (SIZE - 1)];
+            if ( e.key == k ) { found = &e; break; }
+            if ( !room && (!e.key || now - e.last > (uint32_t)GAP_MS) ) room = &e;
+        }
+        const New here = NewOf(x0, y0, x1, y1, frame);
+        if ( !found )
+        {
+            Fresh(here);
+            if ( room )
+            {
+                room->key = k;
+                room->first = room->last = now;
+                room->lastFrame = frame;
+            }
+            return;
+        }
+        Rec &rec = *found;
+        const int miss = frame - rec.lastFrame - 1;
+        if ( miss > 0 )
+        {
+            const int ms = now - rec.last;
+            if ( ms <= GAP_MS && rec.last - rec.first >= (uint32_t)STABLE_MS )
+            {
+                auto it = s_hudTexNames.find(tex);
+                const std::string name = !tex ? "fill" : (it != s_hudTexNames.end() ? it->second : "?");
+                if ( Replaced(here, rec.lastFrame) || (name[0] == '\'' && mouseFrame > rec.lastFrame) )
+                    moved++;
+                else
+                {
+                    Back(ms, miss, x0, y0, x1, y1);
+                    if ( n <= 4 )
+                        names += (names.empty() ? "" : ", ") + name;
+                }
+            }
+            Fresh(here);
+            rec.first = now;
+        }
+        rec.last = now;
+        rec.lastFrame = frame;
+    }
+
+    void End()
+    {
+        for (const std::pair<int, New> &f : fresh)
+            grid[f.first] = f.second;
+        fresh.clear();
+        if ( !n )
+            return;
+        if ( logged >= 200 || (logged && now - lastLog < 1000) )
+        {
+            skipped++;
+            return;
+        }
+        ypa_log_out("COOP FLICKER: %d pieces missing %d frames (%d ms) at %d,%d-%d,%d [%s], %d more since the last line, %d moved or changed | %s\n",
+                    n, gapFrames, gapMs, (int)bx0, (int)by0, (int)bx1, (int)by1, names.c_str(), skipped, moved,
+                    GFXEngine::FlickerContext.c_str());
+        logged++;
+        lastLog = now;
+        skipped = moved = 0;
+    }
+};
+HudWatch s_watch;
+}
+
+void GFXEngine::HudName(SDL_Surface *img, const std::string &name)
+{
+    s_hudNames[img] = name;
+}
+
+void GFXEngine::HudForget(SDL_Surface *img)
+{
+    s_hudNames.erase(img);
+    auto it = s_hudTexs.find(img);
+    if ( it != s_hudTexs.end() )
+    {
+        ForgetBoundTex(it->second);
+        glDeleteTextures(1, &it->second);
+        s_mipTex.erase(it->second);
+        s_hudTexNames.erase(it->second);
+        s_hudTexs.erase(it);
+    }
+}
+
+GLuint GFXEngine::HudTexture(SDL_Surface *img)
+{
+    std::map<SDL_Surface *, GLuint> &texs = s_hudTexs;
+    auto it = texs.find(img);
+    if ( it != texs.end() )
+        return it->second;
+
+    LoadTimer lt("HudTexture", std::to_string(img->w) + "x" + std::to_string(img->h));
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    BindTexNow(t); // COOP: see ForgetBoundTex
+    GfxStates save = _states;
+    _states.Tex = t;
+    SetRenderStates(0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    SDL_LockSurface(img);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, img->pitch / 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img->pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    SDL_UnlockSurface(img);
+    if ( Glext::GLGenerateMipmap )
+    {
+        Glext::GLGenerateMipmap(GL_TEXTURE_2D);
+        s_mipTex.insert(t);
+    }
+    _states = save;
+    SetRenderStates(0);
+    texs[img] = t;
+    auto nm = s_hudNames.find(img);
+    s_hudTexNames[t] = nm != s_hudNames.end() ? nm->second : fmt::sprintf("picture %dx%d", img->w, img->h);
+    return t;
+}
+
+void GFXEngine::HudQueue(GLuint tex, float u0, float v0, float u1, float v1, float X0, float Y0, float X1, float Y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    if ( _hudClipOn ) // cut by the clip, moving the picture coordinates the same
+    {
+        float du = (u1 - u0) / (X1 - X0), dv = (v1 - v0) / (Y1 - Y0);
+        if ( X0 < _hudClip[0] ) { u0 += (_hudClip[0] - X0) * du; X0 = _hudClip[0]; }
+        if ( X1 > _hudClip[2] ) { u1 -= (X1 - _hudClip[2]) * du; X1 = _hudClip[2]; }
+        if ( Y0 < _hudClip[1] ) { v0 += (_hudClip[1] - Y0) * dv; Y0 = _hudClip[1]; }
+        if ( Y1 > _hudClip[3] ) { v1 -= (Y1 - _hudClip[3]) * dv; Y1 = _hudClip[3]; }
+    }
+    if ( X1 <= X0 || Y1 <= Y0 )
+        return;
+    _hudOps.push_back({tex, u0, v0, u1, v1, X0, Y0, X1, Y1, r, g, b, a, _hudLevel});
+}
+
+void GFXEngine::HudFlush()
+{
+    // COOP: blink detector (HudWatch), only in the game
+    static const bool noWatch = SDL_getenv("UA_NOFLICKER") != NULL; // tests: to compare
+    const bool watch = LineSurface && !_shellModeCur && Remaster() && !FlickerContext.empty() && !noWatch;
+    if ( watch )
+    {
+        if ( !s_watch.on )
+            s_watch.Reset();
+        s_watch.Begin();
+        static const int testEvery = SDL_getenv("UA_TESTFLICKER") ? std::max(1, atoi(SDL_getenv("UA_TESTFLICKER"))) : 0;
+        if ( testEvery && s_watch.frame % testEvery == 0 )
+        {
+            const bool all = (s_watch.frame / testEvery) % 2;
+            ypa_log_out("TESTFLICKER: frame without %s, %d pieces\n", all ? "any piece" : "a third of the pieces", (int)_hudOps.size());
+            _hudOps.resize(all ? 0 : _hudOps.size() * 2 / 3);
+        }
+    }
+    s_watch.on = watch;
+
+    if ( _hudOps.empty() || !LineSurface )
+    {
+        if ( watch )
+            s_watch.End();
+        HudReset();
+        return;
+    }
+
+    // cut out the windows drawn later: a rectangle minus a rectangle = up to 4 rectangles
+    std::vector<HudOp> ops, next;
+    std::vector<TVertex> batch;
+    batch.reserve(_hudOps.size() * 4);
+    GLuint batchTex = 0;
+    ops.reserve(_hudOps.size());
+    for (const HudOp &o0 : _hudOps)
+    {
+        ops.clear();
+        ops.push_back(o0);
+        for (const HudCut &k : _hudCuts)
+        {
+            if ( k.level <= o0.level )
+                continue;
+            next.clear();
+            for (const HudOp &o : ops)
+            {
+                if ( o.x1 <= k.x0 || o.x0 >= k.x1 || o.y1 <= k.y0 || o.y0 >= k.y1 )
+                {
+                    next.push_back(o);
+                    continue;
+                }
+                float du = (o.u1 - o.u0) / (o.x1 - o.x0), dv = (o.v1 - o.v0) / (o.y1 - o.y0);
+                auto part = [&](float x0, float y0, float x1, float y1)
+                {
+                    if ( x1 <= x0 || y1 <= y0 )
+                        return;
+                    HudOp p = o;
+                    p.x0 = x0; p.y0 = y0; p.x1 = x1; p.y1 = y1;
+                    p.u0 = o.u0 + (x0 - o.x0) * du; p.u1 = o.u0 + (x1 - o.x0) * du;
+                    p.v0 = o.v0 + (y0 - o.y0) * dv; p.v1 = o.v0 + (y1 - o.y0) * dv;
+                    next.push_back(p);
+                };
+                part(o.x0, o.y0, o.x1, k.y0);                                           // above
+                part(o.x0, k.y1, o.x1, o.y1);                                           // below
+                part(o.x0, std::max(o.y0, k.y0), k.x0, std::min(o.y1, k.y1));           // left
+                part(k.x1, std::max(o.y0, k.y0), o.x1, std::min(o.y1, k.y1));           // right
+            }
+            ops.swap(next);
+            if ( ops.empty() )
+                break;
+        }
+
+        float W = LineSurface->w, H = LineSurface->h;
+        for (const HudOp &o : ops)
+        {
+            if ( watch )
+                s_watch.Op(o.tex, o.u0, o.v0, o.u1, o.v1, o.x0, o.y0, o.x1, o.y1);
+            if ( o.tex != batchTex && !batch.empty() )
+            {
+                HudDrawBatch(batchTex, batch);
+                batch.clear();
+            }
+            batchTex = o.tex;
+            float nx0 = o.x0 / W * 2 - 1, nx1 = o.x1 / W * 2 - 1;
+            float ny0 = 1 - o.y0 / H * 2, ny1 = 1 - o.y1 / H * 2;
+            TGLColor cl(o.r / 255.0f, o.g / 255.0f, o.b / 255.0f, o.a / 255.0f);
+            batch.push_back( GFX::TVertex( vec3f(nx0, ny0, 0.0), tUtV(o.u0, o.v0), cl ) );
+            batch.push_back( GFX::TVertex( vec3f(nx0, ny1, 0.0), tUtV(o.u0, o.v1), cl ) );
+            batch.push_back( GFX::TVertex( vec3f(nx1, ny1, 0.0), tUtV(o.u1, o.v1), cl ) );
+            batch.push_back( GFX::TVertex( vec3f(nx1, ny0, 0.0), tUtV(o.u1, o.v0), cl ) );
+        }
+    }
+    if ( !batch.empty() )
+        HudDrawBatch(batchTex, batch);
+    if ( watch )
+        s_watch.End();
+    HudReset();
+}
+
+void GFXEngine::HudDrawBatch(GLuint tex, const std::vector<TVertex> &vtx)
+{
+    size_t quads = vtx.size() / 4;
+    if ( !quads )
+        return;
+
+    GfxStates save = _states;
+    SetOutputViewport();
     SetProjectionMatrix( mat4x4f() );
     SetModelViewMatrix( mat4x4f() );
-    
     _states.DepthTest = false;
     _states.Zwrite = false;
     _states.AlphaBlend = true;
     _states.SrcBlend = GL_SRC_ALPHA;
     _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
-    _states.Tex = screenTex;
+    _states.Tex = tex;
     _states.TexBlend = 2;
     _states.Prog = _stdShaderProg;
     _states.AlphaTest = false;
     _states.Shaded = true;
     _states.LinearFilter = true;
 
+    if ( !_vbo )
+    {
+        SetRenderStates(0);
+        for (size_t q = 0; q < quads; q++)
+        {
+            std::array<TVertex, 4> one = {vtx[q * 4], vtx[q * 4 + 1], vtx[q * 4 + 2], vtx[q * 4 + 3]};
+            DrawVtxQuad(one);
+        }
+        _states = save;
+        return;
+    }
+
+    if ( !_hudVbo )
+        Glext::GLGenBuffers(1, &_hudVbo);
+    if ( !_hudIbo )
+        Glext::GLGenBuffers(1, &_hudIbo);
+
+    _states.DataBuf = _hudVbo;
+    _states.IndexBuf = _hudIbo;
+    SetRenderStates(0);
+
+    if ( quads > _hudIboQuads )
+    {
+        _hudIboQuads = std::max(quads, (size_t)1024);
+        std::vector<uint32_t> idx(_hudIboQuads * 6);
+        for (size_t q = 0; q < _hudIboQuads; q++)
+        {
+            uint32_t b = q * 4;
+            uint32_t *p = &idx[q * 6];
+            p[0] = b; p[1] = b + 1; p[2] = b + 2; p[3] = b; p[4] = b + 2; p[5] = b + 3;
+        }
+        Glext::GLBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * sizeof(uint32_t), idx.data(), GL_STATIC_DRAW);
+    }
+    Glext::GLBufferData(GL_ARRAY_BUFFER, sizeof(TVertex) * vtx.size(), vtx.data(), GL_STREAM_DRAW);
+
+    if (_lastStates.Prog.PosLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.PosLoc, 3, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, Pos));
+    if (_lastStates.Prog.ColorLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.ColorLoc, 4, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, Color));
+    if (_lastStates.Prog.UVLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.UVLoc, 2, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, TexCoord));
+
+    CommitUBOParameters();
+    glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_INT, NULL);
+    _states = save;
+}
+
+void GFXEngine::HudImagePx(SDL_Surface *img, float x, float y, float w, float h)
+{
+    HudImagePxSub(img, 0.0f, 0.0f, 1.0f, 1.0f, x, y, w, h);
+}
+
+void GFXEngine::HudImagePxTint(SDL_Surface *img, float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s || !img || w <= 0 || h <= 0 || !a )
+        return;
+    float sx = (float)s->w / _resolution.x, sy = (float)s->h / _resolution.y;
+    HudQueue(HudTexture(img), 0, 0, 1, 1, x * sx, y * sy, (x + w) * sx, (y + h) * sy, r, g, b, a);
+}
+
+void GFXEngine::HudImagePxSub(SDL_Surface *img, float u0, float v0, float u1, float v1, float x, float y, float w, float h)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s || !img || w <= 0 || h <= 0 || u1 <= u0 || v1 <= v0 )
+        return;
+    float sx = (float)s->w / _resolution.x, sy = (float)s->h / _resolution.y;
+    HudQueue(HudTexture(img), u0, v0, u1, v1, x * sx, y * sy, (x + w) * sx, (y + h) * sy, 255, 255, 255, 255);
+}
+
+float GFXEngine::HudPxScale() const
+{
+    int h = LineSurface ? LineSurface->h : _resolution.y;
+    float k = h / 900.0f;
+    return k < 0.75f ? 0.75f : k;
+}
+
+// COOP: 8-bit-per-channel pixels (the native line layer) without SDL_GetRGBA/SDL_MapRGBA per pixel:
+// the same values those return when no channel loses bits; any other format goes through SDL
+struct Px8888
+{
+    const SDL_PixelFormat *f;
+    bool fast;
+    explicit Px8888(const SDL_PixelFormat *fmt)
+    : f(fmt), fast(fmt->BytesPerPixel == 4 && fmt->Amask && !fmt->Rloss && !fmt->Gloss && !fmt->Bloss && !fmt->Aloss) {}
+    inline void Get(uint32_t p, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a) const
+    {
+        if ( !fast ) { SDL_GetRGBA(p, f, &r, &g, &b, &a); return; }
+        r = (p & f->Rmask) >> f->Rshift;
+        g = (p & f->Gmask) >> f->Gshift;
+        b = (p & f->Bmask) >> f->Bshift;
+        a = (p & f->Amask) >> f->Ashift;
+    }
+    inline uint32_t Map(uint8_t r, uint8_t g, uint8_t b, uint8_t a) const
+    {
+        if ( !fast ) return SDL_MapRGBA(f, r, g, b, a);
+        return ((uint32_t)r << f->Rshift) | ((uint32_t)g << f->Gshift) | ((uint32_t)b << f->Bshift) | (((uint32_t)a << f->Ashift) & f->Amask);
+    }
+};
+
+void GFXEngine::HudSeg(float x1, float y1, float x2, float y2, float halfW, float feather, uint8_t r, uint8_t g, uint8_t b, float a)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s || s->format->BytesPerPixel != 4 || a <= 0.0f )
+        return;
+
+    // COOP: on the GPU (DrawSegLayer); UA_SEGCPU=1 draws them on the CPU as before, to compare
+    static const bool segCpu = SDL_getenv("UA_SEGCPU") != NULL;
+    if ( !segCpu && _vbo && Glext::GLGenFramebuffers && Glext::GLFrameBufferTexture2D )
+    {
+        if ( halfW + feather * 0.5f <= 0.0f || feather <= 0.0f )
+            return;
+        SegOp o;
+        o.clear = false;
+        o.x1 = x1; o.y1 = y1; o.x2 = x2; o.y2 = y2;
+        o.halfW = halfW; o.feather = feather;
+        o.r = r / 255.0f; o.g = g / 255.0f; o.b = b / 255.0f; o.a = a > 1.0f ? 1.0f : a;
+        o.clip = _hudClipOn;
+        o.c0 = _hudClip[0]; o.c1 = _hudClip[1]; o.c2 = _hudClip[2]; o.c3 = _hudClip[3];
+        _segOps.push_back(o);
+        return;
+    }
+
+    float ext = halfW + feather;
+    int bx0 = std::max(0, (int)floorf(std::min(x1, x2) - ext));
+    int by0 = std::max(0, (int)floorf(std::min(y1, y2) - ext));
+    int bx1 = std::min(s->w - 1, (int)ceilf(std::max(x1, x2) + ext));
+    int by1 = std::min(s->h - 1, (int)ceilf(std::max(y1, y2) + ext));
+    HudBounds(bx0, by0, bx1, by1);
+    if ( bx0 > bx1 || by0 > by1 )
+        return;
+    MarkLineRows(by0, by1, bx0, bx1);
+
+    float dx = x2 - x1, dy = y2 - y1;
+    float len2 = dx * dx + dy * dy;
+
+    // COOP: the same pixels as before, cheaper: no square root where the distance alone decides
+    // (with a margin so float rounding cannot change the result), and no SDL call per pixel
+    const float lim = halfW + feather * 0.5f;
+    if ( lim <= 0.0f || feather <= 0.0f )
+        return;
+    const float outD2 = lim * lim * 1.0001f + 1e-4f;                  // beyond: coverage <= 0
+    const float in = lim - feather;
+    const float inD2 = in > 0.0f ? in * in * 0.9999f - 1e-4f : -1.0f; // inside: coverage >= 1
+    const Px8888 pf(s->format);
+
+    for (int y = by0; y <= by1; y++)
+    {
+        uint32_t *row = (uint32_t *)((uint8_t *)s->pixels + y * s->pitch);
+        float py = y + 0.5f;
+        for (int x = bx0; x <= bx1; x++)
+        {
+            float px = x + 0.5f;
+            float t = len2 > 0.0f ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0.0f;
+            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            float ex = px - (x1 + t * dx), ey = py - (y1 + t * dy);
+            float d2 = ex * ex + ey * ey;
+            if ( d2 > outD2 )
+                continue;
+            float cov;
+            if ( d2 < inD2 )
+                cov = 1.0f;
+            else
+            {
+                float d = sqrtf(d2);
+                cov = (lim - d) / feather;
+                if ( cov <= 0.0f )
+                    continue;
+                if ( cov > 1.0f )
+                    cov = 1.0f;
+            }
+
+            float sa = a * cov;
+            uint8_t dr, dg, db, da;
+            pf.Get(row[x], dr, dg, db, da);
+            float fa = da / 255.0f;
+            float oa = sa + fa * (1.0f - sa);
+            if ( oa <= 0.0f )
+                continue;
+            float k1 = sa / oa, k2 = fa * (1.0f - sa) / oa;
+            row[x] = pf.Map((uint8_t)(r * k1 + dr * k2 + 0.5f), (uint8_t)(g * k1 + dg * k2 + 0.5f),
+                            (uint8_t)(b * k1 + db * k2 + 0.5f), (uint8_t)(oa * 255.0f + 0.5f));
+        }
+    }
+}
+
+void GFXEngine::HudLineAA(const Common::FLine &l, int pass, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, uint8_t outlineA)
+{
+    // the same place as raster_func200
+    HudLinePx(HudToPx(l.x1, false), HudToPx(l.y1, true), HudToPx(l.x2, false), HudToPx(l.y2, true), pass, r, g, b, a, width, outlineA);
+}
+
+void GFXEngine::HudPolyFillPx(const float *xy, int n, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s || n < 3 || s->format->BytesPerPixel != 4 )
+        return;
+
+    float sx = (float)s->w / _resolution.x, sy = (float)s->h / _resolution.y;
+    std::vector<float> p(n * 2);
+    float minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9, area = 0;
+    for (int i = 0; i < n; i++)
+    {
+        p[i * 2] = (xy[i * 2] + 0.5f) * sx;
+        p[i * 2 + 1] = (xy[i * 2 + 1] + 0.5f) * sy;
+        minx = std::min(minx, p[i * 2]); maxx = std::max(maxx, p[i * 2]);
+        miny = std::min(miny, p[i * 2 + 1]); maxy = std::max(maxy, p[i * 2 + 1]);
+    }
+    for (int i = 0; i < n; i++)
+    {
+        int j = (i + 1) % n;
+        area += p[i * 2] * p[j * 2 + 1] - p[j * 2] * p[i * 2 + 1];
+    }
+    float sgn = area >= 0 ? 1.0f : -1.0f;
+
+    int bx0 = std::max(0, (int)floorf(minx - 1)), by0 = std::max(0, (int)floorf(miny - 1));
+    int bx1 = std::min(s->w - 1, (int)ceilf(maxx + 1)), by1 = std::min(s->h - 1, (int)ceilf(maxy + 1));
+    HudBounds(bx0, by0, bx1, by1);
+    MarkLineRows(by0, by1, bx0, bx1);
+    float fa = a / 255.0f;
+
+    // COOP: the edges once per polygon, not per pixel (the same numbers: same expressions)
+    std::vector<float> edge(n * 3);
+    for (int i = 0; i < n; i++)
+    {
+        int j = (i + 1) % n;
+        float ex = p[j * 2] - p[i * 2], ey = p[j * 2 + 1] - p[i * 2 + 1];
+        edge[i * 3] = ex;
+        edge[i * 3 + 1] = ey;
+        edge[i * 3 + 2] = sqrtf(ex * ex + ey * ey);
+    }
+    const Px8888 pf(s->format);
+
+    for (int y = by0; y <= by1; y++)
+    {
+        uint32_t *row = (uint32_t *)((uint8_t *)s->pixels + y * s->pitch);
+        for (int x = bx0; x <= bx1; x++)
+        {
+            float px = x + 0.5f, py = y + 0.5f, dmin = 1e9;
+            for (int i = 0; i < n; i++) // distance inside each edge (convex polygon)
+            {
+                float ex = edge[i * 3], ey = edge[i * 3 + 1], len = edge[i * 3 + 2];
+                if ( len <= 0.0f )
+                    continue;
+                float d = sgn * (ex * (py - p[i * 2 + 1]) - ey * (px - p[i * 2])) / len;
+                dmin = std::min(dmin, d);
+            }
+            float cov = dmin + 0.5f;
+            if ( cov <= 0.0f )
+                continue;
+            if ( cov > 1.0f )
+                cov = 1.0f;
+
+            float sa = fa * cov;
+            uint8_t dr, dg, db, da;
+            pf.Get(row[x], dr, dg, db, da);
+            float fd = da / 255.0f;
+            float oa = sa + fd * (1.0f - sa);
+            if ( oa <= 0.0f ) // transparent over transparent: 0/0 below
+                continue;
+            float k1 = sa / oa, k2 = fd * (1.0f - sa) / oa;
+            row[x] = pf.Map((uint8_t)(r * k1 + dr * k2 + 0.5f), (uint8_t)(g * k1 + dg * k2 + 0.5f),
+                            (uint8_t)(b * k1 + db * k2 + 0.5f), (uint8_t)(oa * 255.0f + 0.5f));
+        }
+    }
+}
+
+void GFXEngine::HudLinePx(float px1, float py1, float px2, float py2, int pass, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, uint8_t outlineA)
+{
+    SDL_Surface *s = LineSurface;
+    if ( !s )
+        return;
+
+    float sx = (float)s->w / _resolution.x, sy = (float)s->h / _resolution.y;
+    float x1 = (px1 + 0.5f) * sx, y1 = (py1 + 0.5f) * sy;
+    float x2 = (px2 + 0.5f) * sx, y2 = (py2 + 0.5f) * sy;
+
+    float k = HudPxScale();
+    float hw = width * k * 0.5f;
+    if ( pass == 0 )
+        HudSeg(x1, y1, x2, y2, hw + 1.1f * k, 1.6f * k, 0, 0, 0, outlineA / 255.0f);
+    else
+        HudSeg(x1, y1, x2, y2, hw, 1.0f, r, g, b, a / 255.0f);
+}
+
+void GFXEngine::DrawScreenSurface()
+{
+    if ( _shellBkg )
+        DrawShellBkg();
+    if ( !_underOps.empty() )
+        DrawUnderOps();
+
+    DrawSurfaceQuad(ScreenSurface, screenTex);
+
+    if ( BarSurface && barDrawn )
+    {
+        // the bar is BarScale() times bigger than the interface pixels
+        float h = 2.0 * BarSurface->h * BarScale() / _resolution.y;
+        DrawSurfaceQuad(BarSurface, barTex, 1.0 - h);
+        barDrawn = false;
+    }
+
+    HudFlush();
+
+    if ( LineSurface )
+        DrawSurfaceQuad(LineSurface, lineTex);
+
+    DrawSegLayer();
+}
+
+void GFXEngine::SegDrawBatch(const std::vector<TVertex> &vtx)
+{
+    // into the bound seg layer (viewport = the layer), premultiplied
+    size_t quads = vtx.size() / 4;
+    if ( !quads )
+        return;
+    GfxStates save = _states;
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = true;
+    _states.SrcBlend = GL_ONE;
+    _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+    _states.Tex = _segWhite;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = false;
+    if ( !_hudVbo )
+        Glext::GLGenBuffers(1, &_hudVbo);
+    if ( !_hudIbo )
+        Glext::GLGenBuffers(1, &_hudIbo);
+    _states.DataBuf = _hudVbo;
+    _states.IndexBuf = _hudIbo;
+    SetRenderStates(0);
+    if ( quads > _hudIboQuads )
+    {
+        _hudIboQuads = std::max(quads, (size_t)1024);
+        std::vector<uint32_t> idx(_hudIboQuads * 6);
+        for (size_t q = 0; q < _hudIboQuads; q++)
+        {
+            uint32_t b = q * 4;
+            uint32_t *p = &idx[q * 6];
+            p[0] = b; p[1] = b + 1; p[2] = b + 2; p[3] = b; p[4] = b + 2; p[5] = b + 3;
+        }
+        Glext::GLBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * sizeof(uint32_t), idx.data(), GL_STATIC_DRAW);
+    }
+    Glext::GLBufferData(GL_ARRAY_BUFFER, sizeof(TVertex) * vtx.size(), vtx.data(), GL_STREAM_DRAW);
+    if (_lastStates.Prog.PosLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.PosLoc, 3, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, Pos));
+    if (_lastStates.Prog.ColorLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.ColorLoc, 4, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, Color));
+    if (_lastStates.Prog.UVLoc != -1)
+        Glext::GLVertexAttribPointer(_lastStates.Prog.UVLoc, 2, GL_FLOAT, GL_FALSE,  sizeof(TVertex), (void *)offsetof(TVertex, TexCoord));
+    CommitUBOParameters();
+    glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_INT, NULL);
+    _states = save;
+}
+
+void GFXEngine::DrawSegLayer()
+{
+    if ( _segOps.empty() || !LineSurface )
+    {
+        _segOps.clear();
+        return;
+    }
+    const int W = LineSurface->w, H = LineSurface->h;
+    static const bool segLog = SDL_getenv("UA_SEGLOG") != NULL;
+    static int segFrame = 0;
+    if ( segLog && ++segFrame % 300 == 0 )
+    {
+        int nc = 0;
+        for (const SegOp &o : _segOps) nc += o.clear;
+        ypa_log_out("COOP SEG frame %d: %d ops (%d clears), fbo %u status %x\n", segFrame, (int)_segOps.size(), nc, _segFbo,
+                    _segFbo ? (unsigned)Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) : 0u);
+    }
+
+    if ( !_segWhite )
+    {
+        glGenTextures(1, &_segWhite);
+        BindTexNow(_segWhite);
+        const uint32_t white = 0xFFFFFFFF;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    }
+    if ( !_segFbo || _segW != W || _segH != H )
+    {
+        if ( !_segTex )
+            glGenTextures(1, &_segTex);
+        BindTexNow(_segTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        GLint prevFb = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFb);
+        if ( !_segFbo )
+            Glext::GLGenFramebuffers(1, &_segFbo);
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _segFbo);
+        Glext::GLFrameBufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _segTex, 0);
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, prevFb);
+        _segW = W;
+        _segH = H;
+    }
+
+    GLint prevFb = 0, prevVp[4];
+    GLfloat prevClear[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFb);
+    glGetIntegerv(GL_VIEWPORT, prevVp);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+    const bool prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _segFbo);
+    glViewport(0, 0, W, H);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    std::vector<TVertex> batch;
+    batch.reserve(_segOps.size() * 36);
+    bool curClip = false;
+    float cc[4] = {0, 0, 0, 0};
+    auto scissor = [&](float x0, float y0, float x1, float y1)
+    {
+        int ix0 = std::max(0, (int)ceilf(x0)), iy0 = std::max(0, (int)ceilf(y0));
+        int ix1 = std::min(W, (int)floorf(x1)), iy1 = std::min(H, (int)floorf(y1));
+        glScissor(ix0, H - std::max(iy0, iy1), std::max(0, ix1 - ix0), std::max(0, iy1 - iy0));
+    };
+    auto flush = [&]()
+    {
+        if ( batch.empty() )
+            return;
+        if ( curClip )
+        {
+            glEnable(GL_SCISSOR_TEST);
+            scissor(cc[0], cc[1], cc[2], cc[3]);
+        }
+        SegDrawBatch(batch);
+        if ( curClip )
+            glDisable(GL_SCISSOR_TEST);
+        batch.clear();
+    };
+    auto vert = [&](float x, float y, const SegOp &o, float cov)
+    {
+        float A = o.a * cov;
+        batch.push_back( GFX::TVertex( vec3f(x / W * 2 - 1, 1 - y / H * 2, 0.0), tUtV(0.5, 0.5),
+                                       TGLColor(o.r * A, o.g * A, o.b * A, A) ) );
+    };
+
+    for (const SegOp &o : _segOps)
+    {
+        if ( o.clear )
+        {
+            flush();
+            glEnable(GL_SCISSOR_TEST);
+            scissor(o.x1, o.y1, o.x2, o.y2);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+            continue;
+        }
+        if ( o.clip != curClip || (o.clip && (o.c0 != cc[0] || o.c1 != cc[1] || o.c2 != cc[2] || o.c3 != cc[3])) )
+        {
+            flush();
+            curClip = o.clip;
+            cc[0] = o.c0; cc[1] = o.c1; cc[2] = o.c2; cc[3] = o.c3;
+        }
+        // as the CPU version: coverage = (lim - d) / feather, 1 inside, 0 at lim (d = distance to the line)
+        float lim = o.halfW + o.feather * 0.5f;
+        float in = lim - o.feather;
+        float core = 1.0f;
+        if ( in < 0.0f )
+        {
+            core = lim / o.feather; // even the middle is not fully covered
+            in = 0.0f;
+        }
+        float dx = o.x2 - o.x1, dy = o.y2 - o.y1, len = sqrtf(dx * dx + dy * dy);
+        float ux = 1.0f, uy = 0.0f;
+        if ( len > 1e-4f ) { ux = dx / len; uy = dy / len; }
+        float nx = -uy, ny = ux;
+        // 4x4 grid: along (-lim, -in, len+in, len+lim) x across (-lim, -in, in, lim)
+        const float al[4] = {-lim, -in, len + in, len + lim};
+        const float ac[4] = {-lim, -in, in, lim};
+        const float ca[4] = {0.0f, core, core, 0.0f};
+        float gx[4][4], gy[4][4], gc[4][4];
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+            {
+                gx[i][j] = o.x1 + ux * al[i] + nx * ac[j];
+                gy[i][j] = o.y1 + uy * al[i] + ny * ac[j];
+                gc[i][j] = std::min(ca[i], ca[j]);
+            }
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+            {
+                // counter-clockwise on screen (back faces are culled)
+                vert(gx[i][j], gy[i][j], o, gc[i][j]);
+                vert(gx[i][j + 1], gy[i][j + 1], o, gc[i][j + 1]);
+                vert(gx[i + 1][j + 1], gy[i + 1][j + 1], o, gc[i + 1][j + 1]);
+                vert(gx[i + 1][j], gy[i + 1][j], o, gc[i + 1][j]);
+            }
+    }
+    flush();
+    _segOps.clear();
+
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, prevFb);
+    glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+    if ( prevScissor )
+        glEnable(GL_SCISSOR_TEST);
+
+    // the layer over the picture (premultiplied); the FBO has its first row at the bottom
+    GfxStates save = _states;
+    SetOutputViewport();
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = true;
+    _states.SrcBlend = GL_ONE;
+    _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+    _states.Tex = _segTex;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = false;
+    SetRenderStates(0);
+    std::array<TVertex, 4> vtx = {
+        GFX::TVertex( vec3f(-1.0,  1.0, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f(-1.0, -1.0, 0.0), tUtV(0.0, 0.0) ),
+        GFX::TVertex( vec3f( 1.0, -1.0, 0.0), tUtV(1.0, 0.0) ),
+        GFX::TVertex( vec3f( 1.0,  1.0, 0.0), tUtV(1.0, 1.0) )
+    };
+    DrawVtxQuad(vtx);
+    _states = save;
+}
+
+// COOP (Remastered): shell background on the GPU, under the 2D surface. Converted once to RGBA
+// (the shell pictures live until the shell closes: ShellBkgForget).
+static std::map<SDL_Surface *, SDL_Surface *> s_shellBkgConv;
+// masked parts of HD pictures (ShellUnderMasked), by picture and mask index
+static std::map<std::pair<SDL_Surface *, int>, SDL_Surface *> s_shellCuts;
+
+void GFXEngine::ShellBkgForget()
+{
+    for (auto &it : s_shellBkgConv)
+    {
+        HudForget(it.second);
+        SDL_FreeSurface(it.second);
+    }
+    s_shellBkgConv.clear();
+    for (auto &it : s_shellCuts)
+    {
+        HudForget(it.second);
+        SDL_FreeSurface(it.second);
+    }
+    s_shellCuts.clear();
+    _shellBkg = NULL;
+    _shellBand = NULL;
+    _underOps.clear();
+}
+
+void GFXEngine::ShellBkgForget(SDL_Surface *src)
+{
+    auto it = s_shellBkgConv.find(src);
+    if ( it != s_shellBkgConv.end() )
+    {
+        HudForget(it->second);
+        SDL_FreeSurface(it->second);
+        s_shellBkgConv.erase(it);
+    }
+    for (auto c = s_shellCuts.begin(); c != s_shellCuts.end(); )
+    {
+        if ( c->first.first == src )
+        {
+            HudForget(c->second);
+            SDL_FreeSurface(c->second);
+            c = s_shellCuts.erase(c);
+        }
+        else
+            c++;
+    }
+    if ( _shellBkg == src )
+        _shellBkg = NULL;
+    if ( _shellBand == src )
+        _shellBand = NULL;
+    for (size_t i = 0; i < _underOps.size(); )
+    {
+        if ( _underOps[i].img == src )
+            _underOps.erase(_underOps.begin() + i);
+        else
+            i++;
+    }
+}
+
+SDL_Surface *GFXEngine::ShellConv(SDL_Surface *src)
+{
+    auto it = s_shellBkgConv.find(src);
+    if ( it != s_shellBkgConv.end() )
+        return it->second;
+    SDL_Surface *img = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
+    if ( !img )
+        return NULL;
+    SDL_LockSurface(img);
+    for (int y = 0; y < img->h; y++)
+    {
+        uint32_t *row = (uint32_t *)((uint8_t *)img->pixels + y * img->pitch);
+        for (int x = 0; x < img->w; x++)
+            row[x] |= 0xFF000000; // opaque
+    }
+    SDL_UnlockSurface(img);
+    s_shellBkgConv[src] = img;
+    return img;
+}
+
+bool GFXEngine::ShellUnder(SDL_Surface *img, const Common::Rect &src, const Common::Rect &dst)
+{
+    if ( !img || img->w <= 0 || img->h <= 0 || src.Width() <= 0 || src.Height() <= 0 || dst.Width() <= 0 || dst.Height() <= 0 )
+        return false;
+    _underOps.push_back( {img, src, dst} );
+    return true;
+}
+
+bool GFXEngine::ShellUnderMasked(SDL_Surface *hd, SDL_Surface *mask, uint8_t index, const Common::Rect &sRect, const Common::Rect &dst, SDL_Surface *under)
+{
+    if ( under && (under->w != hd->w || under->h != hd->h || under->format->format != SDL_PIXELFORMAT_ABGR8888) )
+        under = NULL;
+    if ( !hd || !mask || mask->format->BitsPerPixel != 8 || hd->format->BytesPerPixel != 4 || mask->w <= 0 || mask->h <= 0 )
+        return false;
+    if ( sRect.IsEmpty() || !sRect.IsValid() || !Common::Rect(mask->w, mask->h).IsIn(sRect) || dst.Width() <= 0 || dst.Height() <= 0 )
+        return false;
+
+    // the cut covers the whole bounding box of the index in the mask (sRect is that box for a region)
+    auto key = std::make_pair(hd, (int)index);
+    SDL_Surface *cut;
+    Common::Rect hr( sRect.left * hd->w / mask->w, sRect.top * hd->h / mask->h,
+                     sRect.right * hd->w / mask->w, sRect.bottom * hd->h / mask->h );
+    auto it = s_shellCuts.find(key);
+    if ( it != s_shellCuts.end() )
+        cut = it->second;
+    else
+    {
+        if ( hr.Width() <= 0 || hr.Height() <= 0 )
+            return false;
+        cut = SDL_CreateRGBSurfaceWithFormat(0, hr.Width(), hr.Height(), 32, SDL_PIXELFORMAT_ABGR8888);
+        if ( !cut )
+            return false;
+        SDL_Surface *h = hd;
+        bool conv = hd->format->format != SDL_PIXELFORMAT_ABGR8888;
+        if ( conv )
+            h = SDL_ConvertSurfaceFormat(hd, SDL_PIXELFORMAT_ABGR8888, 0);
+        if ( !h )
+        {
+            SDL_FreeSurface(cut);
+            return false;
+        }
+        SDL_LockSurface(h);
+        SDL_LockSurface(mask);
+        SDL_LockSurface(cut);
+        if ( under )
+            SDL_LockSurface(under);
+        for (int y = 0; y < cut->h; y++)
+        {
+            int hy = hr.top + y;
+            int my = std::min(mask->h - 1, hy * mask->h / hd->h);
+            const uint8_t *m = (const uint8_t *)mask->pixels + my * mask->pitch;
+            const uint32_t *s = (const uint32_t *)((const uint8_t *)h->pixels + hy * h->pitch) + hr.left;
+            uint32_t *d = (uint32_t *)((uint8_t *)cut->pixels + y * cut->pitch);
+            const uint32_t *u = under ? (const uint32_t *)((const uint8_t *)under->pixels + hy * under->pitch) + hr.left : s;
+            for (int x = 0; x < cut->w; x++)
+            {
+                int mx = std::min(mask->w - 1, (hr.left + x) * mask->w / hd->w);
+                // outside: transparent but with the colour of the picture (filtering would darken the edge)
+                d[x] = m[mx] == index ? (s[x] | 0xFF000000) : (u[x] & 0x00FFFFFF);
+            }
+        }
+        if ( under )
+            SDL_UnlockSurface(under);
+        SDL_UnlockSurface(cut);
+        SDL_UnlockSurface(mask);
+        SDL_UnlockSurface(h);
+        if ( conv )
+            SDL_FreeSurface(h);
+        s_shellCuts[key] = cut;
+    }
+    UnderOp op;
+    op.img = cut;
+    op.src = Common::Rect(cut->w, cut->h);
+    op.dst = dst;
+    op.cut = true;
+    _underOps.push_back(op);
+    return true;
+}
+
+SDL_Surface *GFXEngine::LoadHdPicture(const std::string &name)
+{
+    if ( !uaFileExist(name) )
+        return NULL;
+    FSMgr::FileHandle *fil = uaOpenFileAlloc(name, "rb");
+    if ( !fil )
+        return NULL;
+    std::vector<uint8_t> buf;
+    uint8_t tmp[65536];
+    size_t n;
+    while ( (n = fil->read(tmp, sizeof(tmp))) > 0 )
+        buf.insert(buf.end(), tmp, tmp + n);
+    delete fil;
+    SDL_Surface *img = buf.empty() ? NULL : IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
+    if ( !img )
+        return NULL;
+    SDL_Surface *res = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_ABGR8888, 0);
+    SDL_FreeSurface(img);
+    return res;
+}
+
+void GFXEngine::DrawUnderOps()
+{
+    GfxStates save = _states;
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = false;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = true;
+    _states.SrcBlend = GL_SRC_ALPHA;
+    _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+    SetOutputViewport();
+
+    for (const UnderOp &op : _underOps)
+    {
+        SDL_Surface *img = op.cut ? op.img : ShellConv(op.img);
+        if ( !img )
+            continue;
+        _states.Tex = HudTexture(img);
+        _states.AlphaBlend = op.cut;
+        SetRenderStates(0);
+
+        float u0 = (float)op.src.left / img->w, u1 = (float)op.src.right / img->w;
+        float v0 = (float)op.src.top / img->h, v1 = (float)op.src.bottom / img->h;
+        float x0 = op.dst.left * 2.0f / _resolution.x - 1.0f, x1 = op.dst.right * 2.0f / _resolution.x - 1.0f;
+        float yT = 1.0f - op.dst.top * 2.0f / _resolution.y, yB = 1.0f - op.dst.bottom * 2.0f / _resolution.y;
+        TGLColor cl(1.0f, 1.0f, 1.0f, 1.0f);
+        std::array<TVertex, 4> vtx = {
+            GFX::TVertex( vec3f(x0, yT, 0.0), tUtV(u0, v0), cl ),
+            GFX::TVertex( vec3f(x0, yB, 0.0), tUtV(u0, v1), cl ),
+            GFX::TVertex( vec3f(x1, yB, 0.0), tUtV(u1, v1), cl ),
+            GFX::TVertex( vec3f(x1, yT, 0.0), tUtV(u1, v0), cl )
+        };
+        DrawVtxQuad(vtx);
+    }
+    _underOps.clear();
+
+    _states = save;
+    SetRenderStates(0);
+}
+
+void GFXEngine::DrawShellBkg()
+{
+    SDL_Surface *src = _shellBkg;
+    SDL_Surface *band = _shellBand;
+    const bool black = _shellBlack;
+    _shellBkg = NULL;
+    _shellBand = NULL;
+    _shellBlack = false;
+    if ( !src || src->w <= 0 || src->h <= 0 )
+        return;
+
+    SDL_Surface *img = ShellConv(src);
+    if ( !img )
+        return;
+    GLuint tex = HudTexture(img);
+
+    GfxStates save = _states;
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = false;
+    _states.Tex = tex;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = true;
+    SetRenderStates(0);
+
+    auto quad = [&](float x0, float y0, float x1, float y1, float c)
+    {
+        TGLColor cl(c, c, c, 1.0f);
+        std::array<TVertex, 4> vtx = {
+            GFX::TVertex( vec3f(x0, y1, 0.0), tUtV(0.0, 0.0), cl ),
+            GFX::TVertex( vec3f(x0, y0, 0.0), tUtV(0.0, 1.0), cl ),
+            GFX::TVertex( vec3f(x1, y0, 0.0), tUtV(1.0, 1.0), cl ),
+            GFX::TVertex( vec3f(x1, y1, 0.0), tUtV(1.0, 0.0), cl )
+        };
+        DrawVtxQuad(vtx);
+    };
+
+    int ox, oy, ow, oh;
+    GetOutputRect(ox, oy, ow, oh);
+    Common::Point real = System::GetResolution();
+    if ( (ow < real.x || oh < real.y) && !black )
+    {
+        // bands: the same picture covering the whole window, dimmed
+        glViewport(0, 0, real.x, real.y);
+        SDL_Surface *bimg = band ? ShellConv(band) : NULL;
+        if ( bimg )
+        {
+            // its own band picture, next to the main one at the same scale, repeated around it
+            _states.Tex = HudTexture(bimg);
+            SetRenderStates(0);
+            float mx0 = 2.0f * ox / real.x - 1.0f, mw = 2.0f * ow / real.x;
+            float my0 = 2.0f * oy / real.y - 1.0f, mh = 2.0f * oh / real.y;
+            for (int j = -2; j <= 2; j++)
+                for (int i = -2; i <= 2; i++)
+                {
+                    float x0 = mx0 + i * mw, y0 = my0 + j * mh;
+                    if ( (i || j) && x0 < 1.0f && x0 + mw > -1.0f && y0 < 1.0f && y0 + mh > -1.0f )
+                        quad(x0, y0, x0 + mw, y0 + mh, 1.0f);
+                }
+            _states.Tex = tex;
+            SetRenderStates(0);
+        }
+        else
+        {
+        // zoomed so the top 35 % of the picture stays above the window (the logos of the main menu
+        // live there: cut at the band edge they stand out), bottom aligned
+        float sc = std::max({(float)real.x / img->w, (float)real.y / img->h, real.y / (0.65f * img->h)});
+        float hw = img->w * sc / real.x, hh = img->h * sc / real.y;
+        quad(-hw, -1.0f, hw, -1.0f + 2.0f * hh, 0.3f);
+        }
+    }
+
+    SetOutputViewport();
+    if ( black && ow > 0 && oh > 0 )
+    {
+        // black sides: the picture keeps its shape (the loading screen, 4:3, at a wide game resolution
+        // came out stretched; the briefing's are 4:3 in a 4:3 shell, the same as before)
+        float ar = ((float)img->w / img->h) / ((float)ow / oh);
+        float hw = std::min(1.0f, ar), hh = std::min(1.0f, 1.0f / ar);
+        quad(-hw, -hh, hw, hh, 1.0f);
+    }
+    else
+        quad(-1.0f, -1.0f, 1.0f, 1.0f, 1.0f);
+
+    _states = save;
+    SetRenderStates(0);
+}
+
+float GFXEngine::BarScale() const
+{
+    int pct = BarScalePct();
+    float sc = (pct > 0) ? pct / 100.0f : _resolution.y / 900.0f;
+    return (sc > 1.01f) ? sc : 1.0f;
+}
+
+void GFXEngine::LoadScalePcts() const
+{
+    _uiScalePct = System::IniConf::GfxUiScale.Get<int32_t>();
+    _barScalePct = System::IniConf::GfxBarScale.Get<int32_t>();
+    _remaster = 1;
+    _vsyncSet = System::IniConf::GfxVsync.Get<int>() != 0 ? 1 : 0;
+    _maxFpsSet = 0; // Auto
+    _showFps = 0;
+    _viewStep = VIEW_STEP_DEFAULT;
+
+    FSMgr::FileHandle *fil = uaOpenMachineFile("coop_display.txt", "r");
+    if ( !fil )
+        return;
+
+    std::string line;
+    while ( fil->ReadLine(&line) )
+    {
+        if ( (line.compare(0, 8, "ui_scale") == 0 || line.compare(0, 8, "interfaz") == 0) && line.find('=') != std::string::npos )
+            _uiScalePct = std::atoi( line.c_str() + line.find('=') + 1 );
+        else if ( (line.compare(0, 9, "bar_scale") == 0 || line.compare(0, 5, "barra") == 0) && line.find('=') != std::string::npos )
+            _barScalePct = std::atoi( line.c_str() + line.find('=') + 1 );
+        else if ( (line.compare(0, 5, "style") == 0 || line.compare(0, 6, "estilo") == 0) && line.find('=') != std::string::npos )
+            _remaster = line.find("clas", line.find('=')) == std::string::npos ? 1 : 0;
+        else if ( line.compare(0, 5, "vsync") == 0 && line.find('=') != std::string::npos )
+            _vsyncSet = std::atoi( line.c_str() + line.find('=') + 1 ) ? 1 : 0;
+        else if ( line.compare(0, 6, "maxfps") == 0 && line.find('=') != std::string::npos )
+            _maxFpsSet = std::max(0, std::atoi( line.c_str() + line.find('=') + 1 ));
+        else if ( (line.compare(0, 4, "view") == 0 || line.compare(0, 5, "vista") == 0) && line.find('=') != std::string::npos )
+            _viewStep = std::min(VIEW_STEPS - 1, std::max(0, (std::atoi( line.c_str() + line.find('=') + 1 ) - 10) / 5));
+        else if ( line.compare(0, 11, "fps_counter") == 0 || line.compare(0, 11, "contadorfps") == 0 ) // Spanish keys: before 27-11
+            _showFps = line.find('=') != std::string::npos && std::atoi( line.c_str() + line.find('=') + 1 ) ? 1 : 0;
+    }
+    delete fil;
+}
+
+int GFXEngine::UiScalePct() const
+{
+    if ( _uiScalePct < 0 )
+        LoadScalePcts();
+    return _uiScalePct;
+}
+
+int GFXEngine::BarScalePct() const
+{
+    if ( _barScalePct < 0 )
+        LoadScalePcts();
+    return _barScalePct;
+}
+
+void GFXEngine::SetScalePcts(int ui, int bar)
+{
+    if ( ui != UiScalePct() )
+        _scaleDirty = true;
+
+    _uiScalePct = ui;
+    _barScalePct = bar;
+    SaveScalePcts();
+}
+
+void GFXEngine::SaveScalePcts() const
+{
+    FSMgr::FileHandle *fil = uaOpenMachineFile("coop_display.txt", "w");
+    if ( fil )
+    {
+        fil->printf("ui_scale = %d\n", _uiScalePct);
+        fil->printf("bar_scale = %d\n", _barScalePct);
+        fil->printf("style = %s\n", _remaster ? "remaster" : "classic");
+        fil->printf("vsync = %d\n", _vsyncSet < 0 ? 1 : _vsyncSet);
+        fil->printf("maxfps = %d\n", _maxFpsSet < 0 ? 0 : _maxFpsSet);
+        fil->printf("fps_counter = %d\n", _showFps > 0 ? 1 : 0);
+        fil->printf("view = %d\n", 10 + 5 * (_viewStep < 0 ? VIEW_STEP_DEFAULT : _viewStep));
+        delete fil;
+    }
+}
+
+bool GFXEngine::ShowFps() const
+{
+    if ( _showFps < 0 )
+        LoadScalePcts();
+    return _showFps > 0;
+}
+
+void GFXEngine::SetShowFps(bool on)
+{
+    ShowFps(); // load the other values before saving
+    _showFps = on ? 1 : 0;
+    SaveScalePcts();
+}
+
+int GFXEngine::ViewStep() const
+{
+    if ( _viewStep < 0 )
+        LoadScalePcts();
+    return _viewStep;
+}
+
+void GFXEngine::SetViewStep(int step)
+{
+    ViewStep(); // load the other values before saving
+    _viewStep = std::min(VIEW_STEPS - 1, std::max(0, step));
+    SaveScalePcts();
+    ypa_log_out("COOP VIEW: x%.1f\n", 1.0 + 0.5 * _viewStep);
+}
+
+bool GFXEngine::Remaster() const
+{
+    if ( _remaster < 0 )
+        LoadScalePcts();
+
+    const int f = RemasterForced();
+    if ( f >= 0 )
+        return f == 1;
+    return _remaster;
+}
+
+// COOP tests: UA_HD=0 -> Classic, UA_HD=1 -> Remastered, whatever the setting; -1 = not forced
+int GFXEngine::RemasterForced()
+{
+    static int forced = -2;
+    if ( forced == -2 )
+    {
+        const char *e = SDL_getenv("UA_HD");
+        forced = (e && e[0] == '0') ? 0 : ((e && e[0] == '1') ? 1 : -1);
+    }
+    return forced;
+}
+
+void GFXEngine::SetRemaster(bool on)
+{
+    if ( _remaster < 0 )
+        LoadScalePcts();
+    if ( RemasterForced() >= 0 ) // a test forces the style: it must not end up saved as the player's choice
+        return;
+    if ( _remaster != (on ? 1 : 0) )
+        _scaleDirty = true; // COOP: the shell is opened again (pictures, fonts, lit bars)
+    _remaster = on ? 1 : 0;
+    SaveScalePcts();
+}
+
+void GFXEngine::ProcessDrawSeqBar(const CmdStream &drawSeq, int w, int h)
+{
+    if ( !BarSurface || BarSurface->w != w || BarSurface->h != h )
+    {
+        if ( BarSurface )
+            SDL_FreeSurface(BarSurface);
+
+        BarSurface = SDL_CreateRGBSurface(0, w, h, _pixfmt->BitsPerPixel, _pixfmt->Rmask, _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
+
+        if ( !barTex )
+            glGenTextures(1, &barTex);
+            BindTexNow(barTex); // COOP: see ForgetBoundTex
+
+        GfxStates save = _states;
+        _states.Tex = barTex;
+        SetRenderStates(0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, _glPixfmt, _glPixtype, NULL);
+        _states = save;
+        SetRenderStates(0);
+    }
+
+    SDL_FillRect(BarSurface, NULL, SDL_MapRGBA(BarSurface->format, 0, 0, 0, 0) );
+
+    // draw as if the screen were the bar surface
+    SDL_Surface *scr = ScreenSurface;
+    Common::Point res = _resolution;
+    Common::Rect clip = _clip;
+    Common::Rect iclip = _inverseClip;
+
+    ScreenSurface = BarSurface;
+    SetResVariables( Common::Point(w, h) );
+    _inverseClip = Common::Rect();
+
+    ProcessDrawSeq(drawSeq);
+
+    ScreenSurface = scr;
+    SetResVariables(res);
+    _clip = clip;
+    _inverseClip = iclip;
+
+    barDrawn = true;
+}
+
+void GFXEngine::DrawSurfaceQuad(SDL_Surface *surf, GLuint tex, float bottom)
+{
+    SDL_Surface *ScreenSurface = surf; // the original code below uploads it
+    GfxStates save = _states;
+
+    SetOutputViewport();
+
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = true;
+    _states.SrcBlend = GL_SRC_ALPHA;
+    _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+    // COOP: the 2D and line layers go through a ring of textures (UploadRing), only what changed
+    GLuint use = 0;
+    if ( !s_fullUpload && !_shellModeCur )
+    {
+        if ( surf == LineSurface && !_lineDirty.empty() )
+            use = UploadRing(LineSurface, _lineDirty, _lineX, false);
+        else if ( surf == _screenMain && !_scrDirty.empty() )
+            use = UploadRing(surf, _scrDirty, _scrX, true);
+    }
+
+    _states.Tex = use ? use : tex;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = !(use && surf == LineSurface); // as UploadRing made it
+
     SetRenderStates(0);
     
+    BindTexNow(use ? use : tex); // COOP: the upload must go to this texture whatever the cache thinks
+
     // Will be binded with SetRenderStates
+    if ( use )
+        ;
+    else if ( surf == LineSurface && !_lineDirty.empty() )
+        UploadLineSurface();
+    else if ( surf == _screenMain && !_scrDirty.empty() )
+        UploadBands(surf, _scrDirty, _scrDirtyPrev, _scrX);
+    else
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ScreenSurface->w, ScreenSurface->h, _glPixfmt, _glPixtype, ScreenSurface->pixels);
 
-    static std::array<TVertex, 4> vtx = {
+    std::array<TVertex, 4> vtx = {
         GFX::TVertex( vec3f(-1.0,  1.0, 0.0), tUtV(0.0, 0.0) ),
-        GFX::TVertex( vec3f(-1.0, -1.0, 0.0), tUtV(0.0, 1.0) ),
-        GFX::TVertex( vec3f( 1.0, -1.0, 0.0), tUtV(1.0, 1.0) ),
+        GFX::TVertex( vec3f(-1.0, bottom, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f( 1.0, bottom, 0.0), tUtV(1.0, 1.0) ),
         GFX::TVertex( vec3f( 1.0,  1.0, 0.0), tUtV(1.0, 0.0) )
     };
     
@@ -4038,6 +7240,7 @@ void GFXEngine::DrawFBO()
     DrawVtxQuad(vtx);
     
     _states = save;
+    SetOutputViewport(); // COOP: back to the image area for what is drawn next
 }
  
 void GFXEngine::SetFBOBlending(int mode)
@@ -4051,6 +7254,10 @@ void GFXEngine::UpdateFBOSizes()
     {
         Common::Point scrSz = System::GetResolution();
 
+        // COOP: keep the current texture; leaving _fboTex as the current one
+        // (a resize during the intro video) made the menu draw into the FBO
+        // with its own texture bound: black screen until the next resize.
+        GfxStates save = _states;
         _states.Tex = _fboTex;
         SetRenderStates(0);
         
@@ -4059,6 +7266,9 @@ void GFXEngine::UpdateFBOSizes()
         Glext::GLBindRenderbuffer(GL_RENDERBUFFER, _fbod);
         Glext::GLRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, scrSz.x, scrSz.y);
         Glext::GLBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+        _states = save;
+        SetRenderStates(0);
     }
 }
 
@@ -4126,15 +7336,77 @@ float GFXEngine::GetColorEffectPower(int id)
     return (float)pwr / 100.0;
 }
 
-Common::Point GFXEngine::ConvertPosTo2DStuff(const Common::Point &pos)
+void GFXEngine::GetOutputRect(int &x, int &y, int &w, int &h) const
 {
     Common::Point real = System::GetResolution();
+    x = 0;
+    y = 0;
+    w = real.x;
+    h = real.y;
 
-    if (real == _resolution)
+    if ( real.x <= 0 || real.y <= 0 || _resolution.x <= 0 || _resolution.y <= 0 )
+        return;
+
+    // COOP: the menu is 640x480 (4:3); stretching it over a 21:9 screen
+    // deforms it. Keep the image aspect and leave black bands instead.
+    float ra = (float)real.x / (float)real.y;
+    float va = (float)_resolution.x / (float)_resolution.y;
+
+    if ( ra > va * 1.02 )
+    {
+        w = (int)(real.y * va + 0.5);
+        x = (real.x - w) / 2;
+    }
+    else if ( va > ra * 1.02 )
+    {
+        h = (int)(real.x / va + 0.5);
+        y = (real.y - h) / 2;
+    }
+}
+
+void GFXEngine::PipBegin(float fx, float fy, float fw, float fh)
+{
+    int x, y, w, h;
+    GetOutputRect(x, y, w, h);
+    Common::Point real = System::GetResolution();
+    const int px = x + (int)(fx * w), py = y + (int)(fy * h), pw = (int)(fw * w), ph = (int)(fh * h);
+    glViewport(px, real.y - py - ph, pw, ph);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(px, real.y - py - ph, pw, ph);
+
+    bool saved = _states.Zwrite;
+    _states.Zwrite = true;
+    SetRenderStates(0);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    _states.Zwrite = saved;
+    SetRenderStates(0);
+}
+
+void GFXEngine::PipEnd()
+{
+    glDisable(GL_SCISSOR_TEST);
+    SetOutputViewport();
+}
+
+void GFXEngine::SetOutputViewport() const
+{
+    int x, y, w, h;
+    GetOutputRect(x, y, w, h);
+    Common::Point real = System::GetResolution();
+    glViewport(x, real.y - y - h, w, h);
+}
+
+Common::Point GFXEngine::ConvertPosTo2DStuff(const Common::Point &pos)
+{
+    int ox, oy, ow, oh;
+    GetOutputRect(ox, oy, ow, oh);
+
+    if (ox == 0 && oy == 0 && ow == _resolution.x && oh == _resolution.y)
         return pos;
-    
-    Common::Point t( pos.x * _resolution.x / real.x,
-                     pos.y * _resolution.y / real.y );
+
+    Common::Point t( (pos.x - ox) * _resolution.x / ow,
+                     (pos.y - oy) * _resolution.y / oh );
 
     if (t.x < 0)
         t.x = 0;

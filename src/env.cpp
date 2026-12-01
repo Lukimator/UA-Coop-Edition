@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include "env.h"
 #include "utils.h"
 
@@ -39,6 +42,31 @@ std::string TEnv::SetPrefix(const std::string &name, const std::string &value)
     return std::string();
 }
 
+static bool IsBaseOnlyData(std::string path)
+{
+    for (char &c : path)
+        c = (c == '\\' || c == ':') ? '/' : tolower((unsigned char)c); // rsrc can be data:set1:
+
+    if ( path == "hdui" || path.compare(0, 5, "hdui/") == 0 || path == "hdui.pak" )
+        return true;
+
+    // HD textures and skies: same pictures in both campaigns (compared, every SET.BAS and sky)
+    if ( path.compare(0, 3, "hd/") == 0 )
+        return true;
+    if ( path.length() > 8 && path.compare(0, 3, "set") == 0 && path.compare(5, 3, "hd/") == 0 && path[4] == '/' )
+        return true;
+
+    // Loading screen: same picture too
+    if ( path == "mc2res/disk640_hd.jpg" )
+        return true;
+
+    // Recoloured tiles and fonts (made by our asset scripts): the two folders are the same otherwise
+    if ( path.compare(0, 6, "fonts/") != 0 && path.compare(0, 6, "set46/") != 0 )
+        return false;
+    const size_t slash = path.rfind('/');
+    return path.find("_coop.", slash) != std::string::npos || path.compare(slash + 1, 4, "btn_") == 0;
+}
+
 std::string TEnv::ApplyPrefix(const std::string &src)
 {
     std::string buf = src;
@@ -53,6 +81,24 @@ std::string TEnv::ApplyPrefix(const std::string &src)
         return buf;
 
     std::string kword = buf.substr(0, fndPos);
+
+    // COOP: Metropolis Dawn has data = dataxp, with the same fonts and tiles (except 3 new unit icons) and
+    // without our Remastered interface files: there is only one copy of them, in Data
+    if ( !StriCmp(kword, "data") && IsBaseOnlyData(buf.substr(fndPos + 1)) )
+    {
+        std::string rest = buf.substr(fndPos + 1);
+        std::replace(rest.begin(), rest.end(), ':', '/');
+        return "Data/" + rest;
+    }
+
+    // Menus and briefing backgrounds: the same pictures in every campaign, only in Levels
+    if ( !StriCmp(kword, "levels") )
+    {
+        const std::string rest = buf.substr(fndPos + 1);
+        for (const char *n : {"bg/startup", "bg/settings", "bg/brief_hd", "bg/brief_band", "bg/debrief_hd", "bg/debrief_band"})
+            if ( !StriCmp(rest.substr(0, strlen(n)), n) )
+                return "Levels/" + rest;
+    }
 
     for (const TKVPair &p : _kvPairs)
     {

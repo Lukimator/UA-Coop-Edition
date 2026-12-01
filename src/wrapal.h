@@ -4,6 +4,7 @@
 #include <list>
 #include <vector>
 #include <queue>
+#include <atomic>
 #if defined(__APPLE__) && defined(__MACH__)
 #include <OpenAL/al.h>
 #include <OpenAL/alc.h>
@@ -138,6 +139,7 @@ class walmus: public CTsmpl
 
 public:
     bool open(const std::string &fname);
+    void close(); // COOP: lets go of the .ogg (the updater can't replace an open file)
     size_t getLen();
 
 protected:
@@ -206,7 +208,7 @@ private:
     ALCdevice *dev;
     ALCcontext *cont;
     bool _inited;
-    bool ende;
+    std::atomic<bool> ende; // COOP: read by the update thread (atomic: safe with -O2)
 
     std::list<CTsmpl *> sample_list;
 

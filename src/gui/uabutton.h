@@ -64,6 +64,8 @@ public:
     virtual void Resize(Common::Point sz);
 
     virtual void Draw(SDL_Surface *surface, const Common::Rect &dirt);
+    int HdState() const; // COOP: 1 pressed
+    void DrawHd(SDL_Surface *dst, Common::Point pos, float sc); // COOP: at native resolution, pos in interface px
     
 protected:
     void Init();

@@ -4,6 +4,8 @@
 #include <string.h>
 #include <array>
 #include <string>
+#include <functional>
+#include <set>
 
 #include "types.h"
 #include "memstream.h"
@@ -53,6 +55,7 @@ struct uamessage_base;
 struct uamessage_vhclData;
 struct uamessage_vhclDataE;
 struct uamessage_vhclDataI;
+struct uamessage_coopDrive;
 
 
 struct TSectorCollision;
@@ -66,8 +69,9 @@ namespace UIWidgets {
         BTN_LANGUAGE = 1008,
         BTN_MULTIPLAYER = 1016,
         BTN_HELP = 1017,
-        BTN_SINGLE_PLAYER = 1018
-        
+        BTN_SINGLE_PLAYER = 1018,
+        BTN_COOP_CAMPAIGN = 1009 // COOP: own entry above Multiplayer
+
     };
     enum MAIN_MENU_EVENT_IDS{
         ALL_DOWN = 1251,
@@ -78,7 +82,8 @@ namespace UIWidgets {
         BTN_SAVE_LOAD_UP = 1001,
         BTN_LANGUAGE_UP = 1011,
         BTN_HELP_UP = 1025,
-        BTN_QUIT_UP = 1013
+        BTN_QUIT_UP = 1013,
+        BTN_COOP_CAMPAIGN_UP = 1026
     };
     enum NETWORK_MENU_WIDGET_IDS{
         TXT_MENU_TITLE = 1204,
@@ -208,6 +213,9 @@ enum PREFERENCES_FLAGS
     PREF_SOFTMOUSE      =  (1 << 3), // 0x40,
     PREF_CDMUSICDISABLE =  (1 << 4), // 0x100,
     PREF_ALTJOYSTICK    =  (1 << 5), // 0x200,
+    PREF_INVERTX        =  (1 << 6), // COOP: invert the horizontal axis (planes/turrets)
+    PREF_INVERTY        =  (1 << 7), // COOP: invert the vertical axis (planes/turrets)
+    PREF_NOINTRO        =  (1 << 8), // COOP 24-11: Options, «Intro video» off (video section of the profile: it goes with the machine)
 };
 
 enum INPUT_BIND
@@ -472,7 +480,8 @@ public:
     {
         ICHG_JOYSTICK       = (1 << 0),
         ICHG_FORCEFEEDBACK  = (1 << 1),
-        ICHG_ALTJOYSTICK    = (1 << 2)
+        ICHG_ALTJOYSTICK    = (1 << 2),
+        ICHG_INVERT         = (1 << 3)
     };
 
 public:
@@ -516,6 +525,48 @@ public:
     bool EnvModeChanged = false;
 
     bool returnToTitle;
+    bool returnToLobby = false; // COOP campaign: after the debriefing, back to the network lobby (session kept)
+    // Session mode: the host picks COOP CAMPAIGN or a multiplayer map (normal) in the lobby list.
+    // NETMODE_COOP (shared station on a multiplayer map) is not offered any more.
+    enum { NETMODE_NORMAL = 0, NETMODE_COOP = 1, NETMODE_COOPCAMPAIGN = 2 };
+    int netCoopMode = NETMODE_NORMAL;
+    // COOP campaign difficulty (host picks it in the lobby, 08-11): how fast the enemy stations recharge,
+    // so they build more units and send more attacks; their units aim and hit as always
+    enum { COOPDIFF_EASY = 0, COOPDIFF_NORMAL = 1, COOPDIFF_HARD = 2 };
+    int coopDifficulty = COOPDIFF_NORMAL;
+    // Enemy stations: recharge (yparobo EnergyInteract)
+    static float CoopDifficultyFactor(int d) { return d == COOPDIFF_EASY ? 1.0f : (d == COOPDIFF_HARD ? 1.3f : 1.15f); }
+    // Enemy stations: how fast the waits between attacks run out (x2 = half the wait; yparobo AI_checkWorld)
+    static float CoopDelaySpeed(int d) { return d == COOPDIFF_EASY ? 1.0f : (d == COOPDIFF_HARD ? 2.0f : 1.0f / 0.75f); }
+    // Enemy stations: defense force against a squad = this share of its energy, up to the cap (buildDefense)
+    static float CoopDefenseShare(int d) { return d == COOPDIFF_EASY ? 0.5f : (d == COOPDIFF_HARD ? 1.0f : 0.75f); }
+    static int CoopDefenseCap(int d) { return d == COOPDIFF_EASY ? 40000 : (d == COOPDIFF_HARD ? 80000 : 60000); }
+    static const char *CoopDifficultyName(int d) { return d == COOPDIFF_EASY ? "Easy" : (d == COOPDIFF_HARD ? "Hard" : "Normal"); }
+    bool coopMenu = false; // COOP: network screens entered from the main menu "COOP CAMPAIGN" button
+    // COOP main menu: the bars are part of the picture; one picture per lit bar (bg/startup_coop_hiN.jpg)
+    std::array<NC_STACK_bitmap *, 8> coopMenuHi {};
+    bool coopMenuHiLoaded = false;
+    static int CoopMenuBarIndex(int butID); // -1 if it has no bar
+    void CoopSendMode();
+    // COOP: the Host Station does not teleport, it flies there as the enemy ones do (the host picks it in the lobby, 24-11)
+    bool coopFly = false;
+    static const char *CoopFlyName(bool on) { return on ? "Flies" : "Teleports"; }
+    bool CoopFlyLoad(); // host: the one picked last time (env/coop_station.txt)
+    void CoopFlySave();
+    bool CoopDifficultyLoad(); // host: the difficulty picked last time (env/coop_difficulty.txt)
+    void CoopDifficultySave();
+    bool coopMap = false; // COOP campaign: the campaign map belongs to the network session (the host picks)
+    bool coopMapHost = false; // COOP campaign: I opened the map as the session host
+    bool coopMapLeft = false; // COOP campaign, copilot: it left the shared map for the lobby (the host's "I am on the map" does not take it back)
+    int coopRestartLevel = 0; // COOP campaign restart: host = level to start again once the copilot is on the map; copilot = tell the host it is there
+    bool coopRestartGo = false; // COOP campaign restart (host): the copilot is on the map
+    float coopNetPanel[4] = {0, 0, 0, 0};   // COOP 24-11: lobby net panel of the host (x, y, w, h; w 0 = not shown)
+    float lobbyNameX = 0;                   // where the players' names start in the lobby (screen)
+    int lobbyRowX = 0, lobbyNameX0 = 0;     // left of the rows (screen); start of the names in them, as the original
+    uint32_t coopNetPanelCopied = 0;        // SDL ticks of the click that copied the IP
+    std::string coopUpnpWarn1, coopUpnpWarn2; // COOP 24-11: NetUpnp::Warning, shown as a box in the lobby
+    bool coopLeftToTitle = false; // COOP campaign, copilot out of the session after a level (it left, host lost): to the title, not its campaign screen
+    std::string coopLeaveMsg1, coopLeaveMsg2; // COOP: why the copilot left the level, shown in the menu
 
     TSndCarrier samples1_info;
     std::array<NC_STACK_sample *, World::SOUND_ID_MAX> samples1 = Common::ArrayInit<NC_STACK_sample *, World::SOUND_ID_MAX>(NULL);
@@ -532,6 +583,8 @@ public:
     bool altJoystickEnabled;
     bool confAltJoystickEnabled; // Apply this to altJoystickEnabled on press "OK"
     bool confFFEnabled;
+    bool confInvertX = false; // COOP: applied to PREF_INVERTX/Y when pressing OK
+    bool confInvertY = false;
     bool keyCatchMode; // mode for catch input to configure key
     uint8_t inputChangedParts;
     
@@ -542,6 +595,7 @@ public:
     GFX::GfxMode _gfxMode;
     
     int _gfxModeIndex;
+    std::string gfxModeProfile; // COOP: profile gfxmode not available on this display (e.g. remote desktop); kept on save
     GuiList d3d_listvw;
     
     std::string win3d_guid;
@@ -566,6 +620,7 @@ public:
     
     bool enemyIndicator;
     bool confEnemyIndicator;
+    bool confNoIntro = false; // COOP 24-11: Options, «Intro video» (applied on OK, _settingsChangeOptions 0x10000)
     
     int _settingsChangeOptions;
     
@@ -694,7 +749,16 @@ public:
     
     
     std::array<TNetPlayerData, World::CVFractionsCount> netPlayers;
-    std::array<TNetPlayerLobbyData, World::CVMaxNetPlayers> lobbyPlayers;
+    // COOP (17-11): a std::array whose [] never writes outside. The lobby indexes it by player number in many places
+    // with nothing to check it; one past the end lands on _menuMsgBox below (copilot closed in the lobby twice,
+    // reading _menuMsgBox = 0x101). Out of range: a spare slot and a line in the log
+    struct TLobbyPlayers : std::array<TNetPlayerLobbyData, World::CVMaxNetPlayers>
+    {
+        TNetPlayerLobbyData spare;
+        TNetPlayerLobbyData &operator[](size_t i);
+        const TNetPlayerLobbyData &operator[](size_t i) const { return i < size() ? std::array<TNetPlayerLobbyData, World::CVMaxNetPlayers>::operator[](i) : spare; }
+    };
+    TLobbyPlayers lobbyPlayers;
     
     
     NC_STACK_button *confirm_button;
@@ -762,6 +826,11 @@ public:
     void ShowInputSettings();
     void ShowLanguageMenu();
     void yw_returnToTitle();
+    bool CoopShell() const;      // COOP campaign: net.coop and inside a session
+    bool CoopMapActive() const { return coopMap && CoopShell(); }
+    void CoopOpenMap(bool send); // both players go from the lobby to the campaign map
+    void CoopCloseMap(bool send); // ... and back to the lobby
+    void CoopHostSession();      // net.coop: the host creates the session without choosing a level
     void InputPageCancel();
     void InputConfCancel();
     void sub_46A3C0();
@@ -771,13 +840,38 @@ public:
     void ExitFromLanguageMenu();
 
     void GameShellUiHandleInput();
-    void ConnectToServer(std::string connStr);
+    void CoopAutoTestFrame(); // "-cooptest host [level]" / "-cooptest join": coop on one PC, no clicks
+void ConnectToServer(std::string connStr, bool wait = true);
+    void CoopConnectAbort(const char *why); // COOP 27-11: Esc while connecting / IP screen left
+    void ConnectFrame();       // COOP 24-11: the connection started by ConnectToServer(ip, false), every menu frame
+    void ConnectDone();
+    void SaveSettingsOnOk(const char *what); // COOP 24-11: Options / Input Settings OK writes the profile
+    bool coopConnecting = false;
+    std::string coopConnectIP;
+    int coopConnectSecs = -1;
     void ShowToolTip(int id);
     void ExitFromNetworkToMain();
     void yw_NetPrintStartInfo();
 
     void AfterMapChoose();
     void yw_NetOKProvider();
+    // COOP: Settings, interface / energy bar size in % (0 = automatic)
+    int confUiScale = 0;
+    int confBarScale = 0;
+    int confRemaster = 1; // COOP: Classic (0) / Remastered (1)
+    int confVsync = 1;    // COOP: VSync / Max FPS (index in GFXEngine::MaxFpsSteps)
+    int confMaxFpsIdx = 0;
+    int confViewStep = 0; // COOP: slider of Horizon Depth, x1 to x2 (GFXEngine::ViewStep)
+    int confViewShown = -1; // where that slider was left: 0 = Min (Far view off), 1 = x1, 2 = x1.5, 3 = x2
+    void CoopFpsSettingsToScreen();
+    static std::string CoopMaxFpsText(int idx);
+    static int CoopScaleToSlider(int pct) { return pct <= 0 ? 0 : std::max(1, std::min(7, (pct - 100) / 25 + 1)); }
+    static int CoopSliderToScale(int v) { return v <= 0 ? 0 : 100 + (v - 1) * 25; }
+    // COOP: name and last IP typed, kept in env/coop_network.txt
+    void CoopNetPrefsLoad();
+    void CoopNetPrefsSave();
+    std::string coopLastIP;
+    bool coopNetPrefsLoaded = false;
     void yw_JoinNetGame();
     void JoinLobbyLessGame();
     void ypaworld_func151__sub7();
@@ -792,6 +886,7 @@ public:
     void ShowMenuMsgBox(int code, const std::string &txt1, const std::string &txt2, bool OkOnly);
     void sub_46D2B4();
     void InputConfCopyToBackup();
+    void InputInvertSync(); // COOP
     void InputConfigRestoreDefault();
     void sub_46C5F0();
     void  UpdateSelected3DDevFromList();
@@ -799,6 +894,8 @@ public:
     void ShowAbout();
     
     bool SaveBuildProtoState();
+    // In the profile folder: two game windows on one PC (coop tests) shared save:settings.tmp
+    std::string BuildProtoStateFile() const { return UserName.empty() ? std::string("settings.tmp") : UserName + "/settings.tmp"; }
     void SaveSettings();
     
 
@@ -1389,6 +1486,8 @@ struct TBriefengScreen
     
     NC_STACK_bitmap *MbmapImg = NULL;
     NC_STACK_bitmap *BriefingMapImg = NULL;
+    SDL_Surface *BriefingHd = NULL; // COOP (Remastered): <brief_map>_hd.jpg
+    SDL_Surface *BriefingBand = NULL; // COOP: <brief_map>_band.jpg, side bands
     TLevelDescription Desc;
     int Stage = STAGE_NONE;
     int TimerStatus = TIMER_NORMAL;
@@ -1438,14 +1537,28 @@ struct TBriefengScreen
     {
         if ( MbmapImg )
         {
+            GFX::Engine.ShellBkgForget(MbmapImg->GetSwTex()); // COOP: its GPU copy (Remastered)
             MbmapImg->Delete();
             MbmapImg = NULL;
         }
 
         if ( BriefingMapImg )
         {
+            GFX::Engine.ShellBkgForget(BriefingMapImg->GetSwTex());
             BriefingMapImg->Delete();
             BriefingMapImg = NULL;
+        }
+        if ( BriefingHd )
+        {
+            GFX::Engine.ShellBkgForget(BriefingHd);
+            SDL_FreeSurface(BriefingHd);
+            BriefingHd = NULL;
+        }
+        if ( BriefingBand )
+        {
+            GFX::Engine.ShellBkgForget(BriefingBand);
+            SDL_FreeSurface(BriefingBand);
+            BriefingBand = NULL;
         }
         
         for ( NC_STACK_sklt* &gfx : VectorGfx )
@@ -1561,6 +1674,9 @@ struct TMapRegionsNet
     NC_STACK_bitmap *RolloverImage = NULL;
     NC_STACK_bitmap *FinishedImage = NULL;
     NC_STACK_bitmap *EnabledImage = NULL;
+    // COOP (Remastered): the same pictures in HD (<name>_hd.jpg, our asset scripts), drawn at
+    // native resolution; NULL = the 640x480 one. The mask stays 640x480 (hit test, regions).
+    SDL_Surface *HdMenu = NULL, *HdRollover = NULL, *HdFinished = NULL, *HdEnabled = NULL;
     
     size_t SelectedRegion = 0;
     
@@ -1784,6 +1900,7 @@ struct ypaworld_arg148
     int x;
     int y;
     int field_18;
+    bool fromNet = false; // UAMSG_STARTBUILD: the sender already checked it, mirror it
 };
 
 struct yw_arg129
@@ -1950,6 +2067,42 @@ public:
     virtual bool NetSendMessage(uamessage_base *data, size_t dataSize, const std::string &recvID, bool garantee);
     virtual bool NetBroadcastMessage(uamessage_base *data, size_t dataSize, bool garantee);
 
+    // Coop ("copilot"): true if this machine simulates the given station.
+    // The copilot shows the shared station as _userRobo but only mirrors it.
+    // In a coop campaign the station machine simulates every station (also the AI ones).
+    bool IsLocalAuthority(const NC_STACK_ypabact *robo) const { return _coopCampaign ? (robo != NULL && !_coopCopilot) : (robo == _userRobo && !_coopCopilot); }
+    // Net games: this machine applies damage/effects caused by things of this owner
+    bool NetHitIsMine(int owner) const { return !_isNetGame || (_coopCampaign && !_coopCopilot) || (_userRobo && owner == _userRobo->_owner); }
+    // Net games: this machine simulates the units of this owner
+    bool NetSimulatesOwner(int owner) const { return !_isNetGame || (!_coopCopilot && (_coopCampaign || (_userUnit && owner == _userUnit->_owner))); }
+    // Multiplayer rules (gems, ...) instead of the campaign ones
+    bool NetRules() const { return _isNetGame && !_coopCampaign; }
+    void CoopSendOrder(const update_msg &upd);
+    void CoopSendSimple(int32_t action, uint32_t selectID, int32_t value);
+    void CoopSendState();
+    void CoopSendTargets();
+    void CoopSendPause(bool paused);
+    void CoopSendEnd();          // coop campaign, station machine: the level ended
+    bool CoopRequestEnd(int state, int gate); // station machine: tell the copilot, end when it confirms
+    bool CoopCopilotAskEnd(); // copilot, Exit with the station dead: asks the host to end the level for everyone
+    bool CoopStationDead();
+    void CoopReorganize(NC_STACK_ypabact *unit, bact_arg109 *arg); // squad manager / map regrouping
+    bool CoopCopilotMayBroadcast(const uamessage_base *msg);
+
+    // COOP: the copilot drives a unit of the shared station (UAMSG_COOPDRIVE)
+    bool CoopIsLocalSim(const NC_STACK_ypabact *bact) const;  // copilot: I simulate this unit
+    bool CoopIsRemoteSim(const NC_STACK_ypabact *bact) const; // owner: the copilot simulates it
+    bool CoopIsMine(const NC_STACK_ypabact *bact) const;      // this machine applies its physics
+    bool CoopTakenByOther(const NC_STACK_ypabact *bact) const; // the other player is in this unit
+    void CoopDriveFrame();                                    // every frame, before the units update
+    void CoopDriveSendState();                                // copilot, at net update rate
+    void CoopDriveSendEcho();                                 // owner, at net update rate
+    void CoopDriveSimBegin(NC_STACK_ypabact *bact);
+    void CoopDriveSimEnd(NC_STACK_ypabact *bact);
+    void CoopDriveRecv(uamessage_coopDrive *msg, const std::string &from);
+    void CoopDriveRelease(NC_STACK_ypabact *bact);            // owner: give the unit back to the AI
+    NC_STACK_ypabact *CoopFindUnit(uint32_t gid) const;       // in the shared station, no error log
+
     virtual size_t ypaworld_func183(yw_arg161 *arg);
     virtual void HistoryEventAdd(const World::History::Record &arg);
     virtual void ypaworld_func185(const void *arg);
@@ -2050,7 +2203,6 @@ protected:
     void GameShellUiOpenNetwork(); // On main menu "Multiplayer" press
     void GameShellBkgProcess();
     void GameShellBlitBkg(NC_STACK_bitmap *bitm);
-    void GameShellInitBkgMode(int mode);
     bool GameShellInitBkg();
 
     int  InputConfigLoadDefault();
@@ -2074,7 +2226,7 @@ public:
 
 
 //protected:
-    void sub_4491A0(const std::string &movie_fname);
+    void sub_4491A0(const std::string &movie_fname, bool keySkip = true, std::function<bool()> stopCheck = nullptr);
     bool LoadProtosScript(const std::string &filename);
     bool sb_0x4e1a88__sub0__sub0(TLevelDescription *mapp, const std::string &fname);
     void ypaworld_func158__sub4__sub1();
@@ -2114,8 +2266,17 @@ public:
     
     void DrawMapRegionsTutorial();
     void DrawMapRegions();
+    bool MapRegionsHdBkg();
+    void GameShellInitBkgMode(int mode); // public: tests (UA_TESTMAP)
+    bool MapRegionHd(const GFX::rstr_218_arg &a);
     
     void RenderGame(base_64arg *bs64, int a2);
+    // COOP (Remastered): a shot fired with the camera key is followed in a small window; the player stays
+    // in the unit (in Classic, the whole screen goes with the shot as in the original)
+    NC_STACK_ypamissile *_pipMissile = NULL;
+    bool _pipPass = false;
+    NC_STACK_ypamissile *PipMissile(); // _pipMissile if it is still flying, else NULL (and forgotten)
+    void RenderMissilePip(base_64arg *bs64);
     void RenderAdditionalBeeBox(Common::Point sect, TRenderingSector *sct, baseRender_msg *bs77);
     void RenderSector(TRenderingSector *sct, baseRender_msg *bs77);
     void yw_renderSky(baseRender_msg *rndr_params);
@@ -2134,6 +2295,7 @@ public:
     
     void yw_processVhclDataMsgs(uamessage_vhclData *msg, NC_STACK_ypabact *host_node);
     NC_STACK_ypabact * yw_getHostByOwner(uint8_t owner);
+    NC_STACK_ypabact * NetFindHost(uint8_t owner, uint32_t gid); // COOP campaign: station by id, else by owner
     void yw_netApplyVhclDataE(NC_STACK_ypabact *bact, uamessage_vhclDataE *dat, int id, uint32_t timestamp);
     void yw_netApplyVhclDataI(NC_STACK_ypabact *bact, uamessage_vhclDataI *dat, int id, uint32_t timestamp);
     void NetRemove(NC_STACK_ypabact *bct);
@@ -2254,8 +2416,43 @@ public:
         }
     }
     
+    // COOP: tooltips of our own (not in the locale files)
+    enum { TIP_COOP_CAMPAIGN = 0x7FFF0001, TIP_COOP_INVERTX = 0x7FFF0002, TIP_COOP_INVERTY = 0x7FFF0003,
+           TIP_COOP_STYLE = 0x7FFF0004, TIP_COOP_UISCALE = 0x7FFF0005, TIP_COOP_BARSCALE = 0x7FFF0006,
+           TIP_COOP_FPS = 0x7FFF0007, TIP_COOP_INTRO = 0x7FFF0008, TIP_COOP_VIEW = 0x7FFF0009,
+           TIP_COOP_RESERVE = 0x7FFF000A, TIP_COOP_FLYTO = 0x7FFF000B, TIP_COOP_FLYOPT = 0x7FFF000C };
+
     std::string GetTooltipString() const
     {
+        if ( _toolTipId == TIP_COOP_CAMPAIGN )
+            return "Play the campaign with 1 to 3 friends, all in the same Host Station";
+        if ( _toolTipId == TIP_COOP_INVERTY )
+            return "Invert up-down steering (mouse and joystick) of aircraft, turrets and the Host Station";
+        // a '\n' makes the tooltip two lines
+        if ( _toolTipId == TIP_COOP_STYLE )
+            return "Remastered: new menus, fonts, HD textures, holographic map and new HUD\n"
+                   "Classic: the original look";
+        if ( _toolTipId == TIP_COOP_UISCALE )
+            return "Size of menus, windows, map and text (not the 3D view). 100% = no enlargement\n"
+                   "Auto = as if the screen were about 900 lines high. Applied on OK";
+        if ( _toolTipId == TIP_COOP_BARSCALE )
+            return "Size of the energy bar at the top of the screen, on top of the interface size\n"
+                   "Auto = its normal size; 150% = half as big again. Seen at the next mission";
+        if ( _toolTipId == TIP_COOP_VIEW )
+            return "How far you see. Min and x1: the original without and with Horizon Depth\n"
+                   "x1.5 and x2: only Remastered, not in normal multiplayer. Lower it if slow";
+        if ( _toolTipId == TIP_COOP_RESERVE )
+            return "Reserve Energy";
+        if ( _toolTipId == TIP_COOP_FLYTO )
+            return "Fly the Host Station to this location";
+        if ( _toolTipId == TIP_COOP_FLYOPT )
+            return "Teleport: the Host Station beams, as in the original game\n"
+                   "Flies: no teleport, it flies there as the enemy Host Stations do";
+        if ( _toolTipId == TIP_COOP_INTRO )
+            return "Play the intro video when the game starts";
+        if ( _toolTipId == TIP_COOP_FPS )
+            return "Box: VSync, in step with the monitor (no tearing). Slider: maximum frames per second\n"
+                   "Auto = the monitor's refresh rate. The game runs the same at any rate. Applied on OK";
         return Locale::Text::Tooltip(_toolTipId);
     }
     
@@ -2437,6 +2634,16 @@ public:
     NC_STACK_base *_skyObject  = NULL;
     
     int32_t _renderSectors = 0; // Render distance in sectors 
+    // COOP: how far is DRAWN, in times the Far view of the original (1, 1.5, 2): only what is drawn changes; the
+    // game logic (collisions far from the viewer, dodging, building explosions) goes on with _renderSectors. More than
+    // the original only in Remastered, with Far view on and not in a normal network game (nobody sees more there).
+    // As in the original the sky (a dome of 3600) hides what is behind it: cut at 3600 * view, in a circle, and black before
+    static constexpr float VIEW_EDGE = 3600.0, VIEW_FOGEND = 2100.0, VIEW_FOGLEN = 900.0;
+    static const int VIEW_HALF_MAX = 8; // sectors to each side: (2 * VIEW_EDGE + half a sector) / 1200 and one more
+    float ViewScale() const;
+    // the dark begins further (x2 with the dark of x3, as chosen on 24-11): a thinner black band before the edge
+    static constexpr float VIEW_DARK = 1.5;
+    float ViewPickLimit() const; // how far the mouse reaches in the 3D view: to where it is all black, as in the original
     
     NC_STACK_base *_beeBox = NULL;
     NC_STACK_skeleton *_colsubSkeleton  = NULL;
@@ -2471,6 +2678,9 @@ public:
     int32_t _timeStamp = 0;
     int32_t _frameTime = 0;
     uint32_t _framesElapsed = 0;
+    // COOP: cells of the units with BACT_STFLAG_ISVIEW, rebuilt once per frame (ypaworld_func145 was O(n²))
+    std::vector<Common::Point> _viewCells;
+    uint32_t _viewCellsFrame = UINT32_MAX;
     
     std::string _buildDate; 
     
@@ -2608,6 +2818,49 @@ public:
     
     bool _prepareDebrief = false; // prepare debrief and do it? or exit without
     bool _gameWasNetGame = false;
+    bool _gameWasCoopCampaign = false; // COOP: the finished net game was a campaign level
+    // Metropolis Dawn: Resistance -> Ghorkov -> Taerkasten in one exe (yw_func2.cpp)
+    std::string _campaignEnv;          // env dir of the running campaign ("" = base game)
+    std::string _campaignNext;         // its final level was won: switch to this env after the debriefing
+    bool _campaignSwitching = false;   // SwitchCampaign reopening the shell (keep the net session)
+    static std::string CampaignNextEnv(const std::string &env, int levelID);
+    static int CampaignIndex(const std::string &env);        // 0 Resistance, 1 Ghorkov, 2 Taerkasten
+    static std::string CampaignEnvOf(int idx);               // "base" for 0 (for _campaignNext)
+    static std::string CampaignTitle(int idx);
+    static int CampaignMaxReached(const std::string &user);  // furthest campaign this commander reached
+    static void CampaignSetMaxReached(const std::string &user, int idx);
+    bool _campaignBtnShown = false;                          // map: "Campaign: x" button (back to earlier ones)
+    bool SwitchCampaign(const std::string &envArg);
+    // COOP 15-11: one commander for the three campaigns: one profile list, each profile
+    // remembers its campaign (save/<name>/coop_campaign.txt), its own stats and playing time go
+    // with it from campaign to campaign; new / start-again / delete act on the three
+    std::string _campaignSwitchUser;   // SwitchCampaign: after saving the current one, go on with this profile
+    bool _campaignSwitchNoSave = false; // SwitchCampaign: do not save the current profile (it was just wiped)
+    // COOP 24-11: a copilot goes to the host's campaign only while in the session. That switch does not count as
+    // reached (Ghorkov/Taerkasten were unlocked for it in one player) nor as its campaign (it stayed there after
+    // the session and at the next start-up); when the session is closed it goes back to its own.
+    enum { CAMPSWITCH_NORMAL = 0, CAMPSWITCH_COOPTOHOST = 1, CAMPSWITCH_COOPBACK = 2 };
+    int _campaignSwitchCoop = CAMPSWITCH_NORMAL; // SwitchCampaign: why (for _campaignNext)
+    std::string _coopOwnCampaignEnv;   // copilot: its own campaign ("base" for the Resistance) while in the host's
+    void CoopBackToOwnCampaign();      // copilot, session closed: back to it (between frames, main.cpp)
+    static void CampaignPinMaxReached(const std::string &user); // write the furthest one now if it is not written
+    static bool CampaignCanStart(const std::string &envDir); // at start-up: it has a profile to start with
+    static int CampaignOfProfile(const std::string &user, int current); // where this commander plays
+    static void CampaignSetProfile(const std::string &user, int idx);
+    static int CampaignPlayerOwner(int idx);                 // the player's side: 1 Resistance, 6 Ghorkov, 4 Taerkasten
+    static void CampaignWipeProfile(const std::string &user, bool currentToo, const std::string &currentEnv);
+    void ListAllProfiles();                                  // the profiles of the three campaigns, once each
+    // "New campaign unlocked" screen, after the final level of a campaign (yw_brif.cpp)
+    bool _campaignUnlockNew = false;   // the campaign in _campaignNext was reached for the first time
+    bool _campaignUnlockOn = false;
+    uint32_t _campaignUnlockT0 = 0;
+    SDL_Surface *_campaignUnlockPic[2] = {NULL, NULL};
+    void CampaignUnlockStart();
+    void CampaignUnlockStop();
+    void CampaignUnlockInput(TInputState *inpt);
+    void CampaignUnlockDraw();
+    // Multiplayer debriefing (scores per player) instead of the campaign one
+    bool NetDebrief() const { return _gameWasNetGame && !_gameWasCoopCampaign; }
     uint8_t _userOwnerIdWasInNetGame = 0;
     
     Common::PlaneBytes _lvlTypeMap;
@@ -2657,6 +2910,241 @@ public:
     uint32_t _netUpdateTimeStamp = 0;
     bool _isNetGame = false;
     bool _isNetGameStarted = false;
+    int _coopGunHitAt = -100000;  // when my machine gun last hit a unit / last reached nothing (visor)
+    int _coopGunMissAt = -100000;
+    bool _hdFxBullet = false;     // a machine gun impact is starting its effects: no explosion for it
+    int _coopGunAllyAt = -100000; // ... last hit one of ours (a player's bullets do)
+    bool _isCoop = false;         // net.coop: everybody commands the Resistance station
+    // COOP campaign with "Station: flies": the shared station does not teleport
+    bool CoopFlyOn() const { return _isCoop && _GameShell && _GameShell->coopFly && _GameShell->netCoopMode == UserData::NETMODE_COOPCAMPAIGN; }
+    int _coopStationOwner = 1;    // owner of the shared station: the level's first one (1 in the Resistance campaign, 6 or 4 in Metropolis Dawn)
+    bool _coopCopilot = false;    // coop and this machine does not simulate the station
+    bool _coopCampaign = false;   // coop on a campaign level: the station machine also runs the AI stations
+    bool _coopRemoteOrder = false;// station owner is executing a copilot order
+    int _coopSquadsPending = 0;   // copilot: new squads asked of the station owner and not arrived yet
+    std::map<uint32_t, std::vector<uint32_t>> _coopNvOrphans; // coop: leader id -> new units that arrived before it
+    uint32_t _coopSquadsUntil = 0;// copilot: SDL_GetTicks when those are given up (no energy, refused...)
+    int32_t _coopStateTimer = 0;
+    int _coopPauseRequest = 0;    // +1 pause / -1 resume, received from the other player
+    bool _coopEndSent = false;    // coop campaign: UAMSG_COOPEND already sent
+    int _coopEndState = 0;        // copilot: level state received, applied after the frame's UI
+    int _coopEndGate = 0;
+    bool _coopEndAcked = false;   // station: every copilot in the session confirmed the end
+    std::vector<std::string> _coopEndAckBy; // station: the copilots that confirmed it
+    std::vector<std::string> _coopReadyBy;  // station: the copilots ready to play this level (by name)
+    void CoopReadySet(const std::string &name);
+    bool CoopAllReady() const;
+    bool CoopEndAllAcked() const;
+    uint32_t _coopEndTime = 0;
+    // pieces of a received byte stream that came (they may come in any order)
+    struct TCoopPieces
+    {
+        std::map<uint32_t, uint32_t> got;
+        size_t bytes = 0;
+    };
+    TCoopPieces _coopHistoryGot, _coopSettingsGot, _coopSyncGot;
+    std::vector<uint8_t> _coopSyncIn;        // copilot: the host's sync summary being received (UAMSG_COOPSYNC)
+    std::set<uint32_t> _coopSyncPrevBad;     // copilot: what differed in the previous check (repeated ones get a *)
+    uint32_t _coopSyncNext = 0;              // host: when to send the next one (SDL ticks)
+    uint32_t _coopSectorsNext = 0;           // host: when to send the next UAMSG_COOPSECTORS (SDL ticks)
+    std::map<int, uint8_t> _coopSectorsPrevBad; // copilot: cells (y * w + x) whose owner differed from the host's last time, and the host's owner
+    void CoopSendSectors();
+    void CoopApplySectors(const struct uamessage_coopSectors *m);
+    void CoopNetDiag();                      // NETSTAT line, and the host's sync summary
+    std::vector<uint8_t> CoopSyncSummary();  // what this machine has, in the UAMSG_COOPSYNC format
+    void CoopSyncCompare(const std::vector<uint8_t> &host); // copilot: log what differs
+    std::vector<uint8_t> _coopHistoryIn;     // copilot: the station's level history being received
+    bool _coopHistoryDone = false;
+    std::vector<uint8_t> _coopSettingsIn; // copilot: the host's protos + buddies (settings file)
+    struct TCoopLogIn
+    {
+        std::vector<uint8_t> Data;
+        TCoopPieces Got;
+    };
+    std::map<std::string, TCoopLogIn> _coopLogFileIn; // station owner: each copilot's ypa_log.txt by name (UAMSG_COOPLOGFILE; several may come at once)
+    std::string CoopLogWho(const std::string &name); // station owner: "copilot" (the first), "copilot2", "copilot3"
+    void CoopSendLogData(const std::vector<uint8_t> &packed);              // copilot: send a packed log to the station owner
+    void CoopArchiveLevelLog();              // end of a net level: keep this level's log (copilot: and send it)
+    void CoopSendPendingLogs();              // copilot, start of a level: logs that could not be sent before
+    size_t _coopLogLevelStart = 0;           // size of ypa_log.txt when the level loaded
+    void CoopPackKillSeq(struct uamessage_coopEnd *m);
+    void CoopFillNames();
+    bool _coopSettingsDone = false;
+    void CoopSendSettings();
+    void CoopSendSettingsPieces(); // COOP 08-11: the last settings sent, again (the copilot asks when a piece was lost)
+    std::vector<uint8_t> _coopSettingsSent; // host: what CoopSendSettings sent
+    uint32_t _coopSettingsAskTicks = 0;     // copilot: when it last asked for them again
+    bool CoopApplySettings();
+    void CoopHostRestart();            // Restart in the Esc menu (coop: everyone to the map, then the level again)
+    void CloseDevLevels(const std::string &from); // levels 98/99 (developers') open and not won: closed
+    // COOP 24-11: a level already won starts as in one player, from the host's .fin (the state when it was won).
+    // The host sends it at the end of the settings (before UAMSG_LOAD) and both load it as a join in progress.
+    std::string _coopFinText;          // host: the .fin sent with the settings; copilot: the one that came
+    int _coopFinLevel = 0;             // ... for this level
+    bool _coopFinLoading = false;      // inside func179 with it
+    void CoopTakeFinFromSettings();    // copilot: cut the .fin off the settings before they are parsed
+    bool _coopEndFromStation = false; // copilot: the level ended because the station machine said so
+    bool _coopBackToLobby = false;    // coop campaign: the level ended and the session goes on in the lobby
+    void CoopKeepSession();
+    // COOP map: the host's briefing on both machines
+    enum { COOPBRIEF_OPEN = 1, COOPBRIEF_CANCEL = 2, COOPBRIEF_MOVIEEND = 3 };
+    void CoopSendBrief(int cmd, int level, const std::string &movie);
+    void CoopOpenBriefing(int level);   // copilot: the briefing the host opened
+    void CoopPlayBriefMovie();          // the video before the briefing, host decides
+    int _coopBriefPending = 0;          // copilot: level whose briefing the host opened
+    std::string _coopBriefMovie;        // copilot: the host's video for it (empty: none)
+    bool _coopMovieStop = false;        // copilot: the host ended the video
+    // COOP map: the copilot shows the host's progress; its own is kept for its profile
+    void CoopSendMapState();
+    void CoopApplyMapState(const uint8_t *status, int selected);
+    void CoopRestoreOwnMap();
+    void CoopSwapOwnMap();              // own <-> shown (around saving the profile)
+    std::string CoopMapNamesText();
+    bool _coopOwnMapSaved = false;
+    std::array<int, 256> _coopOwnMap;
+    int _coopHostSelected = -1;
+    int _coopMapLastSel = -1;
+    uint32_t _coopMapSendTime = 0;
+    static constexpr int COOP_MAXPLAYERS = 4;
+    std::vector<uint8_t> _coopKillSeq; // coop campaign: who (player slot) made each player kill, in history order (debriefing counts up)
+    int32_t _coopKills[COOP_MAXPLAYERS] = {0};  // coop campaign: kills of the units driven by [0] station player, [1..] copilots (slots of _coopPlayers)
+    std::string _coopNames[COOP_MAXPLAYERS];    // their names, kept for the debriefing
+    // COOP4: who is who during a level. The host's slots (_coopPlayers), the same on every machine (UAMSG_COOPROSTER)
+    std::string _coopRoster[COOP_MAXPLAYERS];
+    // unit gid -> the other players that look through it (UAMSG_VIEWER), the last one in at the back. With 3 or
+    // more, BACT_STFLAG_ISVIEW stays while somebody is left (one leaving the station cleared the host's mark)
+    std::map<uint32_t, std::vector<std::string>> _coopViewBy;
+    void CoopViewSet(NC_STACK_ypabact *bact, const std::string &name, bool view);
+    void CoopViewForget(const std::string &name); // a player left the session
+    void CoopResendView();                        // my unit again (UAMSG_VIEWER) for one who came later
+    uint32_t _coopRosterNext = 0;                // host: when to send it again (SDL ticks)
+    void CoopRosterTick();                       // host: send it when it changes, and every 5 s
+    int CoopMySlot() const;                      // my slot in _coopRoster
+    std::string CoopMyName() const;              // my name in the session
+    int CoopPlayerIn(const NC_STACK_ypabact *bact) const; // slot of the player in that unit (me too), -1 nobody
+    std::vector<int> CoopPlayersIn(const NC_STACK_ypabact *bact) const; // all of them (several in the station)
+    // COOP4: colour of each player slot (the debriefing's: cyan, orange, green, magenta)
+    static SDL_Color CoopPlayerColor(int slot)
+    {
+        static const SDL_Color pcs[COOP_MAXPLAYERS] = {{110, 214, 255, 255}, {255, 170, 70, 255}, {130, 230, 120, 255}, {235, 130, 235, 255}};
+        return pcs[slot & 3];
+    }
+    int CoopRosterCount() const
+    {
+        int n = 0;
+        for (int s = 0; s < COOP_MAXPLAYERS; s++)
+            if ( !_coopRoster[s].empty() )
+                n++;
+        return n;
+    }
+    // COOP: each player his own colour everywhere, also with 2 (18-11; before, with 2, the side's colour)
+    bool CoopPlayerColors() const { return CoopRosterCount() >= 2; }
+    // debriefing rows: at least the two of before, more if a later slot has a name or kills
+    int CoopShownPlayers() const
+    {
+        int n = 2;
+        for (int p = 2; p < COOP_MAXPLAYERS; p++)
+            if ( !_coopNames[p].empty() || _coopKills[p] )
+                n = p + 1;
+        return n;
+    }
+    int CoopKillsTotal() const
+    {
+        int t = 0;
+        for (int p = 0; p < COOP_MAXPLAYERS; p++)
+            t += _coopKills[p];
+        return t;
+    }
+    void CoopClearKills()
+    {
+        for (int p = 0; p < COOP_MAXPLAYERS; p++)
+            _coopKills[p] = 0;
+        _coopKillSeq.clear();
+    }
+    std::vector<int> _debriefWeaponEnergy; // weapon energy / unit shield when the level ended (DeleteLevel),
+    std::vector<int> _debriefVhclShield;   // for the upgrades of the debriefing
+    void CoopSendHistory();
+
+    // COOP campaign: join in progress. A copilot connects while the host plays a
+    // level: the host holds the game, sends the level state (savegame format) and
+    // UAMSG_LOAD; the copilot loads the level file and then that state.
+    enum { COOPJIP_NONE = 0, COOPJIP_WAITREQ = 1, COOPJIP_WAITSYNC = 2 };
+    int _coopJipState = COOPJIP_NONE;  // host: a copilot is joining (the game is held)
+    std::string _coopJipName;          // host: who
+    uint32_t _coopJipTicks = 0;        // host: SDL ticks when it began (timeout)
+    bool _coopJipWasPaused = false;    // host: the players had paused it themselves
+    bool _coopJipRelease = false;      // host: let the game go on at the next frame
+    bool CoopJipBegin(const std::string &name);     // host, RECVMSG_CREATEPLAYER in a level
+    void CoopJipSendLevel(const std::string &name); // host, the copilot asked for the level
+    void CoopJipFinish();                           // host, the copilot is in the level
+    void CoopJipAbort(const char *why);
+    void CoopJipFrame();                            // host, every frame while held
+    // COOP4: one joins at a time; the others who connect meanwhile wait here (no WELCOME yet)
+    std::vector<std::string> _coopJipQueue;        // host
+    // COOP 24-11: "<name> has left the game (why)" for the ones who stay, in the NET STATUS box (yw_NetDrawStats)
+    struct CoopLeaveNote { std::string text; uint32_t until; };
+    std::vector<CoopLeaveNote> _coopLeaveNotes;
+    std::vector<std::string> _coopQuitNames;       // they pressed Exit (UAMSG_EXIT): "quit", not "connection lost"
+    void CoopNoteLeave(const std::string &name, int netType);
+    bool _coopJipPausedOthers = false;             // host: the copilots already playing got a pause for it
+    void CoopJipNext();                            // host: the next one in the queue, if any
+    void CoopJipLobbyWelcome(const std::string &name); // host: what a player gets in the lobby
+    bool CoopJipWrite(const std::string &file);     // the level state, savegame format
+    int _coopJipExpect = 0;            // copilot: the host plays this level (COOPMODE inGame)
+    bool _coopJipHostMap = false;      // copilot: ... started from the shared map
+    bool _coopJipReqSent = false;      // copilot: UAMSG_COOPJIP sent
+    std::vector<uint8_t> _coopJipIn;   // copilot: the level state being received (its whole size)
+    std::map<uint32_t, uint32_t> _coopJipGot; // copilot: pieces of it that came (offset, length)
+    size_t _coopJipBytes = 0;          // copilot: bytes of it that came
+    int _coopJipLoadWait = 0;          // copilot: UAMSG_LOAD came before the whole state, for this level
+    uint32_t _coopJipLoadTicks = 0;    // copilot: when
+    void CoopJipInReset() { _coopJipIn.clear(); _coopJipGot.clear(); _coopJipBytes = 0; _coopJipLevel = 0; _coopJipLoadWait = 0; }
+    int _coopJipLevel = 0;             // copilot: its level once complete (0 = not yet)
+    bool _coopJipUse = false;          // copilot: UAMSG_LOAD came for it, func179 uses it
+    bool _coopJipLoading = false;      // copilot: inside func179 with it
+    uint32_t _coopJipGraceUntil = 0;   // copilot: no "Request Update" before this _timeStamp
+    void CoopJipShellFrame();          // copilot: in the lobby, ask for the level
+    bool CoopJipLoadWorld(const std::vector<MapRobo> &robos);
+    void CoopCopilotTakeStation();     // copilot: command the shared station (UI, camera)
+    uint32_t _coopHostHeardTicks = 0;  // copilot: SDL ticks of the last message from the host (owner 1)
+    uint32_t _coopKeepAliveTicks = 0;  // host: last keep-alive sent while paused
+    void CoopCopilotHostCheck();       // copilot in a level: the host is gone -> main menu, says why
+    void CoopPausedKeepAlive();        // host, paused: tell the copilot it is still there
+    // filled by World::Parsers::CoopJipParser (begin_coopjip)
+    struct TCoopJipGun { uint32_t robo; int idx; uint32_t gun; };
+    uint32_t _coopJipBactId = 0;
+    std::vector<TCoopJipGun> _coopJipGuns;
+    std::vector<TConstructInfo> _coopJipBuilds;
+
+    // COOP players as the station machine sees them: [0] itself, [1..] the copilots, found by name
+    // (they all share the network owner 0). A slot is reused once its player has left the session.
+    struct TCoopPlayer
+    {
+        std::string Name;
+        uint32_t DriveID = 0;          // unit this copilot drives
+        uint32_t DriveSession = 0;
+        uint32_t DriveLastMsg = 0;     // last state from it (timeout)
+        int32_t DriveApplied[4] = {0}; // part of its energy changes already applied
+        uint32_t DriveLostID = 0;      // drive given back to the AI because it went silent (a cut): its state, if it comes
+        uint32_t DriveLostSession = 0; // back, takes the unit again (the copilot was never told and goes on driving it)
+    };
+    std::array<TCoopPlayer, COOP_MAXPLAYERS> _coopPlayers;
+    int CoopSlotOf(const std::string &name, bool create);
+
+    // COOP driving, copilot: the unit it asked for / drives. The session carries a tag of its
+    // name in the high half, so a GRANT/DENY broadcast for another copilot never matches.
+    uint32_t _coopDriveID = 0;
+    uint32_t _coopDriveSession = 0;
+    uint32_t _coopRoboHitTime = 0;     // COOP (HUD): last time an enemy hit the player station (flash of its gauge)
+    uint8_t _coopRoboHits = 0;         // hits counter, sent to the copilot in COOPSTATE (pad)
+    uint8_t _coopRoboHitsSeen = 0;
+    bool _coopRoboHitsInit = false;
+    uint32_t _coopDriveDenied = 0;     // copilot: do not ask again for this unit while looking through it
+    uint32_t _coopDriveSentStamp = 0;  // copilot: last state sent
+    int _coopDriveScope = 0;           // copilot: >0 while simulating the driven unit (may broadcast)
+    int32_t _coopDriveSum[4] = {0};    // copilot: energy changes made by its simulation (unit, station, life, move)
+    int32_t _coopDriveSimStart[4] = {0};
+    uint32_t _coopDriveEchoStamp = 0;  // copilot: last ACT_ECHO of the unit it drives (its energy comes from there, not VHCLDATA)
     int32_t _netFlushTimer = 0;
 
     bool _netInfoOverkill = false;
@@ -2688,6 +3176,7 @@ public:
     
     int32_t _profileFramesCount = 0;   
     std::array<uint32_t, PFID_MAX> _profileVals = Common::ArrayInit<uint32_t, PFID_MAX>(0);
+    uint32_t _coopSlowRoboT = 0, _coopSlowRoboID = 0; // COOP: the slowest station update of the frame (COOP SLOW PARTS)
     std::array<uint32_t, PFID_MAX> _profileMax = Common::ArrayInit<uint32_t, PFID_MAX>(0);
     std::array<uint32_t, PFID_MAX> _profileMin = Common::ArrayInit<uint32_t, PFID_MAX>(0);
     std::array<uint32_t, PFID_MAX> _profileTotal = Common::ArrayInit<uint32_t, PFID_MAX>(0);
@@ -2744,6 +3233,7 @@ public:
     int32_t _beamEnergyAdd = 0;
     int32_t _beamEnergyCapacity = 0;
     int32_t _beamEnergyCurrent = 0;
+    int32_t _coopOwnBeamEnergy = -1; // COOP copilot: its own beam gate capacity, while it plays with the host's (-1: none)
     
     bool _easyCheatKeys = false;
 

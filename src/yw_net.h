@@ -61,7 +61,26 @@ enum UAMSG
     UAMSG_STARTPROBLEM = UAMSG_BASE + 40,
     UAMSG_ENDPROBLEM = UAMSG_BASE + 41,
     //UAMSG_CD = UAMSG_BASE + 42,
-    UAMSG_SCORE = UAMSG_BASE + 43
+    UAMSG_SCORE = UAMSG_BASE + 43,
+    UAMSG_COOPORDER = UAMSG_BASE + 44, // coop: copilot -> station owner, a user order
+    UAMSG_COOPSTATE = UAMSG_BASE + 45, // coop: station owner -> copilots, station batteries
+    UAMSG_COOPTARGETS = UAMSG_BASE + 46, // coop: station owner -> copilots, unit targets and waypoints
+    UAMSG_COOPPAUSE = UAMSG_BASE + 47,   // coop: shared pause, any player
+    UAMSG_COOPDRIVE = UAMSG_BASE + 48,   // coop: the copilot drives a unit of the shared station
+    UAMSG_COOPEND = UAMSG_BASE + 49,     // coop campaign: the station machine ended the level
+    UAMSG_COOPHISTORY = UAMSG_BASE + 50, // coop campaign: the station's level history (debriefing)
+    UAMSG_COOPSETTINGS = UAMSG_BASE + 51, // coop campaign: the host's unit/weapon/building state and buddies
+    UAMSG_COOPMAP = UAMSG_BASE + 52, // coop campaign: the host takes both players to the campaign map
+    UAMSG_COOPBRIEF = UAMSG_BASE + 53, // coop campaign: the host opened/closed a briefing, its video ended
+    UAMSG_COOPMAPSTATE = UAMSG_BASE + 54, // coop campaign: the host's campaign map (progress, pointed level)
+    UAMSG_COOPMODE = UAMSG_BASE + 55, // lobby: the session mode the host chose (normal / coop / coop campaign)
+    UAMSG_COOPLOG = UAMSG_BASE + 56, // coop: station owner -> copilots, a message of the shared station's log (text + voice)
+    UAMSG_COOPLOGFILE = UAMSG_BASE + 57, // coop: copilot -> station owner, its env/ypa_log.txt after each level (diagnosis)
+    UAMSG_COOPJIP = UAMSG_BASE + 58,     // coop campaign, join in progress: copilot -> host "send me the level"
+    UAMSG_COOPJIPDATA = UAMSG_BASE + 59, // coop campaign, join in progress: host -> copilot, the level state (pieces)
+    UAMSG_COOPSYNC = UAMSG_BASE + 60,    // coop: host -> copilot every 60 s, what it has (units, buildings, sectors) to log differences
+    UAMSG_COOPROSTER = UAMSG_BASE + 61,  // coop4: host -> copilots, the players by slot (names; the slot gives each one's colour)
+    UAMSG_COOPSECTORS = UAMSG_BASE + 62  // coop: host -> copilots every few seconds, the owner of every sector (the host decides)
 };
 
 struct uamessage_base
@@ -227,6 +246,7 @@ struct uamessage_bldVhcl : uamessage_base
     };
 
     bldVhcl vhcl[8];
+    uint32_t hostID = 0; // COOP: a campaign level may have several stations of one owner
 };
 
 struct uamessage_viewer : uamessage_base
@@ -249,11 +269,12 @@ struct uamessage_hostDie : uamessage_base
     uint32_t killer = 0;
     uint8_t killerOwner = 0;
     uint8_t hdp[3] = {0};
+    uint32_t hostID = 0; // COOP: a campaign level may have several stations of one owner
 };
 
 struct uamessage_message : uamessage_base
 {
-    char message[64] = {0};
+    char message[256] = {0}; // COOP: 64 -> 256 (lobby chat up to 200 characters)
 };
 
 struct uamessage_kick : uamessage_base
@@ -412,6 +433,190 @@ struct uamessage_cd : uamessage_base
 struct uamessage_score : uamessage_base
 {
     std::array<World::TPlayerStatus, World::CVFractionsCount> status;
+};
+
+// Coop ("copilot"): two players command the same station. The station owner
+// simulates it; the copilot mirrors it and sends its orders with this message.
+struct uamessage_coopOrder : uamessage_base
+{
+    enum
+    {
+        ACTION_FILLMODE = 1000, // protoID = new fill mode
+        ACTION_AGGRESSION,      // selectID = commander, protoID = aggression
+        ACTION_REORG,           // selectID = unit, protoID = ReorganizeGroup mode, targetID = bact_arg109.field_4
+    };
+
+    int32_t action = 0;     // World::DOACTION_* or ACTION_*
+    int32_t protoID = 0;
+    int32_t energy = 0;
+    uint32_t selectID = 0;  // gid, 0 = none
+    uint32_t targetID = 0;  // gid, 0 = none
+    int32_t sectX = -1;     // -1 = no target sector
+    int32_t sectY = -1;
+    vec3d point;
+};
+
+// Targets are not part of VHCLDATA: without this the copilot map shows stale lines.
+// data = packed records (coopTargetRec, followed by wpCount waypoints of 2 floats x,z)
+struct coopTargetRec
+{
+    uint32_t id;
+    uint8_t ptype;      // BACT_TGT_TYPE_*
+    uint8_t stype;
+    uint8_t wpFlags;    // 1 = waypoints, 2 = cycle
+    uint8_t wpCount;
+    int16_t curWp;
+    int16_t pad;
+    uint32_t pID;       // gid when ptype is unit
+    float px, pz;
+    uint32_t sID;
+    float sx, sz;
+};
+
+struct uamessage_coopTargets : uamessage_base
+{
+    static constexpr size_t MAXDATA = 16384;
+
+    uint32_t roboID = 0;
+    uint32_t size = 0;  // whole message size in bytes
+    uint32_t count = 0;
+    uint8_t data[MAXDATA];
+};
+
+struct uamessage_coopRoster : uamessage_base
+{
+    char names[4][32] = {{0}}; // [0] the host, [1..3] copilots (NC_STACK_ypaworld::_coopPlayers slots); empty = free
+};
+
+struct uamessage_coopPause : uamessage_base
+{
+    uint8_t paused = 0;
+    uint8_t pp[3] = {0};
+};
+
+struct uamessage_coopLog : uamessage_base
+{
+    uint32_t unit = 0;   // gid of the unit the message is about (0 = none)
+    int32_t id = 0;      // robo_arg134::field_4
+    int32_t pr1 = 0;
+    int32_t pr2 = 0;
+    int32_t pr3 = 0;
+    int32_t pri = 0;
+};
+
+struct uamessage_coopMode : uamessage_base
+{
+    int32_t mode = 0; // UserData::NETMODE_*
+    char campaign[16] = {0}; // Metropolis Dawn: the host's campaign env ("" = Resistance)
+    int32_t inGame = 0;  // join in progress: the host is playing this level now (0 = in the lobby/map)
+    int32_t hostMap = 0; // join in progress: the host started it from the shared campaign map
+    int32_t difficulty = 1; // coop campaign: UserData::COOPDIFF_*
+    int32_t fly = 0;        // coop campaign: the station flies instead of teleporting
+};
+
+// Join in progress (coop campaign): the copilot asks for the running level
+struct uamessage_coopJip : uamessage_base
+{
+    int32_t cmd = 0;   // 1 = request; 2 = send the settings again (a piece was lost, 08-11)
+    int32_t level = 0; // the level the copilot was told about (COOPMODE inGame)
+};
+
+struct uamessage_coopMapState : uamessage_base
+{
+    int32_t selected = 0;      // level the host points at
+    uint8_t status[256] = {0}; // TMapRegionInfo::STATUS_* of every level
+};
+
+struct uamessage_coopBrief : uamessage_base
+{
+    int32_t cmd = 0;   // NC_STACK_ypaworld::COOPBRIEF_*
+    int32_t level = 0;
+    char movie[128] = {0};
+};
+
+struct uamessage_coopMap : uamessage_base
+{
+    int32_t open = 1; // 1 open, 0 close; 2 = copilot -> host: I am on the map (restart)
+};
+
+struct uamessage_coopEnd : uamessage_base
+{
+    int32_t state = 0;   // TLevelInfo::STATE_*
+    int32_t gateID = 0;  // gate used to finish the level
+    int32_t kills[4] = {0}; // kills by each player: [0] station player, [1..] copilots (debriefing)
+    int32_t restart = 0; // level to start again at once (Restart in the exit menu), 0 = none
+    char names[4][32] = {{0}}; // their names
+    uint16_t seqLen = 0;  // player kills in history order: 2 bits per kill = who made it
+    uint8_t seq[512] = {0};
+};
+
+// The debriefing replays the level history: the copilot gets the station's one.
+// Sent in pieces; only the used part of data[] goes out.
+// Each machine works out a sector's owner from what it sees and sends it (UAMSG_SECTORENERGY); the last one
+// to arrive wins. After a cut they arrive in another order on each machine and the copilot keeps a different
+// owner for ever. Sent unguaranteed: a lost one is replaced by the next.
+static const int COOPSECTORS_MAX = 64 * 64;
+struct uamessage_coopSectors : uamessage_base
+{
+    uint32_t level = 0;
+    uint16_t w = 0;
+    uint16_t h = 0;
+    uint8_t owners[COOPSECTORS_MAX];
+};
+
+struct uamessage_coopHistory : uamessage_base
+{
+    uint32_t total = 0;
+    uint32_t offset = 0;
+    uint32_t len = 0;
+    uint8_t data[8000];
+};
+
+// The copilot asks to drive a unit; the station owner grants it (or not) and
+// stops simulating it. While driving, the copilot sends its position and the
+// energy changes its simulation made (running totals, so a lost packet does not
+// lose energy). Damage and death stay with the station owner.
+struct uamessage_coopDrive : uamessage_base
+{
+    enum
+    {
+        ACT_REQUEST = 1, // copilot -> owner
+        ACT_RELEASE,     // copilot -> owner
+        ACT_GRANT,       // owner -> copilot
+        ACT_DENY,        // owner -> copilot
+        ACT_STATE,       // copilot -> owner, at net update rate
+        ACT_ECHO         // owner -> copilot, at net update rate: what it has applied (sum) and the energies then (now)
+    };
+
+    uint8_t action = 0;
+    uint8_t alive = 0;      // STATE: the copilot simulates it (else only holds the view)
+    uint8_t interp = 0;     // STATE: rec was baked for interpolation
+    uint8_t pad = 0;
+    uint32_t unitID = 0;
+    uint32_t session = 0;
+    uint32_t diffTime = 0;
+    int32_t sum[4] = {0};   // STATE: unit energy, station energy, battery life, battery move (ECHO: the part applied)
+    int32_t now[4] = {0};   // ECHO: those four on the owner, with sum already in them
+    vhcldataE rec;
+};
+
+struct uamessage_coopState : uamessage_base
+{
+    uint32_t roboID = 0;
+    int32_t energyLife = 0;
+    int32_t energyMove = 0;
+    int32_t roboState = 0;
+    uint8_t fillMode = 0;
+    uint8_t loadFlags = 0;
+    uint8_t lossFlags = 0;
+    uint8_t pad = 0;
+    int32_t commCount = 0; // next squad number: the copilot regroups locally with the same ids
+    int32_t reloadPS = 0;  // energy reload per second (shown in the energy window)
+    int32_t energyMax = 0;   // the copilot created the station with ITS profile's max energy:
+    int32_t reloadConst = 0; // take the host's (campaign progress of the host)
+    int32_t flying = 0;      // the station is flying to (flyX, flyZ)
+    float flyX = 0.0;
+    float flyZ = 0.0;
 };
 
 

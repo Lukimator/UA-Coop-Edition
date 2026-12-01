@@ -9,6 +9,8 @@
 #include <deque>
 #include <atomic>
 #include <unordered_map>
+#include <unordered_set>
+#include <map>
 
 
 #define ZNDNET_BUFF_SIZE     4096
@@ -37,6 +39,7 @@
 #include "addrseq.h"
 #include "sendstorage.h"
 #include "netuser.h"
+#include <map>
 #include "netsession.h"
 #include "inpacket.h"
 #include "utils.h"
@@ -152,6 +155,33 @@ protected:
     void ConfirmQueueCheck();
     void ConfirmReceive(AddrSeq _seq);
     void PendingCheck();
+
+    // COOP-DEBUG: detect out-of-order / duplicate messages per sender
+    void DbgCheckOrder(const IPaddress &addr, uint32_t seq);
+    std::map<uint64_t, uint32_t> dbgLastSeq;
+
+    // COOP (15-11): budget of resends per address (ConfirmQueueCheck) and its log, a few lines a second
+    struct ResendBudget
+    {
+        int64_t  tokens = 0;
+        uint64_t last = 0;
+    };
+    std::map<uint64_t, ResendBudget> resendBudget;
+    uint64_t resendLogSec = 0;
+    int resendLogN = 0;
+    int resendLogSkipped = 0;
+    int resendHeld = 0;
+
+    // COOP: a reliable packet whose DELIVERED got lost is sent again in full 15 s
+    // later; the game must not get it twice. The last ones per sender address.
+    struct DeliveredSeqs
+    {
+        std::unordered_set<uint32_t> seen;
+        std::deque<uint32_t> order;
+    };
+    std::map<uint64_t, DeliveredSeqs> deliveredSeqs;
+    bool AlreadyDelivered(const IPaddress &addr, uint32_t seq); // records it if new
+    void Delivered_Clear(const IPaddress &addr);
     void ConfirmRetry(AddrSeq _seq, uint32_t from, uint32_t to);
 
     void Confirm_Clear(const IPaddress &addr);

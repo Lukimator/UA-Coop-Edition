@@ -341,39 +341,55 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
         else
             arg136.vect *= 300.0 / v89;
 
-        ypaworld_arg136 arg136_1;
+        // COOP: better dodging only in coop games (CoopDodgeRays); single player keeps the original
+        bool coopAI = !isViewer && CoopBetterAI();
+        bool coopClimb = false;
+        float coopRay = 300.0;
+        float coopSide = 300.0;
 
+        ypaworld_arg136 arg136_1;
         arg136_1.isect = 0;
         arg136_1.flags = 0;
 
-        if ( isViewer || _status_flg & BACT_STFLAG_DODGE_RIGHT || (v90 && v82) )
-        {
-            arg136_1.stPos = _old_pos;
-
-            arg136_1.vect.x = arg136.vect.x * 0.93969 - arg136.vect.z * 0.34202;
-            arg136_1.vect.y = arg136.vect.y;
-            arg136_1.vect.z = arg136.vect.z * 0.93969 + arg136.vect.x * 0.34202;
-
-            _world->ypaworld_func136(&arg136_1);
-        }
-
         ypaworld_arg136 arg136_2;
-
         arg136_2.isect = 0;
         arg136_2.flags = 0;
 
-        if ( isViewer || _status_flg & BACT_STFLAG_DODGE_LEFT || (v90 && v82) )
+        if ( coopAI )
         {
-            arg136_2.stPos = _old_pos;
-            arg136_2.vect.x = arg136.vect.x * 0.93969 + arg136.vect.z * 0.34202;
-            arg136_2.vect.y = arg136.vect.y;
-            arg136_2.vect.z = arg136.vect.z * 0.93969 - arg136.vect.x * 0.34202;
-
-            _world->ypaworld_func136(&arg136_2);
+            coopRay = CoopDodgeRays(arg136, arg136_1, arg136_2, v89, a2a, v88, coopClimb);
+            coopSide = coopRay * 0.75;
         }
+        else
+        {
 
-        if ( isViewer || !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) || (v90 && v82) )
-            _world->ypaworld_func136(&arg136);
+
+            if ( isViewer || _status_flg & BACT_STFLAG_DODGE_RIGHT || (v90 && v82) )
+            {
+                arg136_1.stPos = _old_pos;
+
+                arg136_1.vect.x = arg136.vect.x * 0.93969 - arg136.vect.z * 0.34202;
+                arg136_1.vect.y = arg136.vect.y;
+                arg136_1.vect.z = arg136.vect.z * 0.93969 + arg136.vect.x * 0.34202;
+
+                _world->ypaworld_func136(&arg136_1);
+            }
+
+
+
+            if ( isViewer || _status_flg & BACT_STFLAG_DODGE_LEFT || (v90 && v82) )
+            {
+                arg136_2.stPos = _old_pos;
+                arg136_2.vect.x = arg136.vect.x * 0.93969 + arg136.vect.z * 0.34202;
+                arg136_2.vect.y = arg136.vect.y;
+                arg136_2.vect.z = arg136.vect.z * 0.93969 - arg136.vect.x * 0.34202;
+
+                _world->ypaworld_func136(&arg136_2);
+            }
+
+            if ( isViewer || !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) || (v90 && v82) )
+                _world->ypaworld_func136(&arg136);
+        }
 
         int v18 = 0;
 
@@ -382,7 +398,7 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
 
         if ( arg136.isect )
         {
-            if ( v89 + v91 > arg136.tVal * 300.0 )
+            if ( v89 + v91 > arg136.tVal * coopRay )
             {
                 arg88.pos1 = arg136.skel->polygons[arg136.polyID].Normal();
 
@@ -392,7 +408,7 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
 
         if ( arg136_1.isect )
         {
-            if ( v89 + v91 > arg136_1.tVal * 300.0 )
+            if ( v89 + v91 > arg136_1.tVal * coopSide )
             {
                 arg88.pos1 += arg136_1.skel->polygons[arg136_1.polyID].Normal();
 
@@ -402,7 +418,7 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
 
         if ( arg136_2.isect )
         {
-            if ( v89 + v91 > arg136_2.tVal * 300.0 )
+            if ( v89 + v91 > arg136_2.tVal * coopSide )
             {
                 arg88.pos1 += arg136_2.skel->polygons[arg136_2.polyID].Normal();
 
@@ -421,30 +437,33 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
             _status_flg &= ~BACT_STFLAG_LCRASH;
         }
 
-        if ( !arg136.isect && !arg136_1.isect && !arg136_2.isect )
+        if ( !coopAI )
         {
-            _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
-            _status_flg |= BACT_STFLAG_MOVE;
-        }
-
-        if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
-        {
-            if ( arg136_1.isect == 1 && arg136_2.isect == 1 )
+            if ( !arg136.isect && !arg136_1.isect && !arg136_2.isect )
             {
-                if ( arg136_1.tVal >= arg136_2.tVal )
-                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
-                else
-                    _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+                _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+                _status_flg |= BACT_STFLAG_MOVE;
             }
 
-            if ( arg136_1.isect == 1 && !arg136_2.isect )
-                _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+            if ( !(_status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT)) )
+            {
+                if ( arg136_1.isect == 1 && arg136_2.isect == 1 )
+                {
+                    if ( arg136_1.tVal >= arg136_2.tVal )
+                        _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                    else
+                        _status_flg |= BACT_STFLAG_DODGE_RIGHT;
+                }
 
-            if ( !arg136_1.isect && arg136_2.isect == 1 )
-                _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                if ( arg136_1.isect == 1 && !arg136_2.isect )
+                    _status_flg |= BACT_STFLAG_DODGE_RIGHT;
 
-            if ( !arg136_1.isect && !arg136_2.isect && arg136.isect == 1 )
-                _status_flg |= BACT_STFLAG_DODGE_LEFT;
+                if ( !arg136_1.isect && arg136_2.isect == 1 )
+                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
+
+                if ( !arg136_1.isect && !arg136_2.isect && arg136.isect == 1 )
+                    _status_flg |= BACT_STFLAG_DODGE_LEFT;
+            }
         }
 
         ypaworld_arg136 arg136_3;
@@ -502,6 +521,9 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
 
         if ( _status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT) )
             _target_dir.y = -0.2;
+
+        if ( coopClimb ) // COOP: boxed in on both sides, climb (negative y = up)
+            _target_dir.y = -0.8;
 
         if ( arg136_3.isect && arg136_3.tVal * _height < _radius && _fly_dir.y > 0.0 )
         {

@@ -54,15 +54,26 @@ enum
     TIMEOUT_CLI_RECV_MAX = 3,
 
     TIMEOUT_PENDING = 10000,
-    TIMEOUT_PENDING_GARANT = 3300,
-    TIMEOUT_GARANT = 15000,
+    TIMEOUT_PENDING_GARANT = 1000, // COOP: was 3300, and only two tries
+    TIMEOUT_GARANT = 2000,         // COOP: was 15000: a unit lost whole stayed unknown to the other side that long
     TIMEOUT_GARANT_MULTIPART = 3300,
+    TIMEOUT_GARANT_FAST = 250,     // COOP: since it was sent, if a later one has been confirmed
 
     TIMEOUT_CONNECT = 10000,
     TIMEOUT_USER = 15000,
     TIMEOUT_SESSION = 60000,
 
-    RETRY_GARANT = 2,
+    RETRY_GARANT = 8,              // COOP: same 15 s or so in all (was 2)
+
+    // COOP (15-11): a link cut of a few seconds left hundreds of messages pending; all of them sent again
+    // whole every 2 s, up to 8 times, on top of the normal traffic: more than the link takes, more losses,
+    // more resends (15000 in 30 s, 300 KB/s, pings of a minute for everybody). Now each try waits twice
+    // the one before (2, 4, 8, 16 s...) and the resends to one player have a budget.
+    TIMEOUT_GARANT_MAX = 16000,
+    RESEND_RATE = 48000,           // bytes per second of resends to one address
+    RESEND_BURST = 48000,
+    DELAY_USER_STATE = 1000,
+    DELAY_CONNECT_RETRY = 1000,
 
     DELAY_SESS_REQ = 5000,
 

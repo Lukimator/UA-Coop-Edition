@@ -7,6 +7,7 @@
 #include "yw_internal.h"
 #include "yw.h"
 #include "yw_net.h"
+#include "netdiag.h"
 
 #include "font.h"
 
@@ -14,6 +15,11 @@
 #include "ypagun.h"
 #include "windp.h"
 #include "world/analyzer.h"
+
+// COOP (Remastered HUD)
+enum { HUDV_CABIN, HUDV_MG, HUDV_WEAPON, HUDV_LOCKED, HUDV_FLAT }; // COOP (Remastered)
+void yw_RenderVector2DHud(NC_STACK_ypaworld *yw, UAskeleton::Data *wire, float posX, float posY, float m00, float m01, float m10, float m11, float scaleX, float scaleY, int role, SDL_Color flat);
+SDL_Color yw_HudAccent(NC_STACK_ypaworld *yw);
 
 
 extern uint32_t bact_id;
@@ -90,6 +96,703 @@ NC_STACK_ypaworld *dword_5BAA60; // For sort func
 
 ///////// up panel ///////////
 energPanel up_panel;
+static float s_barScale = 1.0; // COOP: see sb_0x451034__sub8
+static int s_barW = 0;
+
+// COOP (Remastered): the top bar is drawn in HD on the native layer (mock-up 5, style 11 per faction;
+// pictures in DATA/HDUI/TOP_*). The gauges are recorded instead of
+// emitting tiles and drawn after the bar (yw_DrawTopBarHd).
+struct TopGaugeHd
+{
+    int kind = 0;   // 0 absorption, 1 station battery, 2 create, 3 beam
+    int state = 2;  // 0 charging, 1 discharging, 2 no change, 3 switched off
+    int c1 = 0;     // ENERGY.FON colour tile of the first fill (0..f1)
+    float f1 = 0.0;
+    int c2 = 0;     // colour tile of the second fill (f1..f2)
+    float f2 = 0.0;
+    std::string txt;
+};
+static TopGaugeHd s_topHd[4];
+static int s_topHdN = 0;
+static bool s_topHdRec = false;
+
+static bool yw_TopHdOn()
+{
+    return GFX::Engine.Remaster() && GFX::Engine.HasHudLayer();
+}
+
+// COOP (Remastered): map in HD (mock-up 6 v14). The tiles have HD pictures (DATA/HDUI); the
+// owner layer is drawn here as vectors: light tint, continuous territory outline and a fine grid
+// between sectors of the same owner. Recorded when the map terrain is built (sb_0x4f6650__sub0) and
+// drawn at the start of the map postDraw (sb_0x4f8f64), clipped to the map.
+static struct
+{
+    bool on = false;
+    bool owners = false; // the owners layer (second button of the map) is on
+    int col0 = 0, row0 = 0; // map pixel at the top-left corner
+    int w = 0, h = 0;
+    int xpos = 0, ypos = 0; // centre-relative screen position of that corner
+    int zoom = 0;
+} s_mapHd;
+static int s_scrHalfW = 0, s_scrHalfH = 0;
+
+// COOP (Remastered, mock-up 6 v13): power of the power stations as a tab on the top edge of the
+// sector: one segment per 32 of nominal power, filled with the effective one, + % at zoom 4.
+// Gold = whole, orange = < 100 %, red = < 50 % (players rebuild them as soon as they lose something).
+// Zoom 1-2: a status dot in the top right corner (zoom 1: only if damaged). Recorded in sb_0x4f8f64__sub2.
+struct TPowerTabHd
+{
+    float x, y; // sector top-left, interface px
+    int power, eff;
+};
+static std::vector<TPowerTabHd> s_powHd;
+static int s_powHdS = 0;
+
+static void yw_HudPill(float x0, float y0, float x1, float y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    // rounded look with three rectangles (cut corners)
+    float c = std::min(2.0f, (y1 - y0) / 3);
+    GFX::Engine.HudFillRectPx(x0 + c, y0, x1 - x0 - 2 * c, y1 - y0, r, g, b, a);
+    GFX::Engine.HudFillRectPx(x0, y0 + c, c, y1 - y0 - 2 * c, r, g, b, a);
+    GFX::Engine.HudFillRectPx(x1 - c, y0 + c, c, y1 - y0 - 2 * c, r, g, b, a);
+}
+
+static void yw_MapPowerHd()
+{
+    const int S = s_powHdS;
+    std::vector<TPowerTabHd> tabs = s_powHd;
+    // test UA_TESTPOWFAKE: 16 tabs from the first station, 1..8 squares whole (row 1) and damaged (row 2)
+    static const bool fake = SDL_getenv("UA_TESTPOWFAKE") != NULL;
+    if ( fake && !tabs.empty() )
+    {
+        TPowerTabHd t0 = tabs[0];
+        tabs.clear();
+        static const float fe[8] = {0.5f, 0.73f, 0.41f, 0.08f, 0.9f, 0.62f, 0.25f, 0.97f};
+        for (int k = 0; k < 16; k++)
+        {
+            TPowerTabHd t = t0;
+            t.x = t0.x + (k % 8) * S;
+            t.y = t0.y + (k / 8) * S;
+            t.power = (k % 8 + 1) * 32;
+            t.eff = k < 8 ? t.power : (int)(t.power * fe[k % 8]);
+            tabs.push_back(t);
+        }
+    }
+    for (const TPowerTabHd &t : tabs)
+    {
+        if ( t.power <= 0 )
+            continue;
+        const float frac = std::min(1.0f, (float)t.eff / t.power);
+        uint8_t col[3];
+        if ( t.eff >= t.power )
+            col[0] = 255, col[1] = 200, col[2] = 60;
+        else if ( frac >= 0.5f )
+            col[0] = 255, col[1] = 115, col[2] = 35;
+        else
+            col[0] = 240, col[1] = 55, col[2] = 40;
+        const bool whole = t.eff >= t.power;
+
+        if ( S <= 16 ) // zoom 1-2: the row of squares of Classic over the sector, one per 32 of power (15-11:
+        {              // the yellow dot in the corner said nothing; Classic keeps its squares at every zoom)
+            if ( S < 8 )
+                continue;
+            const int capS = std::max(1, (t.power + 31) / 32);
+            const float effS = (float)t.eff / 32.0f; // lit squares
+            const float gapS = (S == 8) ? 0.5f : 0.8f;
+            const float shS = (S == 8) ? 1.6f : 2.4f;
+            float swS = std::min((S == 8) ? 1.6f : 2.4f, (S - (capS - 1) * gapS) / capS);
+            if ( swS < 0.6f )
+                swS = 0.6f;
+            const float twS = capS * swS + (capS - 1) * gapS;
+            const float xS = t.x + S / 2.0f - twS / 2.0f, yS = t.y - shS / 2.0f;
+            GFX::Engine.HudFillRectPx(xS - 0.7f, yS - 0.7f, twS + 1.4f, shS + 1.4f, 0, 0, 0, 220);
+            for (int k = 0; k < capS; k++)
+            {
+                const float x = xS + k * (swS + gapS);
+                GFX::Engine.HudFillRectPx(x, yS, swS, shS, 62, 70, 82, 255);
+                const float f = std::max(0.0f, std::min(1.0f, effS - k));
+                if ( f > 0 )
+                    GFX::Engine.HudFillRectPx(x, yS, std::max(0.5f, swS * f), shS, col[0], col[1], col[2], 255);
+            }
+            continue;
+        }
+
+        // zoom 3-4: a tab on the top edge of the sector. The squares are always the same size and the tab grows
+        // with their number: a station of 2 is half as long as one of 4 (15-11). Sized for 6 (the usual are
+        // 4 and 6: BUILD.SCR 128 and 192); only a station of 7-8 squeezes its squares to fit. All in whole
+        // native pixels: with fractional sizes the squares came out of different widths and uneven gaps.
+        // Zoom 4: the % in its own row above the squares (on them it hid the lines between squares); the tab
+        // is at least as wide as "100%", the squares centred under it
+        const int cap = std::max(1, (t.power + 31) / 32);
+        const float eff = (float)t.eff / 32.0f * cap / ((float)t.power / 32.0f); // in segments
+        const bool big = S >= 64;
+        const float nat = GFX::Engine.HudNativeScale(); // native px per interface px
+        const float pad = big ? 2.3f : 2.7f, th = big ? 7.5f : 0.0f;
+        const int gapN = std::max(1, (int)lroundf((big ? 1.0f : 0.7f) * nat));
+        const int shN = std::max(2, (int)lroundf((big ? 4.5f : 3.3f) * nat));
+        const int availN = (int)floorf((S - 5.3f - 2 * pad) * nat);
+        int swN = (availN - 5 * gapN) / 6;
+        if ( !big )
+            swN = std::min(swN, (int)floorf(4.0f * nat));
+        if ( cap > 6 )
+            swN = std::min(swN, (availN - (cap - 1) * gapN) / cap);
+        swN = std::max(1, swN);
+        const int twN = cap * swN + (cap - 1) * gapN;
+        const float sh = shN / nat, tw = twN / nat;
+        // text of the % (zoom 4): glyphs made at the real pixel size (TOP_ch<N>, as the top bar); half an
+        // outline of gap between letters (touching, the % trod on the 0; a whole outline looked too spread)
+        const int N = std::min(64, std::max(8, (int)lroundf(8.0f * nat)));
+        const float olN = std::max(1, (int)lroundf(2.5f * N / 18.0f)); // outline, native px
+        const float adv = 1.5f * olN;
+        auto txtWN = [&](const std::string &str) { // native px: inks + gaps + the outline of the ends
+            float w = olN;
+            for (char c : str)
+                if ( SDL_Surface *g = GFX::Engine.HdTopChar(N, (uint8_t)c) )
+                    w += g->w - adv;
+            return w;
+        };
+        const std::string txt = fmt::sprintf("%d%%", (int)floorf(frac * 100.0f + 1e-4f));
+        const float Wd = big ? std::max(tw, txtWN("100%") / nat + 1.0f) : tw;
+        const float x0 = t.x + S / 2.0f - Wd / 2.0f, yT = t.y - (th + sh) / 2.0f;
+        const float xsN = roundf((x0 + (Wd - tw) / 2) * nat), y0N = roundf((yT + th) * nat); // first square
+        const float y0 = y0N / nat;
+
+        if ( !whole ) // glow of the colour round the tab
+            yw_HudPill(x0 - pad - 1.5f, yT - pad - 0.5f, x0 + Wd + pad + 1.5f, y0 + sh + pad + 0.5f, col[0], col[1], col[2], 70);
+        // frame (blue of the skin when whole, the colour when damaged) and body
+        if ( whole )
+            yw_HudPill(x0 - pad, yT - pad + 0.7f, x0 + Wd + pad, y0 + sh + pad - 0.7f, 110, 170, 230, 230);
+        else
+            yw_HudPill(x0 - pad, yT - pad + 0.7f, x0 + Wd + pad, y0 + sh + pad - 0.7f, col[0], col[1], col[2], 235);
+        const float bw = whole ? 0.7f : 1.2f;
+        yw_HudPill(x0 - pad + bw, yT - pad + 0.7f + bw, x0 + Wd + pad - bw, y0 + sh + pad - 0.7f - bw,
+                   whole ? 4 : (4 * 82 + col[0] * 18) / 100, whole ? 10 : (10 * 82 + col[1] * 18) / 100, whole ? 20 : (20 * 82 + col[2] * 18) / 100, 245);
+        // segments: one black strip under all of them (the gaps show it), then each square, in native px
+        auto rectN = [&](float xN, float yN, float wN, float hN, uint8_t r, uint8_t g, uint8_t b, uint8_t al) {
+            GFX::Engine.HudFillRectPx(xN / nat, yN / nat, wN / nat, hN / nat, r, g, b, al);
+        };
+        rectN(xsN - 1, y0N - 1, twN + 2, shN + 2, 0, 0, 0, 235);
+        const int hiN = std::max(1, (int)lroundf(shN * 0.35f)), loN = std::max(1, (int)lroundf(shN * 0.3f));
+        for (int k = 0; k < cap; k++)
+        {
+            const float xN = xsN + k * (swN + gapN);
+            rectN(xN, y0N, swN, shN, 62, 70, 82, 255);
+            float f = std::max(0.0f, std::min(1.0f, eff - k));
+            if ( f > 0 )
+            {
+                const float fwN = std::max(1, (int)lroundf(swN * f));
+                rectN(xN, y0N, fwN, shN, col[0], col[1], col[2], 255);
+                rectN(xN, y0N, fwN, hiN, (col[0] + 2 * 255) / 3, (col[1] + 2 * 255) / 3, (col[2] + 2 * 255) / 3, 255);
+                rectN(xN, y0N + shN - loN, fwN, loN, col[0] / 2, col[1] / 2, col[2] / 2, 255);
+            }
+        }
+        if ( big ) // the %, white with black outline, centred in its row above the segments
+        {
+            float pxN = roundf((x0 + Wd / 2) * nat - txtWN(txt) / 2);
+            for (char c : txt)
+            {
+                SDL_Surface *g = GFX::Engine.HdTopChar(N, (uint8_t)c);
+                if ( !g )
+                    continue;
+                float Y = roundf((yT + th / 2 - 0.3f) * nat - g->h / 2.0f); // whole native px: sharp
+                GFX::Engine.HudImagePx(g, pxN / nat, Y / nat, g->w / nat, g->h / nat);
+                pxN += g->w - adv;
+            }
+        }
+    }
+}
+
+// COOP (Remastered, mock-up 6 v14): map cursors as smooth lines. Sector cursor 'B' = fine corners in
+// the skin colour OUTSIDE the sector (inside they trod on the owner frame); squadron (0x84 selected,
+// 0x85 possible) = ONE box with corners round the whole squadron + a dot under each unit.
+// Recorded in sb_0x4f8f64__sub3, drawn after the map overlays (yw_MapCursorsHd).
+Common::Point sub_4F681C(vec2d in);
+
+struct TMapCurHd
+{
+    int kind; // 0 sector, 1 squadron, 2 a player's unit (coop: S = how many inside it, robo = the station)
+    float x, y, S;
+    uint8_t c[3];
+    std::vector<vec2d> pts;
+    bool robo = false;
+};
+static std::vector<TMapCurHd> s_curHd;
+
+// COOP (Remastered): texts of the map (the "units / capacity" over an open beam gate) in the TTF font: font 31
+// has no HD picture and its pixels, scaled up, read badly at any zoom (08-11)
+struct TMapTxtHd { float x, y; std::string s; float lineH; float k; }; // lineH: height of the old font (bottom kept there); k: size by zoom
+static std::vector<TMapTxtHd> s_txtHd;
+
+static bool yw_MapCurHdOn()
+{
+    return yw_TopHdOn() && s_mapHd.on && !(robo_map.field_1E8 & 0x100);
+}
+
+static vec2d yw_MapScreenPt(float x, float z)
+{
+    Common::Point p = sub_4F681C( {x, z} );
+    return vec2d(p.x + s_scrHalfW, p.y + s_scrHalfH);
+}
+
+static void yw_MapCurSector(float x, float z, int S)
+{
+    TMapCurHd c;
+    c.kind = 0;
+    vec2d p = yw_MapScreenPt(x, z);
+    c.x = p.x;
+    c.y = p.y;
+    c.S = S;
+    c.c[0] = 170, c.c[1] = 228, c.c[2] = 255;
+    s_curHd.push_back(c);
+}
+
+static void yw_MapCurSquad(NC_STACK_ypabact *bact, bool selected)
+{
+    if ( !bact )
+        return;
+    TMapCurHd c;
+    c.kind = 1;
+    if ( selected )
+        c.c[0] = 250, c.c[1] = 252, c.c[2] = 255;
+    else
+        c.c[0] = 150, c.c[1] = 230, c.c[2] = 170;
+    c.pts.push_back( yw_MapScreenPt(bact->_position.x, bact->_position.z) );
+    for ( NC_STACK_ypabact *kid : bact->_kidList )
+        if ( kid->_status != BACT_STATUS_DEAD )
+            c.pts.push_back( yw_MapScreenPt(kid->_position.x, kid->_position.z) );
+    s_curHd.push_back(c);
+}
+
+static void yw_HudCorner(float px, float py, float sx, float sy, float ln, const uint8_t *c, float w)
+{
+    for (int pass = 0; pass < 2; pass++)
+    {
+        GFX::Engine.HudLinePx(px, py + sy * ln, px, py, pass, c[0], c[1], c[2], 255, w, 220);
+        GFX::Engine.HudLinePx(px, py, px + sx * ln, py, pass, c[0], c[1], c[2], 255, w, 220);
+    }
+}
+
+// COOP (Remastered): life of every host station on the map, under its icon, without selecting it
+// (04-11). Green what is left, red what is lost, as the life squares over the units.
+struct TMapRoboLifeHd { float x, y, w, f; };
+static std::vector<TMapRoboLifeHd> s_roboLifeHd;
+
+static void yw_MapRoboLifeHd()
+{
+    const float u = GFX::Engine.HudUnitPx();
+    for (const TMapRoboLifeHd &l : s_roboLifeHd)
+    {
+        // 04-11: 20 % smaller (40 % less tall was too thin); the width follows the icon at every zoom
+        // (a fixed minimum of 16 units made it too wide when zoomed out)
+        float w = std::max(6 * u, l.w * 0.8f), h = std::max(2.0f, 4 * u * 0.8f), x0 = l.x - w / 2, y0 = l.y;
+        float m = std::max(1.0f, u * 0.8f);
+        GFX::Engine.HudFillRectPx(x0 - m, y0 - m, w + 2 * m, h + 2 * m, 0, 0, 0, 200);
+        GFX::Engine.HudFillRectPx(x0, y0, w, h, 225, 45, 40, 255);
+        if ( l.f > 0 )
+            GFX::Engine.HudFillRectPx(x0, y0, w * l.f, h, 40, 220, 90, 255);
+    }
+    s_roboLifeHd.clear();
+}
+
+static void yw_MapTextsHd()
+{
+    for (const TMapTxtHd &t : s_txtHd)
+    {
+        float kx = 1, ky = 1;
+        SDL_Surface *img = GFX::Engine.HudTextImage(t.s, 235, 245, 255, &kx, &ky);
+        if ( !img )
+            continue;
+        const float w = img->w / kx * t.k, h = img->h / ky * t.k, u = GFX::Engine.HudUnitPx() * t.k;
+        const float y = t.y + t.lineH - h; // taller than the old font: upwards, not over the gate
+        GFX::Engine.HudFillRectPx(t.x - 3 * u, y - u, w + 6 * u, h + 2 * u, 0, 8, 14, 170);
+        GFX::Engine.HudImagePx(img, t.x, y, w, h);
+    }
+}
+
+// COOP (18-11): the box of a player's mark round one unit, in interface px from its point: as the chosen
+// squadron's box (it fits the icon at every zoom), bigger for the station, 4 px more for each one inside
+static void yw_MapCurPlayerBox(bool robo, int nest, float &hx, float &up, float &down)
+{
+    const float k = 1.0f / 1.5f;
+    const float f = std::max(0.3f, std::min(1.0f, (float)(4 << s_mapHd.zoom) / 64.0f));
+    // the station's icon is centred on its point (a unit's sits higher): a square just round it
+    hx = (robo ? 24 : 20) * k * f + nest * 4 * k;
+    up = (robo ? 24 : 26) * k * f + nest * 4 * k;
+    down = (robo ? 24 : 16) * k * f + nest * 4 * k;
+}
+
+static void yw_MapCursorsHd()
+{
+    const float k = 1.0f / 1.5f; // mock-up px -> interface px
+    for (const TMapCurHd &c : s_curHd)
+    {
+        if ( c.kind == 2 )
+        {
+            float hx, up, down;
+            yw_MapCurPlayerBox(c.robo, (int)c.S, hx, up, down);
+            const float f = std::max(0.3f, std::min(1.0f, (float)(4 << s_mapHd.zoom) / 64.0f));
+            const float ln = std::max(3.0f, 8 * k * f);
+            yw_HudCorner(c.x - hx, c.y - up, 1, 1, ln, c.c, 1.6f);
+            yw_HudCorner(c.x + hx, c.y - up, -1, 1, ln, c.c, 1.6f);
+            yw_HudCorner(c.x - hx, c.y + down, 1, -1, ln, c.c, 1.6f);
+            yw_HudCorner(c.x + hx, c.y + down, -1, -1, ln, c.c, 1.6f);
+        }
+        else if ( c.kind == 0 )
+        {
+            float r = c.S / 2 + 3 * k, ln = std::max(3.0f, c.S * 0.2f);
+            for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2)
+                    yw_HudCorner(c.x + sx * r, c.y + sy * r, -sx, -sy, ln, c.c, 1.6f);
+        }
+        else if ( !c.pts.empty() )
+        {
+            float x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+            for (const vec2d &p : c.pts)
+            {
+                x0 = std::min(x0, (float)p.x); y0 = std::min(y0, (float)p.y);
+                x1 = std::max(x1, (float)p.x); y1 = std::max(y1, (float)p.y);
+            }
+            // the size goes with the zoom (03-11: huge with the map far away); zoom 4 as the mock-up
+            const float f = std::max(0.3f, std::min(1.0f, (float)(4 << s_mapHd.zoom) / 64.0f));
+            const float kf = k * f;
+            x0 -= 20 * kf; y0 -= 26 * kf; x1 += 20 * kf; y1 += 16 * kf;
+            GFX::Engine.HudFillRectPx(x0, y0, x1 - x0, y1 - y0, c.c[0], c.c[1], c.c[2], 22);
+            const float ln = std::max(3.0f, 10 * kf);
+            yw_HudCorner(x0, y0, 1, 1, ln, c.c, 1.6f);
+            yw_HudCorner(x1, y0, -1, 1, ln, c.c, 1.6f);
+            yw_HudCorner(x0, y1, 1, -1, ln, c.c, 1.6f);
+            yw_HudCorner(x1, y1, -1, -1, ln, c.c, 1.6f);
+            if ( f >= 0.99f ) // the dot under each unit only close up (far away it covered the units)
+                for (const vec2d &p : c.pts)
+                {
+                    GFX::Engine.HudFillRectPx(p.x - 2 * k - 0.7f, p.y + 6 * k - 0.7f, 4 * k + 1.4f, 6 * k + 1.4f, 0, 0, 0, 230);
+                    GFX::Engine.HudFillRectPx(p.x - 2 * k, p.y + 6 * k, 4 * k, 6 * k, c.c[0], c.c[1], c.c[2], 255);
+                }
+        }
+    }
+}
+
+static void yw_MapOwnersHd(NC_STACK_ypaworld *yw)
+{
+    if ( !s_mapHd.on || !s_mapHd.owners || !yw_TopHdOn() )
+        return;
+
+    static const uint8_t FAC[8][3] = {{150, 160, 166}, {70, 160, 255}, {60, 210, 90}, {235, 240, 245},
+                                      {255, 196, 40}, {120, 120, 120}, {255, 60, 50}, {150, 160, 166}};
+    const int z = s_mapHd.zoom;
+    const int S = 4 << z;
+    // 03-11: the outline was too thick and bright, it ate the sector (above all where owners mix):
+    // thin, almost on the edge, softer colour and only a faint glow
+    const float ins = (z >= 3) ? 1 : 0;
+    const float bw = (z >= 3) ? 1.2f : 1.0f;
+    float ox = s_mapHd.xpos + s_scrHalfW - s_mapHd.col0; // screen x of map pixel 0
+    float oy = s_mapHd.ypos + s_scrHalfH - s_mapHd.row0;
+
+    int cx0 = std::max(0, s_mapHd.col0 / S - 1), cy0 = std::max(0, s_mapHd.row0 / S - 1);
+    int cx1 = std::min(yw->_mapSize.x - 1, (s_mapHd.col0 + s_mapHd.w) / S + 1);
+    int cy1 = std::min(yw->_mapSize.y - 1, (s_mapHd.row0 + s_mapHd.h) / S + 1);
+
+    auto seen = [&](int x, int y) -> bool
+    {
+        return yw->IsSector({x, y}) && (robo_map.MapViewMask & yw->_cells(x, y).view_mask);
+    };
+    auto other = [&](int x, int y, int own) -> bool
+    {
+        return !seen(x, y) || yw->_cells(x, y).owner != own;
+    };
+
+    // tint (and a light veil so the lines read over a bright sky)
+    for (int cy = cy0; cy <= cy1; cy++)
+        for (int cx = cx0; cx <= cx1; cx++)
+        {
+            if ( !seen(cx, cy) )
+                continue;
+            // as in Classic (MAPMISC): without owner only a 25 % black dither, no colour or frame; owner 7 nothing
+            // (15-11: the blue veil and the grey frame made them grey, like the Black Sect)
+            int own = yw->_cells(cx, cy).owner & 7;
+            if ( own == 7 )
+                continue;
+            if ( !own )
+            {
+                GFX::Engine.HudFillRectPx(ox + cx * S, oy + cy * S, S, S, 0, 0, 0, 64);
+                continue;
+            }
+            float X = ox + cx * S, Y = oy + cy * S;
+            GFX::Engine.HudFillRectPx(X, Y, S, S, 4, 10, 20, 70); // lighter: the buildings read better
+            GFX::Engine.HudFillRectPx(X, Y, S, S, FAC[own][0], FAC[own][1], FAC[own][2], z >= 3 ? 26 : 40);
+        }
+
+    // the lines are all horizontal or vertical: rectangles on the GPU (thickness in 900-line px)
+    const float k = GFX::Engine.HudUnitPx();
+    auto seg = [&](float x1, float y1, float x2, float y2, const uint8_t *c, uint8_t a, float t)
+    {
+        float hw = t * k * 0.5f;
+        if ( y1 == y2 )
+            GFX::Engine.HudFillRectPx(std::min(x1, x2) - hw + 0.5f, y1 - hw + 0.5f, fabs(x2 - x1) + 2 * hw, 2 * hw, c[0], c[1], c[2], a);
+        else
+            GFX::Engine.HudFillRectPx(x1 - hw + 0.5f, std::min(y1, y2) - hw + 0.5f, 2 * hw, fabs(y2 - y1) + 2 * hw, c[0], c[1], c[2], a);
+    };
+    // borders: each side stops at the inner corner if the next side is a border too, otherwise it goes on to
+    // join the neighbour's outline (concave corners)
+    for (int pass = 0; pass < 2; pass++)
+        for (int cy = cy0; cy <= cy1; cy++)
+            for (int cx = cx0; cx <= cx1; cx++)
+            {
+                if ( !seen(cx, cy) )
+                    continue;
+                int own = yw->_cells(cx, cy).owner & 7;
+                const uint8_t *col = FAC[own];
+                float X = ox + cx * S, Y = oy + cy * S;
+                bool bt = other(cx, cy - 1, own), bb = other(cx, cy + 1, own), bl = other(cx - 1, cy, own), br = other(cx + 1, cy, own);
+                float x0 = bl ? X + ins : X - ins, x1 = br ? X + S - 1 - ins : X + S - 1 + ins;
+                float y0 = bt ? Y + ins : Y - ins, y1 = bb ? Y + S - 1 - ins : Y + S - 1 + ins;
+                struct { bool b; float a, b2, c, d; } sides[4] = {
+                    {bt, x0, Y + ins, x1, Y + ins}, {bb, x0, Y + S - 1 - ins, x1, Y + S - 1 - ins},
+                    {bl, X + ins, y0, X + ins, y1}, {br, X + S - 1 - ins, y0, X + S - 1 - ins, y1}};
+                for (auto &sg : sides)
+                {
+                    if ( !sg.b )
+                        continue;
+                    if ( own == 0 || own == 7 ) // no frame without owner (Classic)
+                        continue;
+                    if ( pass == 0 ) // glow: one faint layer
+                        seg(sg.a, sg.b2, sg.c, sg.d, col, 22, bw * 2.2f);
+                    else
+                        seg(sg.a, sg.b2, sg.c, sg.d, col, 175, bw);
+                }
+                if ( pass == 1 && own && own != 7 && z >= 3 ) // fine grid between sectors of the same owner
+                {
+                    if ( !bt )
+                        seg(X + ins, Y + ins, X + S - 1 - ins, Y + ins, col, 45, 1.0);
+                    if ( !bl )
+                        seg(X + ins, Y + ins, X + ins, Y + S - 1 - ins, col, 45, 1.0);
+                }
+            }
+
+    // Cliffs (the cyan marks of a height step, legos 236-255 but 240) once more ON TOP: the tint and the
+    // borders above lie on this native layer, over the 2D one of the legos, and hid them (25-11: hard
+    // to see). Same tiles as the original map (sub_4F5CEC): a tile on each sector corner and 3 along each
+    // edge, shifted half a tile; inside the tile, a band 8/3 of 16 wide
+    if ( z < 2 || !(robo_map.field_1EC & 1) )
+        return;
+    const float T = S / 4.0f, u = T / 16.0f;
+    static const uint8_t CLIFF[3] = {78, 175, 155}; // the muted teal of Classic (26-11: 165,232,255 4/16 wide with ticks, too rough)
+    auto box = [&](float tx, float ty, float x0, float y0, float x1, float y1)
+    {
+        float w = std::max(1.0f, (x1 - x0) * u), h = std::max(1.0f, (y1 - y0) * u);
+        GFX::Engine.HudFillRectPx(tx + x0 * u, ty + y0 * u, w, h, CLIFF[0], CLIFF[1], CLIFF[2], 255);
+    };
+    for (int sy = std::max(4, cy0 * 4); sy <= (cy1 + 1) * 4; sy++)
+        for (int sx = std::max(4, cx0 * 4); sx <= (cx1 + 1) * 4; sx++)
+        {
+            int ax = sx & 3, ay = sy & 3, cx = sx / 4, cy = sy / 4;
+            if ( ax && ay )
+                continue; // inside a sector: buildings
+            if ( !yw->IsSector({cx, cy}) || !(robo_map.MapViewMask & yw->_cells(cx, cy).view_mask) )
+                continue;
+            cellArea &c12 = yw->_cells(cx, cy);
+            cellArea *c15, *c16, *c17;
+            if ( ax )
+            {
+                c15 = &c12;
+                c16 = c17 = &yw->_cells(cx, cy - 1);
+            }
+            else if ( ay )
+            {
+                c15 = c17 = &yw->_cells(cx - 1, cy);
+                c16 = &c12;
+            }
+            else
+            {
+                c15 = &yw->_cells(cx - 1, cy);
+                c16 = &yw->_cells(cx, cy - 1);
+                c17 = &yw->_cells(cx - 1, cy - 1);
+            }
+            int m = 0;
+            if ( fabs(c17->height - c16->height) >= 500.0 )
+                m |= 1; // upper half, vertical
+            if ( fabs(c15->height - c12.height) >= 500.0 )
+                m |= 2; // lower half, vertical
+            if ( fabs(c17->height - c15->height) >= 500.0 )
+                m |= 4; // left half, horizontal
+            if ( fabs(c16->height - c12.height) >= 500.0 )
+                m |= 8; // right half, horizontal
+            if ( !m )
+                continue;
+            float tx = ox + sx * T - T / 2, ty = oy + sy * T - T / 2;
+            // band 8/3 of 16, no ticks: 2 px at zoom 3 like Classic (its tile is 8 px, here 12: 4/16 gave 3 px,
+            // 2/16 gave 1 px; 26-11)
+            const float a0 = 8 - 4 / 3.0f, a1 = 8 + 4 / 3.0f;
+            if ( m & 1 )
+                box(tx, ty, a0, 0, a1, a1);
+            if ( m & 2 )
+                box(tx, ty, a0, a0, a1, 16);
+            if ( m & 4 )
+                box(tx, ty, 0, a0, a1, a1);
+            if ( m & 8 )
+                box(tx, ty, a0, a0, 16, a1);
+        }
+}
+
+// Layout in units of the 1080-line mock-up: U = interface px per unit, tx0 = first gauge, gw = gauge width
+static const float TOPHD_GAP = 18.0;
+static const float TOPHD_DY = -6.0; // the panel picture starts 6 units down: up to the very top (04-11: "a few pixels of gap")
+static const float TOPHD_TXT = 22.0; // digit body in units (03-11: 18 did not read at the 50 % bar)
+static void yw_TopHdLayout(int screenW, int screenH, float &U, float &tx0, float &gw)
+{
+    // the size of the mock-up at any resolution x 50 % (03-11: "far too big"; later: smaller still, the slider makes it bigger);
+    // the «Energy bar size» setting multiplies it (Auto = 50 %, 150 % = 75 %...)
+    int pct = GFX::Engine.BarScalePct();
+    // Auto: never smaller (on screen) than at 1080 lines (15-11, laptop 1366x768: tiny; he set 150 %)
+    U = screenH / 1080.0f * 0.5f * (pct > 0 ? pct / 100.0f : std::max(1.0f, 1080.0f / std::max(1, GFX::Engine.DisplayH())));
+    float sw = screenW / U;
+    gw = 380.0;
+    if ( 4 * gw + 3 * TOPHD_GAP + 40.0f > sw )
+        gw = std::max(120.0f, (sw - 40.0f - 3 * TOPHD_GAP) / 4.0f);
+    tx0 = (sw - (4 * gw + 3 * TOPHD_GAP)) / 2.0f;
+}
+
+static void yw_DrawTopBarHd(NC_STACK_ypaworld *yw)
+{
+    if ( s_topHdN <= 0 || !yw_TopHdOn() || !yw->_userRobo )
+        return;
+
+    float U, tx0, gw;
+    yw_TopHdLayout(yw->_screenSize.x, yw->_screenSize.y, U, tx0, gw);
+
+    std::string f = "r";
+    switch ( yw->_userRobo->_owner )
+    {
+    case 4: f = "t"; break;
+    case 6: f = "g"; break;
+    case 3: f = "m"; break;
+    default: break;
+    }
+
+    auto img = [&](const std::string &n, float x, float y, float w, float h)
+    {
+        SDL_Surface *s = GFX::Engine.HdImage("data:hdui/" + n + ".png");
+        if ( s && w > 0.0f && h > 0.0f )
+            GFX::Engine.HudImagePx(s, x * U, (y + TOPHD_DY) * U, w * U, h * U);
+    };
+    // three pieces: left cap, stretched middle, right cap (units of the mock-up)
+    auto three = [&](const std::string &n, float x, float y, float w, float h, float cap)
+    {
+        w = std::max(w, 2 * cap);
+        img(n + "_l", x, y, cap, h);
+        img(n + "_m", x + cap - 0.05f, y, w - 2 * cap + 0.1f, h);
+        img(n + "_r", x + w - cap, y, cap, h);
+    };
+
+    // panel behind the four gauges (pictures with 20 units of margin for the shadow)
+    float total = 4 * gw + 3 * TOPHD_GAP;
+    three("TOP_" + f + "_pan", tx0 - 40, 6 - 20, total + 80, 98, 60);
+
+    for (int i = 0; i < s_topHdN; i++)
+    {
+        const TopGaugeHd &g = s_topHd[i];
+        float x = tx0 + (gw + TOPHD_GAP) * i;
+        static const char *kinds[4] = {"abs", "bat", "mk", "beam"};
+
+        // COOP, the station flies: that battery is only a reserve, with its own icon
+        const char *kind = (g.kind == 3 && yw->CoopFlyOn()) ? "res" : kinds[g.kind];
+        img("TOP_" + f + "_ico_" + kind + (g.state == 3 ? "_off" : ""), x, 13, 58, 44);
+        // as the original (H_E_P): charging = blue up arrow at the top left, discharging = red down arrow at
+        // the bottom right (03-11: both in the same spot did not read)
+        // bigger than the mock-up (03-11: "tiny, they can hardly be seen")
+        if ( g.state == 0 )
+            img("TOP_up", x - 6, 6, 29, 29);
+        else if ( g.state == 1 )
+            img("TOP_dn", x + 35, 30, 29, 29);
+        else if ( g.state != 2 )
+            img("TOP_x", x + 42, 39, 15, 15);
+
+        // tube: channel, then the second fill (grey = what it could get / will cost) behind the first one
+        three("TOP_" + f + "_trg", x + 62, 18, gw - 62, 34, 19);
+        float ix = x + 63, iw = gw - 64; // fill 1 unit inside the channel (03-11: border too thick)
+        bool second = g.f2 > g.f1 && g.c2 >= 49 && g.c2 <= 57;
+        if ( second )
+            three(fmt::sprintf("TOP_fil_%d", g.c2), ix, 19, std::max(32.0f, iw * std::min(g.f2, 1.0f)), 32, 16);
+        if ( g.f1 > 0.0f && g.c1 >= 49 && g.c1 <= 57 )
+        {
+            std::string n = fmt::sprintf("TOP_fil_%d", g.c1);
+            float w1 = iw * std::min(g.f1, 1.0f);
+            if ( second ) // COOP: straight cut where the grey (what the unit costs) starts, not a round end over it
+            {
+                w1 = std::max(w1, 16.0f);
+                img(n + "_l", ix, 19, std::min(16.0f, w1), 32);
+                if ( w1 > 16.0f )
+                    img(n + "_m", ix + 16 - 0.05f, 19, w1 - 16 + 0.05f, 32);
+            }
+            else
+                three(n, ix, 19, std::max(32.0f, w1), 32, 16);
+        }
+
+        // COOP: an enemy hit the station: its battery tube flashes red for a moment (lowering only because
+        // it pays for units looked the same, 04-11)
+        static const bool testHit = SDL_getenv("UA_TESTROBOHIT") != NULL; // test: for a capture of the flash
+        if ( testHit )
+            yw->_coopRoboHitTime = yw->_timeStamp ? yw->_timeStamp : 1;
+        if ( g.kind == 1 && yw->_coopRoboHitTime && yw->_timeStamp - yw->_coopRoboHitTime < 450 )
+        {
+            float t = (yw->_timeStamp - yw->_coopRoboHitTime) / 450.0f;
+            int a = (int)(190 * (1.0f - t));
+            // capsule (round ends like the tube), not a rectangle over it (04-11)
+            auto capsule = [&](float x0, float y0, float x1, float y1, uint8_t r, uint8_t gg, uint8_t b, uint8_t al)
+            {
+                const int K = 12; // points per half circle
+                float rad = (y1 - y0) / 2.0f, cy = (y0 + y1) / 2.0f;
+                float cl = x0 + rad, cr = std::max(cl, x1 - rad);
+                float p[(K + 1) * 4];
+                int n = 0;
+                for (int k = 0; k <= K; k++) // right end, top to bottom
+                {
+                    float an = -1.5707963f + 3.1415927f * k / K;
+                    p[n++] = (cr + rad * cosf(an)) * U; p[n++] = (cy + TOPHD_DY + rad * sinf(an)) * U;
+                }
+                for (int k = 0; k <= K; k++) // left end, bottom to top
+                {
+                    float an = 1.5707963f + 3.1415927f * k / K;
+                    p[n++] = (cl + rad * cosf(an)) * U; p[n++] = (cy + TOPHD_DY + rad * sinf(an)) * U;
+                }
+                GFX::Engine.HudPolyFillPx(p, n / 2, r, gg, b, al);
+            };
+            // only what is left of the bar, not the empty part of the tube (06-11)
+            if ( g.f1 > 0.0f )
+                capsule(ix, 19, ix + std::max(32.0f, iw * std::min(g.f1, 1.0f)), 51, 255, 40, 30, a);
+        }
+
+        // text: digits and signs, white with a black outline (2 units each side in the picture).
+        // COOP: drawn 1:1 from the pictures made at the real pixel size (TOP_ch<N>_*, N = 8..64 px of
+        // native screen for the 18 units of the mock-up), on whole native pixels: sharp at any bar size
+        const float nat = GFX::Engine.HudNativeScale(); // native px per interface px
+        const int N = std::min(64, std::max(8, (int)lroundf(TOPHD_TXT * U * nat)));
+        const float kN = N / TOPHD_TXT; // native px per unit in those pictures
+        const float swU = std::max(1, (int)lroundf(2.5f * N / 18.0f)) / kN; // outline, units
+        float tx = x + 74;
+        char prev = 0;
+        for (char c : g.txt)
+        {
+            if ( c == ' ' && prev == ' ' )
+                continue;
+            prev = c;
+            SDL_Surface *s = GFX::Engine.HdTopChar(N, (uint8_t)c);
+            if ( s )
+            {
+                float X = roundf((tx - swU) * U * nat), Y = roundf((35 + TOPHD_DY) * U * nat - s->h / 2.0f);
+                GFX::Engine.HudImagePx(s, X / nat, Y / nat, s->w / nat, s->h / nat);
+                tx += s->w / kN - swU; // one outline of gap: the glyphs fill their advance (ERASDEMI), «%» sat on the «0» (04-11)
+                continue;
+            }
+            s = GFX::Engine.HdTopChar(0, (uint8_t)c);
+            if ( !s )
+                continue;
+            float w = s->w / 4.0f, h = s->h / 4.0f;
+            GFX::Engine.HudImagePx(s, (tx - 2) * U, (35 + TOPHD_DY - h / 2) * U, w * U, h * U);
+            tx += w - 4;
+        }
+    }
+}
 
 
 
@@ -188,7 +891,8 @@ void sub_4C3A54(NC_STACK_ypaworld *yw)
             {
                 bzda.field_1CC = 0x2B;
 
-                if ( yw->_activeCmdrRemapIndex != -1 )
+                // COOP: also while the copilot waits for its new squad (or the list would close)
+                if ( yw->_activeCmdrRemapIndex != -1 || yw->_coopSquadsPending > 0 || yw->_cmdrIdToSelect != -1 )
                     bzda.field_1CC = 0x2F;
             }
 
@@ -232,7 +936,12 @@ void sb_0x451034__sub8(NC_STACK_ypaworld *yw)
     up_panel.buttons.resize(4);
 
 
-    int v8 = yw->_screenSize.x - 4 * (up_panel.field_1DC + f30->map[84].w);
+    // COOP: gfx.barscale -> the bar is laid out for a narrower screen, drawn on
+    // its own surface and stretched; the click boxes are in screen pixels
+    s_barScale = GFX::Engine.BarScale();
+    s_barW = (int)(yw->_screenSize.x / s_barScale);
+
+    int v8 = s_barW - 4 * (up_panel.field_1DC + f30->map[84].w);
 
     up_panel.field_1D8 = v8 / 4;
     up_panel.field_1D4 = v8 / 8;
@@ -242,11 +951,23 @@ void sb_0x451034__sub8(NC_STACK_ypaworld *yw)
     up_panel.x = 0;
     up_panel.y = 0;
     up_panel.w = yw->_screenSize.x;
-    up_panel.h = up_panel.field_1CC;
+    up_panel.h = up_panel.field_1CC * s_barScale;
 
     for (int i = 0; i < 4; i++)
-        up_panel.buttons[i] = ButtonBox(up_panel.field_1D4 + (up_panel.field_1D0 + up_panel.field_1D8) * i,    0,
-                                        up_panel.field_1D0,   up_panel.field_1CC);
+        up_panel.buttons[i] = ButtonBox((up_panel.field_1D4 + (up_panel.field_1D0 + up_panel.field_1D8) * i) * s_barScale,    0,
+                                        up_panel.field_1D0 * s_barScale,   up_panel.h);
+
+    if ( GFX::Engine.Remaster() ) // COOP: the HD bar (yw_DrawTopBarHd) is bigger: whole gauges are clickable
+    {
+        float U, tx0, gw;
+        yw_TopHdLayout(yw->_screenSize.x, yw->_screenSize.y, U, tx0, gw);
+        up_panel.h = (int)(66 * U + 0.5f);
+        for (int i = 0; i < 4; i++)
+            up_panel.buttons[i] = ButtonBox((tx0 + (gw + TOPHD_GAP) * i) * U, 0, gw * U, up_panel.h);
+    }
+
+    // COOP: windows (map, Squadron Manager, lists) start below the bar, whatever its size
+    yw->_upScreenBorder = std::max((int)yw->_upScreenBorder, (int)up_panel.h);
 
     up_panel.cmdCommands.reserve(512);
 
@@ -269,8 +990,96 @@ Common::Point sub_4F681C(vec2d in)
                         , robo_map.field_204 + dround(-in.y / robo_map.field_1E4) - robo_map.field_1F4 );
 }
 
+// COOP: the name of this player (me) or of the other one. Both play the same
+// owner, so netPlayers[bact->_owner] does not tell who is in a unit.
+static const std::string &yw_coopPlayerName(NC_STACK_ypaworld *yw, bool me)
+{
+    static const std::string empty;
+    UserData *usr = yw->_GameShell;
+
+    if ( me )
+    {
+        static std::string mine; // COOP4: the copilots share netPlayers[0]
+        mine = yw->CoopMyName();
+        return mine;
+    }
+
+    for (size_t i = 0; i < usr->netPlayers.size(); i++)
+    {
+        if ( i != usr->netPlayerOwner && !usr->netPlayers[i].Name.empty() )
+            return usr->netPlayers[i].Name;
+    }
+    return empty;
+}
+
+static bool yw_coopMarkColorAll(NC_STACK_ypaworld *yw, NC_STACK_ypabact *b, SDL_Color &c);
+
+// COOP4: name of the player in a unit (from the host's roster; with 2 players as before)
+static std::string yw_coopNameIn(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact, bool me)
+{
+    int s = yw->CoopPlayerIn(bact);
+    if ( s >= 0 && s < NC_STACK_ypaworld::COOP_MAXPLAYERS && !yw->_coopRoster[s].empty() )
+        return yw->_coopRoster[s];
+    return yw_coopPlayerName(yw, me);
+}
+
+// COOP4: colour of the mark of the player in a unit: per player with more than 2, else our side's (as before)
+static SDL_Color yw_coopColorIn(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact)
+{
+    if ( yw->CoopPlayerColors() )
+    {
+        int s = yw->CoopPlayerIn(bact);
+        if ( s >= 0 )
+            return NC_STACK_ypaworld::CoopPlayerColor(s);
+    }
+    return yw->GetColor(bact->_owner);
+}
+
+// COOP: the units of our side another player is in (UAMSG_VIEWER / driving)
+template <typename F>
+static void yw_coopForOtherPlayerUnits(NC_STACK_ypaworld *yw, F f)
+{
+    if ( !yw->_isCoop || !yw->_isNetGame || !yw->_userRobo )
+        return;
+
+    auto check = [&](NC_STACK_ypabact *b)
+    {
+        if ( (b->_status_flg & BACT_STFLAG_ISVIEW) && b != yw->_userUnit && b->_status != BACT_STATUS_DEAD
+             && b->_owner == yw->_userRobo->_owner )
+            f(b);
+    };
+
+    for ( NC_STACK_ypabact *station : yw->_unitsList )
+    {
+        check(station);
+
+        for ( NC_STACK_ypabact *comm : station->_kidList )
+        {
+            check(comm);
+
+            for ( NC_STACK_ypabact *unit : comm->_kidList )
+                check(unit);
+        }
+    }
+}
+
+static bool s_mapLineSoft = false; // COOP: heading lines of the units on the map, thin and faint as in Classic
+
 void sub_4F68FC(float a3, float a4, float a5, float a6, SDL_Color a7)
 {
+    if ( GFX::Engine.Remaster() && GFX::Engine.HasHudLayer() && s_scrHalfW > 0 ) // COOP: smooth, on the native layer
+    {
+        Common::Point p1 = sub_4F681C({a3, a4}), p2 = sub_4F681C({a5, a6});
+        const bool hadClip = GFX::Engine.HudClipOn(); // inside the map: keep its clip (the power tabs went outside)
+        if ( !hadClip )
+            GFX::Engine.SetHudClipFromRaster();
+        const float lw = s_mapLineSoft ? 0.9f : 1.3f;
+        GFX::Engine.HudLinePx(p1.x + s_scrHalfW, p1.y + s_scrHalfH, p2.x + s_scrHalfW, p2.y + s_scrHalfH, 0, 0, 0, 0, 0, lw, s_mapLineSoft ? 50 : 150);
+        GFX::Engine.HudLinePx(p1.x + s_scrHalfW, p1.y + s_scrHalfH, p2.x + s_scrHalfW, p2.y + s_scrHalfH, 1, a7.r, a7.g, a7.b, s_mapLineSoft ? 130 : 240, lw, 0);
+        if ( !hadClip )
+            GFX::Engine.ClearHudClip();
+        return;
+    }
     GFX::Engine.raster_func217(a7);
     GFX::Engine.raster_func201( Common::Line( sub_4F681C({a3, a4}), sub_4F681C({a5, a6}) )  );
 }
@@ -541,6 +1350,17 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
     }
     else
     {
+        // COOP: the Host Station flies there (lobby option): line and cross
+        NC_STACK_yparobo *flyRobo = yw->CoopFlyOn() ? dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo) : NULL;
+        if ( flyRobo && flyRobo->_coopFlying && flyRobo->_status != BACT_STATUS_DEAD )
+        {
+            const vec3d &to = flyRobo->_coopFlyTarget;
+            const float L = 260.0;
+            sub_4F68FC(flyRobo->_position.x, flyRobo->_position.z, to.x, to.z, yw->GetColor(9));
+            sub_4F68FC(to.x - L, to.z - L, to.x + L, to.z + L, yw->GetColor(9));
+            sub_4F68FC(to.x - L, to.z + L, to.x + L, to.z - L, yw->GetColor(9));
+        }
+
         if ( robo_map.field_1EC & 4 )
         {
             for (NC_STACK_ypabact* const comm: yw->_cmdrsRemap)
@@ -674,7 +1494,7 @@ void sb_0x4f8f64__sub2__sub0(CmdStream *cur, float a1, float a2, char a3, int a4
 
 void sb_0x4f8f64__sub2(NC_STACK_ypaworld *yw, CmdStream *cur)
 {
-    int a4, v4;
+    int a4 = 0, v4 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
 
     switch ( robo_map.field_1EE )
     {
@@ -713,6 +1533,10 @@ void sb_0x4f8f64__sub2(NC_STACK_ypaworld *yw, CmdStream *cur)
         {
             FontUA::select_tileset(cur, v4);
 
+            const bool powHd = yw_TopHdOn() && s_mapHd.on && !(robo_map.field_1E8 & 0x100); // COOP: yw_MapPowerHd
+            s_powHd.clear();
+            s_powHdS = a4;
+
             for ( const auto &ps : yw->_powerStations )
             {
                 if ( ps.second.pCell )
@@ -743,7 +1567,14 @@ void sb_0x4f8f64__sub2(NC_STACK_ypaworld *yw, CmdStream *cur)
                                 v9 = 0x87;
 
                             sub_4F6980(cur, tmp.x, tmp.y, 0x89, a4, a4);
-                            sb_0x4f8f64__sub2__sub0(cur, tmp.x, tmp.y, v9, a4, a4 / 8);
+                            if ( powHd )
+                            {
+                                Common::Point sp = sub_4F681C(tmp);
+                                s_powHd.push_back({(float)(sp.x - a4 / 2 + s_scrHalfW), (float)(sp.y - a4 / 2 + s_scrHalfH),
+                                                   ps.second.Power, ps.second.EffectivePower});
+                            }
+                            else
+                                sb_0x4f8f64__sub2__sub0(cur, tmp.x, tmp.y, v9, a4, a4 / 8);
                         }
                     }
                 }
@@ -881,7 +1712,7 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
 {
     if ( bact->_status != BACT_STATUS_DEAD && !bact->IsHiddenFor( yw->GetPlayerOwner() ) )
     {
-        int v8;
+        int v8 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
 
         if ( a6 )
         {
@@ -948,6 +1779,15 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
         }
 
         sub_4F6980(cur, bact->_position.x, bact->_position.z, v8, height, width);
+
+        if ( bact->_bact_type == BACT_TYPES_ROBO && yw_TopHdOn() && s_mapHd.on && bact->_energy_max > 0 )
+        {
+            vec2d p = yw_MapScreenPt(bact->_position.x, bact->_position.z);
+            float f = (float)bact->_energy / bact->_energy_max;
+            static const float zk[5] = {0.4f, 0.5f, 0.65f, 0.8f, 1.0f}; // the station icon shrinks with the zoom
+            const float k = zk[std::min(4, std::max(0, (int)robo_map.field_1EE))];
+            s_roboLifeHd.push_back({(float)p.x, (float)p.y + height * k / 2.0f + 2 * GFX::Engine.HudUnitPx(), width * k, f < 0 ? 0 : (f > 1 ? 1 : f)});
+        }
 
         if ( bact->_bact_type != BACT_TYPES_MISSLE && robo_map.field_1EE > 2 )
         {
@@ -1040,6 +1880,7 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
             float v16 = v36 * 0.0 + v14 * v24 + bact->_position.x;
             float v15 = v34 * 0.0 + v36 * v24 + bact->_position.z;
 
+            s_mapLineSoft = !v31; // 03-11: the heading read more than the unit itself (not your view triangle)
             sub_4F68FC(a3, v28, v16, v15, clr);
 
             float v27 = v36 * v22 + v14 * v25 + bact->_position.x;
@@ -1049,6 +1890,7 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
 
             if ( v31 )
                 sub_4F68FC(a3, v28, v27, v29, clr); // Also draw base of view triangle
+            s_mapLineSoft = false;
         }
 
         if ( bact->_bact_type != BACT_TYPES_MISSLE && bact->_bact_type != BACT_TYPES_ROBO && bact->_owner == yw->_userRobo->_owner )
@@ -1140,6 +1982,14 @@ void sb_0x4f8f64__sub3__sub1(NC_STACK_ypaworld *yw, const std::string &labl, int
 
     if ( tmp.x - robo_map.field_200 > 0 && v10 > 0 && tmp.x - robo_map.field_200 + v8 < robo_map.field_1F8 && tmp.y - robo_map.field_204 + yw->_guiTiles[tileset_id]->h < robo_map.field_1FC )
     {
+        if ( yw_TopHdOn() && !(robo_map.field_1E8 & 0x100) ) // the map in Remastered, not the radar
+        {
+            // full size only at the closest zoom (4); further out it covered the map (08-11)
+            static const float ZOOMK[5] = {0.55f, 0.55f, 0.65f, 0.8f, 1.0f};
+            const float k = ZOOMK[std::max(0, std::min(4, (int)robo_map.field_1EE))];
+            s_txtHd.push_back({(float)(tmp.x + s_scrHalfW), (float)(tmp.y + s_scrHalfH), labl, (float)yw->_guiTiles[tileset_id]->h, k});
+            return;
+        }
         FontUA::select_tileset(cur, tileset_id);
         FontUA::set_center_xpos(cur, robo_map.field_200 + v9);
         FontUA::set_center_ypos(cur, robo_map.field_204 + v10);
@@ -1151,13 +2001,13 @@ void sb_0x4f8f64__sub3__sub1(NC_STACK_ypaworld *yw, const std::string &labl, int
 
 void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 {
-    int v111;
-    int a5;
-    int a4;
-    int v114;
-    int v110;
-    int v7;
-    int v99;
+    int v111 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
+    int a5 = 0;
+    int a4 = 0;
+    int v114 = 0;
+    int v110 = 0;
+    int v7 = 0;
+    int v99 = 0;
 
     switch ( robo_map.field_1EE )
     {
@@ -1234,9 +2084,14 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
                 }
                 else
                 {
-                    FontUA::select_tileset(cur, v110);
+                    if ( yw_MapCurHdOn() )
+                        yw_MapCurSector(yw->_cellOnMouse->CenterPos.x, yw->_cellOnMouse->CenterPos.z, v111);
+                    else
+                    {
+                        FontUA::select_tileset(cur, v110);
 
-                    sub_4F6980(cur, yw->_cellOnMouse->CenterPos.x, yw->_cellOnMouse->CenterPos.z, 66, v111, v111);
+                        sub_4F6980(cur, yw->_cellOnMouse->CenterPos.x, yw->_cellOnMouse->CenterPos.z, 66, v111, v111);
+                    }
                 }
             }
         }
@@ -1273,7 +2128,10 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 
                     if ( v25 )
                     {
-                        sub_4F7BE8(yw, cur, v25, v114, 0x85, a4, a5);
+                        if ( yw_MapCurHdOn() )
+                            yw_MapCurSquad(v25, false);
+                        else
+                            sub_4F7BE8(yw, cur, v25, v114, 0x85, a4, a5);
                     }
 
                 }
@@ -1282,9 +2140,16 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
         break;
 
     case World::DOACTION_10:
-        FontUA::select_tileset(cur, v114);
+        // COOP (Remastered): corners on the sector instead of the original's orange mark. Only drawn where the
+        // station can land: the action is only set then (06-11)
+        if ( yw_MapCurHdOn() )
+            yw_MapCurSector(yw->_cellOnMouse->CenterPos.x, yw->_cellOnMouse->CenterPos.z, v111);
+        else
+        {
+            FontUA::select_tileset(cur, v114);
 
-        sub_4F6980(cur, yw->_cellMouseIsectPos.x, yw->_cellMouseIsectPos.z, 0x88, a4, a5);
+            sub_4F6980(cur, yw->_cellMouseIsectPos.x, yw->_cellMouseIsectPos.z, 0x88, a4, a5);
+        }
         break;
 
     default:
@@ -1307,7 +2172,10 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 
             if ( v47 )
             {
-                sub_4F7BE8(yw, cur, v47, v114, 0x84, a4, a5);
+                if ( yw_MapCurHdOn() )
+                    yw_MapCurSquad(v47, true);
+                else
+                    sub_4F7BE8(yw, cur, v47, v114, 0x84, a4, a5);
 
                 if ( v47->_primTtype == BACT_TGT_TYPE_CELL )
                 {
@@ -1315,9 +2183,14 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
                     {
                         vec2d tmp = World::SectorIDToCenterPos2( World::PositionToSectorID(v47->_primTpos) );
 
-                        FontUA::select_tileset(cur, v110);
+                        if ( yw_MapCurHdOn() )
+                            yw_MapCurSector(tmp.x, tmp.y, v111);
+                        else
+                        {
+                            FontUA::select_tileset(cur, v110);
 
-                        sub_4F6980(cur, tmp.x, tmp.y, 66, v111, v111);
+                            sub_4F6980(cur, tmp.x, tmp.y, 66, v111, v111);
+                        }
 
                         FontUA::select_tileset(cur, v114);
 
@@ -1362,11 +2235,25 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 
     if ( yw->_userUnit )
     {
-        if ( yw->_timeStamp / 300 & 1 )
+        static const bool testMarks = SDL_getenv("UA_TESTMARKS") != NULL; // tests: the marks without blinking
+        if ( (yw->_timeStamp / 300 & 1) || testMarks )
         {
             FontUA::select_tileset(cur, v114);
 
-            sub_4F6980(cur, yw->_userUnit->_position.x, yw->_userUnit->_position.z, 0x89, a4, a5);
+            // COOP (Remastered): at zoom 4 (TYPE_NS) 0x89 is now "both players in the station" of the Squadron
+            // Manager (two triangles, 15-11); the original one was the white triangle = 33 ("you are here")
+            int viewer = (v114 == 28 && yw_TopHdOn()) ? 33 : 0x89;
+            // COOP (18-11): in my own colour, as everywhere (the orange one recoloured)
+            SDL_Color meC;
+            if ( viewer == 33 && yw_coopMarkColorAll(yw, yw->_userUnit, meC) )
+            {
+                FontUA::set_tileRecolor(cur, meC.r, meC.g, meC.b);
+                viewer = 136;
+            }
+            // COOP (Classic, 30-11): the original white triangle in my colour, as in Remastered
+            else if ( !yw_TopHdOn() && yw->_isCoop && yw->_isNetGame && yw_coopMarkColorAll(yw, yw->_userUnit, meC) )
+                FontUA::set_tileRecolor(cur, meC.r, meC.g, meC.b, true);
+            sub_4F6980(cur, yw->_userUnit->_position.x, yw->_userUnit->_position.z, viewer, a4, a5);
         }
     }
 
@@ -1436,6 +2323,196 @@ void sb_0x4f8f64__sub0(NC_STACK_ypaworld *yw, CmdStream *cur)
         FontUA::store_u8(cur, 75);
 }
 
+// COOP: on the map, a frame in our side's colour and the name next to the unit
+// each player is in (mine and the other one's)
+// COOP4: several players in one unit (the station when the level starts) = one frame and one name each; a
+// name never goes over another name or another player's frame (two units close together: the names piled up)
+struct TCoopMapWho
+{
+    std::string name;
+    SDL_Color color;
+};
+
+struct TCoopMapBox
+{
+    int x0, y0, x1, y1;
+
+    bool Hits(const TCoopMapBox &b) const { return x0 < b.x1 && b.x0 < x1 && y0 < b.y1 && b.y0 < y1; }
+};
+
+static std::vector<TCoopMapWho> yw_coopMapWho(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact, bool me)
+{
+    std::vector<TCoopMapWho> who;
+    if ( yw->CoopPlayerColors() )
+    {
+        for (int s : yw->CoopPlayersIn(bact))
+        {
+            if ( s >= 0 && s < NC_STACK_ypaworld::COOP_MAXPLAYERS )
+                who.push_back({yw->_coopRoster[s], NC_STACK_ypaworld::CoopPlayerColor(s)});
+        }
+    }
+    if ( who.empty() ) // two players: as before
+        who.push_back({yw_coopNameIn(yw, bact, me), yw_coopColorIn(yw, bact)});
+    return who;
+}
+
+static int yw_coopMapMarkRadius(NC_STACK_ypabact *bact)
+{
+    return (bact->_bact_type == BACT_TYPES_ROBO) ? 12 : 7;
+}
+
+static bool yw_coopMapMarkAt(NC_STACK_ypabact *bact, Common::Point &p, int &x, int &y)
+{
+    p = sub_4F681C( bact->_position.XZ() );
+
+    x = p.x - robo_map.field_200;
+    y = p.y - robo_map.field_204;
+    return x >= 0 && y >= 0 && x < robo_map.field_1F8 && y < robo_map.field_1FC;
+}
+
+static void yw_coopMapPlayerFrame(NC_STACK_ypabact *bact, const std::vector<TCoopMapWho> &who, std::vector<TCoopMapBox> &taken)
+{
+    Common::Point p;
+    int x, y;
+    if ( !yw_coopMapMarkAt(bact, p, x, y) )
+        return;
+
+    // Remastered: the corners of the chosen squadron's cursor (smooth, sized to the icon at each zoom: the raster
+    // ones of a fixed radius trod on the bigger HD icons, 18-11)
+    if ( yw_MapCurHdOn() )
+    {
+        const vec2d sp = yw_MapScreenPt(bact->_position.x, bact->_position.z);
+        const bool robo = bact->_bact_type == BACT_TYPES_ROBO;
+        int nest = 0;
+        for (const TCoopMapWho &w : who)
+        {
+            TMapCurHd c;
+            c.kind = 2;
+            c.x = sp.x;
+            c.y = sp.y;
+            c.S = nest++;
+            c.robo = robo;
+            c.c[0] = w.color.r, c.c[1] = w.color.g, c.c[2] = w.color.b;
+            s_curHd.push_back(c);
+        }
+        float hx, up, down;
+        yw_MapCurPlayerBox(robo, nest - 1, hx, up, down);
+        taken.push_back({x - (int)hx - 1, y - (int)up - 1, x + (int)hx + 2, y + (int)down + 2});
+        return;
+    }
+
+    int r = yw_coopMapMarkRadius(bact);
+    // only the corners, as the mark of the chosen unit, one inside the other (18-11: whole squares were too much)
+    for (const TCoopMapWho &w : who)
+    {
+        const int l = std::max(3, r / 2);
+        GFX::Engine.raster_func217( w.color );
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int sy = -1; sy <= 1; sy += 2)
+            {
+                const Common::Point c(p.x + sx * r, p.y + sy * r);
+                GFX::Engine.raster_func201( Common::Line( c, {c.x - sx * l, c.y} ) );
+                GFX::Engine.raster_func201( Common::Line( c, {c.x, c.y - sy * l} ) );
+            }
+        r += 2;
+    }
+    r -= 2;
+    taken.push_back({x - r, y - r, x + r + 1, y + r + 1});
+}
+
+static void yw_coopMapPlayerNames(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabact *bact, const std::vector<TCoopMapWho> &who, std::vector<TCoopMapBox> &taken)
+{
+    Common::Point p;
+    int x, y;
+    if ( !yw_coopMapMarkAt(bact, p, x, y) )
+        return;
+
+    int r = yw_coopMapMarkRadius(bact) + 2 * ((int)who.size() - 1);
+    if ( yw_MapCurHdOn() ) // Remastered: outside the box of the corners (yw_coopMapPlayerFrame)
+    {
+        float hx, up, down;
+        yw_MapCurPlayerBox(bact->_bact_type == BACT_TYPES_ROBO, (int)who.size() - 1, hx, up, down);
+        r = (int)hx + 1;
+    }
+    TileMap *font = yw->_guiTiles[15];
+
+    for (const TCoopMapWho &pl : who)
+    {
+        if ( pl.name.empty() )
+            continue;
+
+        // the width of the text as drawn (TTF): GetWidth falls short with it, and the old guess (x1.5 + a line) was so
+        // wide that a name put on the left stood ~100 px away from its unit, "somewhere random on the map" (19-11)
+        const int ttf = GFX::Engine.TextWidthPx(pl.name);
+        const int w = ttf > 0 ? ttf + font->h / 2 : font->GetWidth(pl.name) * 3 / 2 + font->h;
+        // on the right, else on the left; at the unit's height, else one or two lines below or above
+        // (UA_TESTMAPLEFT=1: on the left first, to see that side in the tests)
+        static const int rows[5] = {0, 1, -1, 2, -2};
+        static const int firstSide = SDL_getenv("UA_TESTMAPLEFT") ? 1 : 0;
+        bool placed = false;
+        for (int side = firstSide; side < firstSide + 2 && !placed; side++)
+        {
+            for (int k = 0; k < 5 && !placed; k++)
+            {
+                const int tx = (side & 1) == 0 ? x + r + 3 : x - r - 3 - w;
+                const int ty = y - font->h / 2 + rows[k] * font->h;
+                if ( tx <= 0 || tx + w >= robo_map.field_1F8 || ty <= 0 || ty + font->h >= robo_map.field_1FC )
+                    continue;
+
+                const TCoopMapBox box = {tx, ty, tx + w, ty + font->h};
+                bool hit = false;
+                for (const TCoopMapBox &t : taken)
+                {
+                    if ( box.Hits(t) )
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if ( hit )
+                    continue;
+
+                taken.push_back(box);
+                placed = true;
+
+                FontUA::select_tileset(cur, 15);
+                FontUA::set_center_xpos(cur, robo_map.field_200 + tx);
+                FontUA::set_center_ypos(cur, robo_map.field_204 + ty);
+
+                FontUA::set_txtColor(cur, pl.color.r, pl.color.g, pl.color.b);
+                FontUA::FormateClippedText(font, cur, pl.name, w, 32);
+            }
+        }
+    }
+}
+
+static void yw_coopMapPlayers(NC_STACK_ypaworld *yw, CmdStream *cur)
+{
+    if ( !yw->_isCoop || !yw->_isNetGame || !yw->_userUnit )
+        return;
+
+    struct TMark
+    {
+        NC_STACK_ypabact *bact;
+        std::vector<TCoopMapWho> who;
+    };
+    std::vector<TMark> marks;
+
+    yw_coopForOtherPlayerUnits(yw, [&](NC_STACK_ypabact *bact)
+    {
+        marks.push_back({bact, yw_coopMapWho(yw, bact, false)});
+    });
+
+    if ( yw->_userUnit->_status != BACT_STATUS_DEAD )
+        marks.push_back({yw->_userUnit, yw_coopMapWho(yw, yw->_userUnit, true)});
+
+    std::vector<TCoopMapBox> taken;
+    for (const TMark &m : marks)
+        yw_coopMapPlayerFrame(m.bact, m.who, taken);
+    for (const TMark &m : marks)
+        yw_coopMapPlayerNames(yw, cur, m.bact, m.who, taken);
+}
+
 void sb_0x4f8f64(NC_STACK_ypaworld *yw)
 {
     int v41 = 0;
@@ -1484,6 +2561,14 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
     robo_map.field_1F4 = -(robo_map.field_1DC / robo_map.field_1E4 + (robo_map.h - robo_map.field_250) / 2);
 
     GFX::Engine.raster_func211(rect);
+
+    s_scrHalfW = yw->_screenSize.x / 2;
+    s_scrHalfH = yw->_screenSize.y / 2;
+    if ( yw_TopHdOn() ) // COOP: everything of the map on the native layer stays inside it
+    {
+        GFX::Engine.SetHudClipFromRaster();
+        yw_MapOwnersHd(yw);
+    }
 
     int v33 = robo_map.field_1F0 >> v39;
     int v38 = robo_map.field_1F4 >> v39;
@@ -1556,6 +2641,11 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
 
     if ( robo_map.field_1E8 & 0x200 )
     {
+        const bool dragHd = yw_MapCurHdOn();
+        TMapCurHd dragCur;
+        dragCur.kind = 1;
+        dragCur.c[0] = 150, dragCur.c[1] = 230, dragCur.c[2] = 170;
+
         for (int l = v38; l <= vii; l++ )
         {
             for (int m = v33; m <= v43; m++ )
@@ -1578,7 +2668,10 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
                                 {
                                     if ( bct->_status != BACT_STATUS_CREATE && bct->_status != BACT_STATUS_BEAM && bct->_status != BACT_STATUS_DEAD )
                                     {
-                                        sub_4F6980(&robo_map.t1_cmdbuf_3, bct->_position.x, bct->_position.z, 0x85, height, width);
+                                        if ( dragHd ) // COOP (Remastered): one box + dots, as a squadron
+                                            dragCur.pts.push_back( yw_MapScreenPt(bct->_position.x, bct->_position.z) );
+                                        else
+                                            sub_4F6980(&robo_map.t1_cmdbuf_3, bct->_position.x, bct->_position.z, 0x85, height, width);
                                         v41++;
                                     }
                                 }
@@ -1588,12 +2681,37 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
                 }
             }
         }
+
+        if ( dragHd && !dragCur.pts.empty() )
+            s_curHd.push_back(dragCur);
     }
+    yw_coopMapPlayers(yw, &robo_map.t1_cmdbuf_3);
+
     sb_0x4f8f64__sub3(yw, &robo_map.t1_cmdbuf_3);
     sb_0x4f8f64__sub0(yw, &robo_map.t1_cmdbuf_3);
     FontUA::set_end(&robo_map.t1_cmdbuf_3);
 
     GFX::Engine.ProcessDrawSeq(robo_map.t1_cmdbuf_3);
+
+    if ( yw_TopHdOn() && s_mapHd.on ) // COOP: cursors and power tabs always on top (over the station and units)
+    {
+        GFX::Engine.raster_func211(rect); // the draw sequence may have moved or dropped the clip
+        GFX::Engine.SetHudClipFromRaster();
+        yw_MapRoboLifeHd();
+        yw_MapCursorsHd();
+        yw_MapPowerHd();
+    }
+    if ( !s_txtHd.empty() ) // also without the owners layer (s_mapHd.on needs it)
+    {
+        GFX::Engine.raster_func211(rect);
+        GFX::Engine.SetHudClipFromRaster();
+        yw_MapTextsHd();
+    }
+    s_roboLifeHd.clear();
+    s_powHd.clear();
+    s_curHd.clear();
+    s_txtHd.clear();
+    GFX::Engine.ClearHudClip();
 }
 
 void sub_4C157C(NC_STACK_ypaworld *yw)
@@ -2173,6 +3291,49 @@ int sub_4F5CEC(NC_STACK_ypaworld *yw, int x, int y)
     }
 }
 
+// Remaster (tests, UA_TESTUI): dumps to env:snaps/<name>_map.txt what the map draws
+// (legos of each sub-sector, owners, sector type and units) for the HUD mock-ups.
+void yw_testDumpMap(NC_STACK_ypaworld *yw, const std::string &name)
+{
+    FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("env:snaps/%s_map.txt", name.c_str()), "w");
+    if ( !f )
+        return;
+    auto oldMask = robo_map.MapViewMask;
+    robo_map.MapViewMask = 0xFF;
+    f->printf("size %d %d\n", yw->_mapSize.x, yw->_mapSize.y);
+    for (int y = 0; y < yw->_mapSize.y; y++)
+        for (int x = 0; x < yw->_mapSize.x; x++)
+        {
+            cellArea &c = yw->_cells(x, y);
+            f->printf("cell %d %d %d %d %d", x, y, (int)c.owner, (int)c.SectorType, sub_4F5FE0(yw, x, y));
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                    f->printf(" %d", sub_4F5CEC(yw, x * 4 + sx, y * 4 + sy));
+            f->printf("\n");
+        }
+    robo_map.MapViewMask = oldMask;
+    auto unit = [&](NC_STACK_ypabact *b, const char *kind)
+    {
+        if ( b->_status == BACT_STATUS_DEAD )
+            return;
+        int icon = (b->_bact_type == BACT_TYPES_ROBO || b->_bact_type == BACT_TYPES_MISSLE) ? 0 : yw->_vhclProtos[b->_vehicleID].type_icon;
+        f->printf("unit %s %d %d %.1f %.1f %.3f %.3f %.3f %d %d\n", kind, (int)b->_bact_type, (int)b->_owner,
+                  b->_position.x, b->_position.z, b->_rotation.m02, b->_rotation.m22,
+                  b->_energy_max > 0 ? (float)b->_energy / (float)b->_energy_max : 1.0f, icon, b == yw->_userRobo ? 1 : 0);
+    };
+    for (NC_STACK_ypabact *robo : yw->_unitsList)
+    {
+        unit(robo, "robo");
+        for (NC_STACK_ypabact *cmd : robo->_kidList)
+        {
+            unit(cmd, "cmd");
+            for (NC_STACK_ypabact *kid : cmd->_kidList)
+                unit(kid, "kid");
+        }
+    }
+    delete f;
+}
+
 void sb_0x4f6650__sub0(NC_STACK_ypaworld *yw, CmdStream *cmdbuf, int xpos, int ypos, int w, int h)
 {
     float v7 = robo_map.field_1D8 / robo_map.field_1E0;
@@ -2184,7 +3345,24 @@ void sb_0x4f6650__sub0(NC_STACK_ypaworld *yw, CmdStream *cmdbuf, int xpos, int y
 
     sub_4F6114(yw, 4 << robo_map.field_1EE, cmdbuf, v9, v10, v23, v22, robo_map.field_1EE + 50, sub_4F60A4, xpos, ypos);
 
-    if ( robo_map.field_1EC & 2 )
+    if ( !(robo_map.field_1E8 & 0x100) ) // the map, not the radar
+    {
+        // COOP: Remastered. The HD layers on top (power of the stations, cursors, life of the host stations) do
+        // not hang on the owners button: with it off the Classic squares and cursors came back (15-11)
+        s_mapHd.on = yw_TopHdOn();
+        s_mapHd.owners = s_mapHd.on && (robo_map.field_1EC & 2);
+        if ( s_mapHd.on )
+        {
+            s_mapHd.col0 = v9;
+            s_mapHd.row0 = v10;
+            s_mapHd.w = w;
+            s_mapHd.h = h;
+            s_mapHd.xpos = xpos;
+            s_mapHd.ypos = ypos;
+            s_mapHd.zoom = robo_map.field_1EE;
+        }
+    }
+    if ( (robo_map.field_1EC & 2) && !(yw_TopHdOn() && !(robo_map.field_1E8 & 0x100)) ) // (Remastered: vectors, yw_MapOwnersHd)
         sub_4F6114(yw, 4 << robo_map.field_1EE, cmdbuf, v9, v10, v23, v22, robo_map.field_1EE + 50, sub_4F6048, xpos, ypos);
 
     if ( robo_map.field_1EC & 1 )
@@ -2900,13 +4078,16 @@ int sb_0x451034(NC_STACK_ypaworld *yw)
 }
 
 
+static void yw_DrawRatingsHd(NC_STACK_ypaworld *yw);
+static void yw_DrawCreateListHd(NC_STACK_ypaworld *yw);
+
 void sb_0x4d7c08__sub0__sub1()
 {
     if ( bzda.IsOpen() )
     {
         GFX::Engine.ProcessDrawSeq(bzda.cmdCommands, &bzda.cmdInclude);
 
-        if ( gui_lstvw.IsOpen() )
+        if ( gui_lstvw.IsOpen() && !yw_TopHdOn() )
             GFX::Engine.ProcessDrawSeq(gui_lstvw.cmdCommands, &gui_lstvw.cmdInclude);
     }
 }
@@ -2914,8 +4095,62 @@ void sb_0x4d7c08__sub0__sub1()
 
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
 {
+    // COOP: for the blink detector of the HUD (HudWatch, gfx.cpp)
+    {
+        static const NC_STACK_ypabact *lastUnit = NULL;
+        static int unitSince = 0;
+        if ( lastUnit != yw->_userUnit )
+        {
+            lastUnit = yw->_userUnit;
+            unitSince = yw->_timeStamp;
+        }
+        int open = 0;
+        for (GuiBase *g : yw->_guiActive)
+            open += !(g->flags & 0x20);
+        GFX::Engine.FlickerContext = fmt::sprintf("t %d ms, frame %d ms, unit type %d status %d (for %d ms), windows %d of %d, map %d zoom %d, create %d, net %d",
+            (int)yw->_timeStamp, (int)yw->_frameTime, (int)yw->_userUnit->_bact_type, (int)yw->_userUnit->_status, (int)yw->_timeStamp - unitSince,
+            open, (int)yw->_guiActive.size(), (int)robo_map.IsOpen(), (int)robo_map.field_1EE, (int)gui_lstvw.IsOpen(), (int)yw->_isNetGame);
+    }
+
     if ( yw->_userUnit->_bact_type != BACT_TYPES_MISSLE )
     {
+        GFX::Engine.HdSkin = yw_TopHdOn(); // COOP: window skin in HD (fonts 0, 6, 9, 11-13, 24, 25)
+
+        // COOP (Remastered): build every HD atlas on the first frame of the game (each one loads up to 256
+        // pictures: done the first time a font is shown, it was a hitch in the middle of the game)
+        // COOP: the interface takes the colour of the faction we play (11a-d, see HdFactionTile); the first
+        // frame with a faction builds its atlases
+        if ( yw->_userRobo )
+        {
+            const int owner = yw->_userRobo->_owner;
+            GFX::Engine.HudFaction = owner == 4 ? 1 : (owner == 6 ? 2 : (owner == 3 ? 3 : 0));
+        }
+        static int hdWarm = -1;
+        if ( yw_TopHdOn() && hdWarm != GFX::Engine.HudFaction )
+        {
+            hdWarm = GFX::Engine.HudFaction;
+            uint32_t t0 = SDL_GetTicks();
+            static const int sets[] = {0, 1, 3, 4, 6, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28,
+                                       40, 41, 42, 43, 44, 50, 51, 52, 53, 54, 59, 60, 61};
+            for (int ts : sets)
+                GFX::Engine.HdTileAt(ts, 0);
+            ypa_log_out("COOP HD: atlases ready in %d ms\n", (int)(SDL_GetTicks() - t0));
+        }
+
+        // COOP: log the hitches (frames over 80 ms) to find what causes them in a real game
+        {
+            static uint32_t last = 0, lastLog = 0;
+            uint32_t now = SDL_GetTicks();
+            if ( last && now - last > 80 && yw->_netDriver )
+                NetDiag::SlowFrame(now - last);
+            if ( last && now - last > 80 && now - lastLog > 2000 )
+            {
+                lastLog = now;
+                ypa_log_out("COOP SLOW FRAME: %d ms (remaster %d, windows %d, map zoom %d)\n", (int)(now - last),
+                            (int)GFX::Engine.Remaster(), (int)yw->_guiActive.size(), (int)robo_map.field_1EE);
+            }
+            last = now;
+        }
         sb_0x4d7c08__sub0__sub4(yw);
 
         for(GuiBaseList::iterator it = yw->_guiActive.begin(); it != yw->_guiActive.end(); it++)
@@ -2929,6 +4164,10 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
                 }
                 else
                 {
+                    // COOP (Remastered): a window hides what the native layer has below it
+                    if ( GFX::Engine.Remaster() )
+                        GFX::Engine.HudClearRect(lstnode->x, lstnode->y, lstnode->w, lstnode->h);
+
                     GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
 
                     if ( lstnode->postDraw )
@@ -2943,8 +4182,18 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
             sb_0x4d7c08__sub0__sub2(yw);
         }
         draw_tooltip(yw);
-        GFX::Engine.ProcessDrawSeq(up_panel.cmdCommands, &up_panel.cmdInclude);
+        if ( s_barScale > 1.0 )
+            GFX::Engine.ProcessDrawSeqBar(up_panel.cmdCommands, s_barW, up_panel.field_1CC);
+        else
+            GFX::Engine.ProcessDrawSeq(up_panel.cmdCommands, &up_panel.cmdInclude);
+        yw_DrawTopBarHd(yw);
         sb_0x4d7c08__sub0__sub1();
+        if ( yw_TopHdOn() && bzda.IsOpen() && gui_lstvw.IsOpen() )
+        {
+            yw_DrawCreateListHd(yw);
+            yw_DrawRatingsHd(yw);
+        }
+        GFX::Engine.HdSkin = false;
     }
 }
 
@@ -3030,7 +4279,7 @@ float NC_STACK_ypaworld::sub_4498F4()
 {
     float v3 = 1.0;
 
-    if ( _isNetGame )
+    if ( NetRules() ) // COOP campaign: no unit limit
     {
         if ( _levelUnitLimitType == 2 )
         {
@@ -3043,9 +4292,15 @@ float NC_STACK_ypaworld::sub_4498F4()
     return v3;
 }
 
+// COOP (Remastered): the create list drawn in HD in the faction style of the HUD (yw_DrawCreateListHd);
+// the rows are recorded when the list is laid out, the clicks still go to the GuiList
+struct TCreateRowHd { uint8_t icon; std::string name; int cost; bool sel; };
+static std::vector<TCreateRowHd> s_createHd;
+
 void gui_update_create_btn__sub0(NC_STACK_ypaworld *yw)
 {
     gui_lstvw.itemBlock.clear();
+    s_createHd.clear();
     Input::Engine.RemClickBox(&gui_lstvw);
     Input::Engine.AddClickBoxFront(&gui_lstvw);
 
@@ -3086,6 +4341,7 @@ void gui_update_create_btn__sub0(NC_STACK_ypaworld *yw)
                 v21 = 1;
 
             buy_list_update_sub(yw, v21, &gui_lstvw, &gui_lstvw.itemBlock, proto.type_icon, v8, v17);
+            s_createHd.push_back({(uint8_t)proto.type_icon, v8, v17, v21 != 0});
         }
         else if ( bzda.field_4DC[ v3 ].i == 2 )
         {
@@ -3095,7 +4351,7 @@ void gui_update_create_btn__sub0(NC_STACK_ypaworld *yw)
             int v18 = dround(yw->sub_4498F4() * v10.Energy / 100.0);
             
             std::string v13;
-            if ( yw->_isNetGame )
+            if ( yw->NetRules() )
                 v13 = yw->GetBuildingName(v10, true);
             else
                 v13 = yw->GetBuildingName(v10, false);
@@ -3104,6 +4360,7 @@ void gui_update_create_btn__sub0(NC_STACK_ypaworld *yw)
                 v21 = 1;
 
             buy_list_update_sub(yw, v21, &gui_lstvw, &gui_lstvw.itemBlock, v10.TypeIcon, v13, v18);
+            s_createHd.push_back({(uint8_t)v10.TypeIcon, v13, v18, v21 != 0});
         }
     }
 
@@ -3411,6 +4668,94 @@ void gui_update_tools(NC_STACK_ypaworld *yw, CmdStream *cur)
     FontUA::store_u8(cur, 85);
 }
 
+static void yw_DrawCreateListHd(NC_STACK_ypaworld *yw)
+{
+    if ( s_createHd.empty() )
+        return;
+    SDL_Color acc = yw_HudAccent(yw);
+    const float u = GFX::Engine.HudUnitPx();
+    const float x0 = gui_lstvw.x, y0 = gui_lstvw.y, w = gui_lstvw.w, h = gui_lstvw.h;
+    const float rowH = gui_lstvw.entryHeight, top = y0 + gui_lstvw.upperVborder;
+    auto mix = [](uint8_t a, uint8_t b, float t) { return (uint8_t)(a + (b - a) * t); };
+
+    // panel: dark glass with a thin line in the side's colour and its corners brighter (as the HUD windows)
+    GFX::Engine.HudFillRectPx(x0, y0, w, h, 4, 10, 18, 215);
+    const float m = std::max(1.0f, u);
+    GFX::Engine.HudFillRectPx(x0, y0, w, m, acc.r, acc.g, acc.b, 150);
+    GFX::Engine.HudFillRectPx(x0, y0 + h - m, w, m, acc.r, acc.g, acc.b, 150);
+    GFX::Engine.HudFillRectPx(x0, y0, m, h, acc.r, acc.g, acc.b, 150);
+    GFX::Engine.HudFillRectPx(x0 + w - m, y0, m, h, acc.r, acc.g, acc.b, 150);
+    const float k = std::min(10 * u, std::min(w, h) / 3), t = 2 * m;
+    const uint8_t br = mix(acc.r, 255, 0.35f), bg = mix(acc.g, 255, 0.35f), bb = mix(acc.b, 255, 0.35f);
+    GFX::Engine.HudFillRectPx(x0, y0, k, t, br, bg, bb, 255);            GFX::Engine.HudFillRectPx(x0, y0, t, k, br, bg, bb, 255);
+    GFX::Engine.HudFillRectPx(x0 + w - k, y0, k, t, br, bg, bb, 255);    GFX::Engine.HudFillRectPx(x0 + w - t, y0, t, k, br, bg, bb, 255);
+    GFX::Engine.HudFillRectPx(x0, y0 + h - t, k, t, br, bg, bb, 255);    GFX::Engine.HudFillRectPx(x0, y0 + h - k, t, k, br, bg, bb, 255);
+    GFX::Engine.HudFillRectPx(x0 + w - k, y0 + h - t, k, t, br, bg, bb, 255); GFX::Engine.HudFillRectPx(x0 + w - t, y0 + h - k, t, k, br, bg, bb, 255);
+
+    // more entries than rows: the list keeps the place and the buttons of its scrollbar (GuiList), that
+    // this panel covers; it is drawn here, in the style of the panel (07-11: no bar to be seen)
+    const bool scrolls = gui_lstvw.numEntries > gui_lstvw.maxShownEntries;
+    const float sbW = scrolls ? (float)yw->_fontVBScrollW : 0.0f;
+    if ( scrolls )
+    {
+        const float sx = x0 + w - sbW;
+        GFX::Engine.HudFillRectPx(sx, y0 + m, m, h - 2 * m, acc.r, acc.g, acc.b, 90);
+        GFX::Engine.HudFillRectPx(sx + m, y0 + m, sbW - 2 * m, h - 2 * m, 0, 0, 0, 90);
+        const float inset = std::max(1.0f, sbW * 0.2f);
+        const bool held = (gui_lstvw.listFlags & GuiList::GLIST_FLAG_IN_SCROLLING) != 0;
+        GFX::Engine.HudFillRectPx(sx + inset, y0 + gui_lstvw.btnStart + m, sbW - 2 * inset, std::max(4.0f * u, gui_lstvw.btnSize - 2 * m),
+                                  held ? br : acc.r, held ? bg : acc.g, held ? bb : acc.b, held ? 255 : 210);
+    }
+
+    const float pad = 4 * u, icoW = squadron_manager.field_2CC;
+    for (size_t i = 0; i < s_createHd.size(); i++)
+    {
+        const TCreateRowHd &r = s_createHd[i];
+        float ry = top + i * rowH;
+        if ( ry + rowH > y0 + h + 1 )
+            break;
+        if ( r.sel ) // chosen: band in the side's colour (the bar on the left looked odd, 04-11)
+            GFX::Engine.HudFillRectPx(x0 + t, ry, w - 2 * t - sbW, rowH, acc.r, acc.g, acc.b, 70);
+        else if ( i > 0 ) // thin separator
+            GFX::Engine.HudFillRectPx(x0 + pad, ry, w - 2 * pad - sbW, std::max(1.0f, 0.6f * u), acc.r, acc.g, acc.b, 40);
+
+        float cx = x0 + pad + 3 * u;
+        if ( SDL_Surface *ico = GFX::Engine.HdTile(28, r.icon) )
+        {
+            float ih = rowH * 0.9f, iw = ih * ico->w / std::max(1, ico->h);
+            GFX::Engine.HudImagePx(ico, cx + (icoW - iw) / 2, ry + (rowH - ih) / 2, iw, ih);
+        }
+        cx += icoW + pad;
+
+        const uint8_t tr = r.sel ? 255 : mix(acc.r, 255, 0.55f), tg = r.sel ? 255 : mix(acc.g, 255, 0.55f), tb = r.sel ? 255 : mix(acc.b, 255, 0.55f);
+        float kx = 1, ky = 1;
+        if ( SDL_Surface *img = GFX::Engine.HudTextImage(r.name, tr, tg, tb, &kx, &ky) )
+            GFX::Engine.HudImagePx(img, cx, ry + (rowH - img->h / ky) / 2, img->w / kx, img->h / ky);
+        if ( SDL_Surface *img = GFX::Engine.HudTextImage(fmt::sprintf("%d", r.cost), tr, tg, tb, &kx, &ky) )
+            GFX::Engine.HudImagePx(img, x0 + w - pad - 3 * u - sbW - img->w / kx, ry + (rowH - img->h / ky) / 2, img->w / kx, img->h / ky);
+    }
+}
+
+// COOP (Remastered): squares of the ratings of the create list (sub_449970)
+struct TRatingHd { float x, y; int n; };
+static std::vector<TRatingHd> s_ratingHd;
+
+static void yw_DrawRatingsHd(NC_STACK_ypaworld *yw)
+{
+    SDL_Color acc = yw_HudAccent(yw);
+    float u = GFX::Engine.HudUnitPx();
+    float tw = yw->_guiTiles[51]->map[1].w, th = yw->_guiTiles[51]->h;
+    float sq = std::max(3.0f, std::min(tw, th) - 2 * u);
+    for (const TRatingHd &r : s_ratingHd)
+        for (int i = 0; i < r.n; i++)
+        {
+            float x0 = r.x + i * tw + (tw - sq) / 2, y0 = r.y + (th - sq) / 2;
+            GFX::Engine.HudFillRectPx(x0 - u * 0.6f, y0 - u * 0.6f, sq + u * 1.2f, sq + u * 1.2f, 0, 0, 0, 230);
+            GFX::Engine.HudFillRectPx(x0, y0, sq, sq, acc.r, acc.g, acc.b, 255);
+            GFX::Engine.HudFillRectPx(x0, y0, sq, u, (acc.r + 255) / 2, (acc.g + 255) / 2, (acc.b + 255) / 2, 255);
+        }
+}
+
 void sub_449970(NC_STACK_ypaworld *yw, CmdStream *cur, int a4, int a3, const std::string &a5, int a6, int a7)
 {
     int v10, v22;
@@ -3443,6 +4788,19 @@ void sub_449970(NC_STACK_ypaworld *yw, CmdStream *cur, int a4, int a3, const std
     arg.flags = 40;
 
     FormateTextAlignedClippedString(yw, cur, &arg);
+
+    if ( yw_TopHdOn() )
+    {
+        // COOP (Remastered): the rating as squares in the side's colour on the native layer (the old
+        // tile of font 51 has no HD picture and blinked between frames, 04-11)
+        // recorded with the bar's commands (built in the update) and drawn every frame with them
+        int x = v10 < 0 ? v10 + yw->_screenSize.x : v10;
+        int y = (v14 / 2) + a3;
+        if ( y < 0 )
+            y += yw->_screenSize.y;
+        s_ratingHd.push_back({(float)x, (float)y, a6});
+        return;
+    }
 
     FontUA::select_tileset(cur, 51);
 
@@ -3523,6 +4881,7 @@ void ypaworld_func64__sub7__sub2__sub1(NC_STACK_ypaworld *yw)
     sub_4C3A54(yw);
 
     bzda.cmdCommands.clear();
+    s_ratingHd.clear();
 
     if ( bzda.field_1D4 & 1 )
     {
@@ -3610,7 +4969,7 @@ void ypaworld_func64__sub7__sub2__sub7(NC_STACK_ypaworld *yw)
             v5.field_0 = 2;
             v5.field_4 = yw->_userUnit->_parent;
 
-            yw->_userUnit->ReorganizeGroup(&v5);
+            yw->CoopReorganize(yw->_userUnit, &v5); // COOP: the copilot may lead its squad too
         }
     }
 }
@@ -3894,6 +5253,9 @@ int ypaworld_func64__sub7__sub2__sub3(NC_STACK_ypaworld *yw, TInputState *inpt)
 
             yw->_cmdrsRemap[ yw->_activeCmdrRemapIndex ]->setBACT_aggression(v16);
 
+            if ( yw->_coopCopilot )
+                yw->CoopSendSimple(uamessage_coopOrder::ACTION_AGGRESSION, yw->_cmdrsRemap[ yw->_activeCmdrRemapIndex ]->_gid, v16);
+
             if ( yw->_GameShell )
                 SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 3);
         }
@@ -3947,26 +5309,64 @@ NC_STACK_ypabact * NC_STACK_ypaworld::GetNextCmdrByCmdId(uint32_t cmdrId) const
     return GetDefaultCmdr();
 }
 
+// COOP: a unit one may jump into: alive and not the one the other player is in
+static bool yw_coopFreeToEnter(const NC_STACK_ypaworld *yw, const NC_STACK_ypabact *u)
+{
+    return u && u->_status != BACT_STATUS_CREATE && u->_status != BACT_STATUS_DEAD && u->_status != BACT_STATUS_BEAM
+           && !yw->CoopTakenByOther(u);
+}
+
+// COOP: the unit asked for, or, if the other player is in it, the first free one of its squad (the jump to
+// the next unit stopped at the one the other drove: "no entry", and one had to go through the station)
+static NC_STACK_ypabact *yw_coopFreeInSquad(const NC_STACK_ypaworld *yw, NC_STACK_ypabact *want)
+{
+    if ( !want || want == yw->_userRobo || !yw->CoopTakenByOther(want) )
+        return want;
+
+    NC_STACK_ypabact *leader = want->IsParentMyRobo() ? want : want->_parent;
+    if ( !leader || leader == yw->_userRobo )
+        return NULL;
+
+    if ( leader != yw->_userUnit && yw_coopFreeToEnter(yw, leader) )
+        return leader;
+
+    for ( NC_STACK_ypabact *k : leader->_kidList )
+    {
+        if ( k != yw->_userUnit && yw_coopFreeToEnter(yw, k) )
+            return k;
+    }
+    return NULL;
+}
+
 NC_STACK_ypabact * NC_STACK_ypaworld::GetNextSquad() const
 {
     if ( _userUnit == _userRobo || _playerInHSGun )
-        return GetDefaultCmdr();
-    
+        return yw_coopFreeInSquad(this, GetDefaultCmdr());
+
     if ( _userUnit->_status == BACT_STATUS_DEAD )
     {
+        NC_STACK_ypabact *next = NULL;
         for (NC_STACK_ypabact *comm : _cmdrsRemap)
         {
             if ( _vehicleTakenCommandId == comm->_commandID )
-                return comm;
+            {
+                next = comm;
+                break;
+            }
         }
 
-        return GetDefaultCmdr();
-    }
-    
-    if ( _userUnit->_bact_type == BACT_TYPES_GUN )
-        return GetDefaultCmdr();
+        if ( !next )
+            next = GetDefaultCmdr();
 
-    return GetNextCmdrByCmdId(_vehicleTakenCommandId);
+        // COOP: nobody free left in that squad: to the station, not stuck in the dead unit
+        NC_STACK_ypabact *freeOne = yw_coopFreeInSquad(this, next);
+        return freeOne ? freeOne : _userRobo;
+    }
+
+    if ( _userUnit->_bact_type == BACT_TYPES_GUN )
+        return yw_coopFreeInSquad(this, GetDefaultCmdr());
+
+    return yw_coopFreeInSquad(this, GetNextCmdrByCmdId(_vehicleTakenCommandId));
 }
 
 void ypaworld_func64__sub7__sub2__sub2(NC_STACK_ypaworld *yw)
@@ -4028,33 +5428,27 @@ NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub5(NC_STACK_ypaworld *yw)
 {
     if ( bzda.field_8F0 != -1 )
     {
-        if ( yw->_playerInHSGun )
+        NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
+
+        // Next gun after the current one (or the first one); past the last, the station.
+        // COOP: skip the gun the other player is in.
+        int idx = yw->_playerInHSGun ? bzda.field_8F0 + 1 : 0;
+
+        for ( ; idx < bzda.field_8DC; idx++ )
         {
-            bzda.field_8F0++;
+            NC_STACK_ypabact *gun = robo->GetGuns().at( bzda.field_1DC[ idx ] ).gun_obj;
 
-            if ( bzda.field_8F0 >= bzda.field_8DC )
-            {
-                bzda.field_8F0 = 0;
-                yw->_playerInHSGun = false;
-                return yw->_userRobo;
-            }
+            if ( yw->CoopTakenByOther(gun) )
+                continue;
 
-            NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
-
+            bzda.field_8F0 = idx;
             yw->_playerInHSGun = true;
-
-            return robo->GetGuns().at(  bzda.field_1DC[ bzda.field_8F0 ]  ).gun_obj;
+            return gun;
         }
-        else
-        {
-            bzda.field_8F0 = 0;
 
-            NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
-
-            yw->_playerInHSGun = true;
-
-            return robo->GetGuns().at( bzda.field_1DC[ bzda.field_8F0 ] ).gun_obj;
-        }
+        bzda.field_8F0 = 0;
+        yw->_playerInHSGun = false;
+        return yw->_userRobo;
     }
     return NULL;
 }
@@ -4065,8 +5459,8 @@ NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub4(NC_STACK_ypaworld *yw)
     {
         for ( NC_STACK_ypabact* &unit : yw->_userUnit->_kidList )
         {
-            if ( unit->_status != BACT_STATUS_CREATE && unit->_status != BACT_STATUS_DEAD && unit->_status != BACT_STATUS_BEAM )
-            return unit;
+            if ( yw_coopFreeToEnter(yw, unit) ) // COOP: not the one the other player is in
+                return unit;
         }
     }
     else
@@ -4076,14 +5470,15 @@ NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub4(NC_STACK_ypaworld *yw)
         {
             for( World::RefBactList::iterator it = std::next(yw->_userUnit->_kidRef.iter(), 1); it != lst->end(); it++) // Start from current unit in this list
             {
-               if ( (*it)->_status != BACT_STATUS_CREATE && (*it)->_status != BACT_STATUS_DEAD && (*it)->_status != BACT_STATUS_BEAM )
+               if ( yw_coopFreeToEnter(yw, *it) ) // COOP: not the one the other player is in
                     return *it;
             }
         }
     }
 
+    // (COOP: the leader, or with the other player in it, the first free one of the squad)
     if ( yw->_userUnit->_parent != yw->_userUnit->_host_station && yw->_userUnit->_parent )
-        return yw->_userUnit->_parent;
+        return yw_coopFreeInSquad(yw, yw->_userUnit->_parent);
 
     return NULL;
 }
@@ -4179,8 +5574,28 @@ void sb_0x4c66f8__sub0(NC_STACK_ypaworld *yw)
     yw->_msgTimestampHSReturn = yw->_timeStamp;
 }
 
+// COOP diagnosis: why the player ends up in the host station (set by the caller)
+const char *g_coopToStationWhy = NULL;
+
 void sb_0x4c66f8(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact1, NC_STACK_ypabact *bact2)
 {
+    if ( yw->_isCoop && bact1 && bact1 == yw->_userRobo && bact1 != bact2 )
+        log_netlog("COOP: %s goes to the station (%s) at %ds, was in unit %x type %d\n",
+                   yw->_coopCopilot ? "copilot" : "station player",
+                   g_coopToStationWhy ? g_coopToStationWhy : "click on the station / other",
+                   yw->_timeStamp / 1000, bact2 ? bact2->_gid : 0, bact2 ? bact2->_bact_type : -1);
+    g_coopToStationWhy = NULL;
+
+    // COOP: the other player is in it (host: the copilot drives it; copilot: the host looks through it,
+    // UAMSG_VIEWER). Without the second, the copilot went in, saw through it for a moment and was thrown
+    // back to the station when the host's DENY came
+    if ( bact1 != bact2 && bact1 != yw->_userRobo && yw->CoopTakenByOther(bact1) )
+    {
+        if ( yw->_GameShell )
+            SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, World::SOUND_ID_ERROR);
+        return;
+    }
+
     if ( bact1 != bact2 )
     {
         if ( bact1->_status != BACT_STATUS_CREATE && bact1->_status != BACT_STATUS_DEAD && bact1->_status != BACT_STATUS_BEAM )
@@ -4418,6 +5833,7 @@ void  ypaworld_func64__sub7__sub2(NC_STACK_ypaworld *yw, TInputState *inpt)
                 if ( winpt->flag & TClickBoxInf::FLAG_BTN_UP )
                 {
                     bact1 = yw->_userRobo;
+                    g_coopToStationWhy = "F4 key or station button";
 
                     if ( yw->_playerInHSGun )
                         bzda.field_1D0 = 1;
@@ -4557,6 +5973,26 @@ void  ypaworld_func64__sub7__sub2(NC_STACK_ypaworld *yw, TInputState *inpt)
 
 void sub_4E1D6C(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, uint8_t icon, uint8_t icon2, uint8_t icon3, float a6, float a7, const std::string &a8)
 {
+    if ( s_topHdRec ) // COOP: Remastered, drawn later by yw_DrawTopBarHd
+    {
+        if ( s_topHdN < 4 )
+        {
+            TopGaugeHd &g = s_topHd[s_topHdN++];
+            int base;
+            if ( icon >= 81 )      { g.kind = 0; base = 81; } // Q R S
+            else if ( icon >= 77 ) { g.kind = 3; base = 77; } // M N O P
+            else if ( icon >= 69 ) { g.kind = 2; base = 69; } // E F G H
+            else                   { g.kind = 1; base = 65; } // A B C D
+            g.state = icon - base;
+            g.c1 = icon2;
+            g.f1 = a6;
+            g.c2 = icon3;
+            g.f2 = a7;
+            g.txt = a8;
+        }
+        return;
+    }
+
     int v26 = (a6 * up_panel.field_1E4);
     int v25 = (a7 * up_panel.field_1E4);
 
@@ -4612,7 +6048,7 @@ void sub_4E1D6C(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, uint8_t ico
 
 void ypaworld_func64__sub7__sub7__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, int a3, int a4, int a5, int a6, float a7)
 {
-    int icon;
+    int icon = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
 
     if ( a3 == -1 )
         icon = 82;
@@ -4693,7 +6129,7 @@ void ypaworld_func64__sub7__sub7__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *c
 
 void ypaworld_func64__sub7__sub7__sub0__sub1(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, char a4, int a5, int a6, int a7)
 {
-    int v16;
+    int v16 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
     if ( a4 & 1 )
     {
         if ( a5 == -1 )
@@ -4737,7 +6173,7 @@ void ypaworld_func64__sub7__sub7__sub0__sub1(NC_STACK_ypaworld *yw, CmdStream *c
 
 void ypaworld_func64__sub7__sub7__sub0__sub2(NC_STACK_ypaworld *yw, CmdStream *cur, int a3, int a2, char a4, int a5, int a6, int a7)
 {
-    int v18;
+    int v18 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
     if ( a4 & 4 )
     {
         if ( a5 == -1 )
@@ -4781,7 +6217,7 @@ void ypaworld_func64__sub7__sub7__sub0__sub2(NC_STACK_ypaworld *yw, CmdStream *c
 
 void ypaworld_func64__sub7__sub7__sub0__sub3(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, char a4, int a5, int a6, int a7)
 {
-    int v18;
+    int v18 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
     if ( a4 & 8 )
     {
         if ( a5 == -1 )
@@ -4823,11 +6259,16 @@ void ypaworld_func64__sub7__sub7__sub0__sub3(NC_STACK_ypaworld *yw, CmdStream *c
 void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
 {
     up_panel.cmdCommands.clear();
+    s_scrHalfW = yw->_screenSize.x / 2;
+    s_scrHalfH = yw->_screenSize.y / 2;
+    s_topHdN = 0;
+    s_topHdRec = yw_TopHdOn();
 
     if ( yw->_userRobo->_status != BACT_STATUS_DEAD )
     {
-        int v3 = up_panel.x - yw->_screenSize.x / 2;
-        int y = up_panel.y - yw->_screenSize.y / 2;
+        bool ownSurf = s_barScale > 1.0; // COOP: drawn on the bar surface
+        int v3 = up_panel.x - (ownSurf ? s_barW : yw->_screenSize.x) / 2;
+        int y = up_panel.y - (ownSurf ? up_panel.field_1CC : yw->_screenSize.y) / 2;
         int v41 = up_panel.field_1D8 + up_panel.field_1D0;
 
         NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
@@ -4898,6 +6339,7 @@ void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
         ypaworld_func64__sub7__sub7__sub0__sub3(yw, &up_panel.cmdCommands, v41 + v20, y, a4, v35, v28, v36);
     }
 
+    s_topHdRec = false;
     FontUA::set_end(&up_panel.cmdCommands);
 }
 
@@ -4930,6 +6372,9 @@ void ypaworld_func64__sub7__sub7(NC_STACK_ypaworld *yw, TInputState *inpt)
                 a4 ^= 8;
 
             robo->setROBO_fillMode(a4);
+
+            if ( yw->_coopCopilot )
+                yw->CoopSendSimple(uamessage_coopOrder::ACTION_FILLMODE, 0, a4);
         }
 
         switch ( winpt->selected_btnID )
@@ -4947,7 +6392,7 @@ void ypaworld_func64__sub7__sub7(NC_STACK_ypaworld *yw, TInputState *inpt)
             break;
 
         case 3:
-            yw->SetShowingTooltip(Locale::TIP_ENERGY_TELEPORT);
+            yw->SetShowingTooltip(yw->CoopFlyOn() ? (int)NC_STACK_ypaworld::TIP_COOP_RESERVE : (int)Locale::TIP_ENERGY_TELEPORT);
             break;
 
         default:
@@ -5003,7 +6448,66 @@ void ypaworld_func64__sub7__sub3__sub0__sub2(NC_STACK_ypaworld *yw, CmdStream *c
 }
 
 
-void sub_4514F0(TileMap *tyle, CmdStream *cur, const std::string &st, int a3, char a5)
+// COOP4: with more than 2 players, the colour of the OTHER player in a unit (Squadron Manager marks); false = the
+// orange of before. In the unit I am in too (the station), the one that looks through it (UAMSG_VIEWER)
+static bool yw_coopMarkColor(NC_STACK_ypaworld *yw, NC_STACK_ypabact *b, SDL_Color &c)
+{
+    if ( !b || !yw->CoopPlayerColors() )
+        return false;
+    std::vector<int> in = yw->CoopPlayersIn(b);
+    if ( b == yw->_userUnit )
+        in.erase(std::remove(in.begin(), in.end(), yw->CoopMySlot()), in.end());
+    if ( in.empty() )
+        return false;
+    // several of them in it (the station): one colour each blink
+    c = NC_STACK_ypaworld::CoopPlayerColor(in[(yw->_timeStamp / 600) % in.size()]);
+    return true;
+}
+
+// COOP (18-11): the same with me too: my mark in my own colour (before, always blue), the station with several of
+// us blinking through all their colours
+static bool yw_coopMarkColorAll(NC_STACK_ypaworld *yw, NC_STACK_ypabact *b, SDL_Color &c)
+{
+    if ( !b || !yw->CoopPlayerColors() )
+        return false;
+    std::vector<int> in = yw->CoopPlayersIn(b);
+    if ( b == yw->_userUnit && yw->CoopMySlot() >= 0 && std::find(in.begin(), in.end(), yw->CoopMySlot()) == in.end() )
+        in.insert(in.begin(), yw->CoopMySlot());
+    if ( in.empty() )
+        return false;
+    c = NC_STACK_ypaworld::CoopPlayerColor(in[(yw->_timeStamp / 600) % in.size()]);
+    return true;
+}
+
+// COOP (Classic, 30-11): the Squadron Manager marks as in Remastered: the original white triangle ("you are here",
+// tile 33), blinking, in the colour of whoever is in the unit, instead of the orange square in a corner frame.
+// otherAt: where the other player is (the unit, or a gun of the station). False: no colour (the original white)
+static bool yw_coopClassicMark(NC_STACK_ypaworld *yw, NC_STACK_ypabact *u, NC_STACK_ypabact *otherAt, SDL_Color &c)
+{
+    if ( !yw->_isCoop || !yw->_isNetGame )
+        return false;
+    static const SDL_Color orange = {255, 150, 40, 255}; // the other one, without player colours
+    SDL_Color mine, other;
+    const bool hasMine = u == yw->_userUnit && yw_coopMarkColorAll(yw, u, mine); // (me and whoever is with me)
+    bool hasOther = false;
+    if ( otherAt && (otherAt != u || u != yw->_userUnit) )
+    {
+        if ( !yw_coopMarkColor(yw, otherAt, other) )
+            other = orange;
+        hasOther = true;
+    }
+    if ( hasMine && hasOther )
+        c = (yw->_timeStamp / 600) & 1 ? other : mine;
+    else if ( hasMine || hasOther )
+        c = hasMine ? mine : other;
+    else
+        return false;
+    return true;
+}
+
+// tints (COOP4): characters of st drawn in a player's colour (op 23 before them, no width); tintWhites: their whites
+// too (Classic: the white triangle, 30-11)
+void sub_4514F0(TileMap *tyle, CmdStream *cur, const std::string &st, int a3, char a5, const std::map<size_t, SDL_Color> *tints = NULL, bool tintWhites = false)
 {
     int wdth = 0;
     int char_num = 0;
@@ -5022,7 +6526,15 @@ void sub_4514F0(TileMap *tyle, CmdStream *cur, const std::string &st, int a3, ch
     }
 
     for (int i = 0; i < char_num; i++)
+    {
+        if ( tints )
+        {
+            auto t = tints->find(i);
+            if ( t != tints->end() )
+                FontUA::set_tileRecolor(cur, t->second.r, t->second.g, t->second.b, tintWhites);
+        }
         cur->push_back( st[i] );
+    }
 
 
     if ( neg_wdth <= 0 )
@@ -5055,9 +6567,52 @@ void sub_4514F0(TileMap *tyle, CmdStream *cur, const std::string &st, int a3, ch
 void ypaworld_func64__sub7__sub3__sub0__sub1(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact, CmdStream *cur)
 {
     char v13[80];
-    if ( bact == yw->_userUnit && yw->_timeStamp / 300 & 1 )
+    // COOP: the other player is in the station (bridge or one of its guns). BACT_STFLAG_ISVIEW is only set by the
+    // other machine (UAMSG_VIEWER), so it also counts when we are in it too: before, "bact != _userUnit" left it
+    // out exactly when both were inside and the two triangles (137) never came out (15-11)
+    bool otherIn = yw->CoopTakenByOther(bact)
+                   || (yw->_isCoop && yw->_isNetGame && (bact->_status_flg & BACT_STFLAG_ISVIEW));
+    NC_STACK_ypabact *otherAt = otherIn ? bact : NULL; // COOP4: where, for its colour
+
+    if ( !otherIn )
+    {
+        if ( NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(bact) )
+        {
+            for ( const World::TRoboGun &g : robo->_roboGuns )
+            {
+                NC_STACK_ypabact *gun = g.gun_obj;
+                if ( gun && gun != yw->_userUnit
+                     && (yw->CoopTakenByOther(gun) || (yw->_isCoop && yw->_isNetGame && (gun->_status_flg & BACT_STFLAG_ISVIEW))) )
+                {
+                    otherIn = true;
+                    otherAt = gun;
+                    break;
+                }
+            }
+        }
+    }
+
+    // COOP (Remastered, mock-up 7 v3): blinking triangles in the icon's place instead of the frame:
+    // blue = you, orange = the other one, both = one small triangle per player (HD tiles 33/136/137)
+    const bool hdSquad = yw_TopHdOn();
+    SDL_Color meC;
+    const bool meColored = hdSquad && bact == yw->_userUnit && yw_coopMarkColorAll(yw, bact, meC); // COOP (18-11)
+    SDL_Color classicC;
+    bool classicColored = false;
+    const bool blinkOn = (yw->_timeStamp / 300 & 1) || SDL_getenv("UA_TESTMARKS");
+    if ( !hdSquad && (otherIn || bact == yw->_userUnit) && blinkOn
+         && yw_coopClassicMark(yw, bact, otherIn ? otherAt : NULL, classicC) ) // COOP (Classic, 30-11)
     {
         v13[0] = 33;
+        classicColored = true;
+    }
+    else if ( hdSquad && otherIn && blinkOn )
+    {
+        v13[0] = (char)(bact == yw->_userUnit && !meColored ? 137 : 136);
+    }
+    else if ( bact == yw->_userUnit && (yw->_timeStamp / 300 & 1 || (meColored && SDL_getenv("UA_TESTMARKS"))) )
+    {
+        v13[0] = (char)(meColored ? 136 : 33);
     }
     else if ( info_log.field_255C == bact->_gid && yw->_timeStamp - info_log.msgs[info_log.field_24C].field_4 < 10000 && yw->_timeStamp / 300 & 1 )
     {
@@ -5089,7 +6644,16 @@ void ypaworld_func64__sub7__sub3__sub0__sub1(NC_STACK_ypaworld *yw, NC_STACK_ypa
 
     FontUA::select_tileset(cur, 28);
 
-    sub_4514F0(yw->_guiTiles[28], cur, v13, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64);
+    SDL_Color otherC;
+    const bool otherColored = otherIn && yw_coopMarkColor(yw, otherAt, otherC);
+    std::map<size_t, SDL_Color> stTint;
+    if ( classicColored )
+        stTint[0] = classicC; // Classic: the white triangle in that colour
+    else if ( meColored && (uint8_t)v13[0] == 136 )
+        stTint[0] = meC; // me (and whoever is with me in it, blinking)
+    else if ( otherColored && ((uint8_t)v13[0] == 136 || (uint8_t)v13[0] == 137) )
+        stTint[0] = otherC;
+    sub_4514F0(yw->_guiTiles[28], cur, v13, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64, &stTint, classicColored);
 
     FontUA::next_line(cur);
 }
@@ -5134,9 +6698,58 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
     pv += '@'; //64
 
     int ttt = (yw->_timeStamp / 300) & 1;
+    static const bool testMarks = SDL_getenv("UA_TESTMARKS") != NULL; // tests: the marks without blinking
+    if ( testMarks )
+        ttt = 1;
 
-    if ( bact == yw->_userUnit && ttt )
+    // COOP (Remastered, mock-up 7 v3): the other player's unit blinks as an orange triangle (HD tile 136),
+    // every unit has its life tube under the icon (128..131) and the mouse-over one a frame (132)
+    const bool hdSquad = yw_TopHdOn();
+    auto lifeCode = [](NC_STACK_ypabact *u) -> uint8_t
+    {
+        float f = u->_energy_max > 0 ? (float)u->_energy / (float)u->_energy_max : 0.0;
+        return f > 0.75 ? 131 : (f > 0.5 ? 130 : (f > 0.25 ? 129 : 128)); // as the engine (map, hover)
+    };
+    int lifeX[64];
+    uint8_t lifeC[64];
+    int lifeN = 0;
+    if ( hdSquad )
+    {
+        lifeX[lifeN] = squadron_manager.field_2D0;
+        lifeC[lifeN++] = lifeCode(bact);
+    }
+
+    std::map<size_t, SDL_Color> pvTint; // COOP4: the marks of other players in their colours
+    SDL_Color mc;
+    // COOP (Classic, 30-11): the white triangle in the colour of the player in it (yw_coopClassicMark)
+    auto classicMark = [&](NC_STACK_ypabact *u) -> bool
+    {
+        if ( hdSquad || !ttt || (u != yw->_userUnit && !yw->CoopTakenByOther(u)) )
+            return false;
+        if ( !yw_coopClassicMark(yw, u, yw->CoopTakenByOther(u) ? u : NULL, mc) )
+            return false;
+        pvTint[pv.size()] = mc;
         pv += '!'; //33
+        return true;
+    };
+    if ( classicMark(bact) )
+        ;
+    else if ( hdSquad && ttt && yw->CoopTakenByOther(bact) )
+    {
+        if ( yw_coopMarkColor(yw, bact, mc) )
+            pvTint[pv.size()] = mc;
+        pv += (char)136;
+    }
+    else if ( bact == yw->_userUnit && ttt )
+    {
+        if ( hdSquad && yw_coopMarkColorAll(yw, bact, mc) ) // COOP (18-11): mine in my colour
+        {
+            pvTint[pv.size()] = mc;
+            pv += (char)136;
+        }
+        else
+            pv += '!'; //33
+    }
     else if ( yw->_lastMsgSender == bact && ttt )
         pv += '"'; //34
     else
@@ -5153,8 +6766,24 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
     {
         if ( kid->_status != BACT_STATUS_DEAD && kid->_status != BACT_STATUS_CREATE && kid->_status != BACT_STATUS_BEAM )
         {
-            if ( kid == yw->_userUnit && ttt )
-                pv += '!'; //33
+            if ( classicMark(kid) )
+                ;
+            else if ( hdSquad && ttt && yw->CoopTakenByOther(kid) )
+            {
+                if ( yw_coopMarkColor(yw, kid, mc) )
+                    pvTint[pv.size()] = mc;
+                pv += (char)136;
+            }
+            else if ( kid == yw->_userUnit && ttt )
+            {
+                if ( hdSquad && yw_coopMarkColorAll(yw, kid, mc) ) // COOP (18-11): mine in my colour
+                {
+                    pvTint[pv.size()] = mc;
+                    pv += (char)136;
+                }
+                else
+                    pv += '!'; //33
+            }
             else if ( kid == yw->_lastMsgSender && ttt )
                 pv += '"'; //34
             else
@@ -5162,6 +6791,12 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
 
             if ( kid == v44 )
                 v46 = v41;
+
+            if ( hdSquad && lifeN < 64 )
+            {
+                lifeX[lifeN] = v41;
+                lifeC[lifeN++] = lifeCode(kid);
+            }
 
             v41 += squadron_manager.field_2CC;
 
@@ -5190,7 +6825,29 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
 
     FontUA::select_tileset(cur, 28);
 
-    sub_4514F0(yw->_guiTiles[28], cur, pv, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64);
+    sub_4514F0(yw->_guiTiles[28], cur, pv, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64, &pvTint, !hdSquad);
+
+    if ( hdSquad )
+    {
+        if ( v46 )
+        {
+            lifeX[lifeN < 64 ? lifeN : 63] = v46;
+            lifeC[lifeN < 64 ? lifeN : 63] = 132;
+            lifeN = std::min(lifeN + 1, 64);
+        }
+        v46 = 0;
+        const int rowW = squadron_manager.entryWidth - 2 * yw->_fontBorderW;
+        for (int i = 0; i < lifeN; i++)
+        {
+            if ( squadron_manager.entryWidth - squadron_manager.field_2CC - yw->_fontBorderW > lifeX[i] )
+            {
+                FontUA::add_xpos(cur, -rowW + lifeX[i]);
+                FontUA::store_u8(cur, lifeC[i]);
+                FontUA::add_xpos(cur, rowW - lifeX[i] - yw->_guiTiles[28]->map[lifeC[i]].w);
+            }
+        }
+    }
+
     if ( v46 )
     {
         if ( squadron_manager.entryWidth - squadron_manager.field_2CC - yw->_fontBorderW > v46 )
@@ -5376,6 +7033,12 @@ void sub_4C707C(NC_STACK_ypaworld *yw)
 
 bool NC_STACK_ypaworld::ypaworld_func64__sub7__sub3__sub2()
 {
+    // The squad list may have shrunk while dragging (a squad died, or in coop the other
+    // player regrouped / the copilot restored its station): then the drag is over.
+    // Before, the out-of-range index aborted the game (crash of the copilot 02-11).
+    if ( squadron_manager.field_2B4 < 0 || squadron_manager.field_2B4 >= (int)_cmdrsRemap.size() )
+        return false;
+
     NC_STACK_ypabact *bct = _cmdrsRemap[squadron_manager.field_2B4];
     if ( !bct )
         return false;
@@ -5436,7 +7099,7 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
 
                             v3 = itbact;
                         }
-                        v3->ReorganizeGroup(&arg109);
+                        yw->CoopReorganize(v3, &arg109);
                     }
                 }
             }
@@ -5447,7 +7110,7 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
             arg109.field_4 = NULL;
             arg109.field_0 = 3;
 
-            squadron_manager.field_2BC->ReorganizeGroup(&arg109);
+            yw->CoopReorganize(squadron_manager.field_2BC, &arg109);
         }
         yw->_activeCmdrID = squadron_manager.field_2BC->_commandID;
         sub_4C707C(yw);
@@ -5480,7 +7143,7 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
                             bact_arg109 arg109;
                             arg109.field_0 = 1;
                             arg109.field_4 = v6;
-                            itbact->ReorganizeGroup(&arg109);
+                            yw->CoopReorganize(itbact, &arg109);
                         }
                     }
                 }
@@ -5489,7 +7152,7 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
                     bact_arg109 arg109;
                     arg109.field_0 = 1;
                     arg109.field_4 = v6;
-                    squadron_manager.field_2BC->ReorganizeGroup(&arg109);
+                    yw->CoopReorganize(squadron_manager.field_2BC, &arg109);
                 }
             }
             else
@@ -5497,7 +7160,7 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
                 bact_arg109 arg109;
                 arg109.field_0 = 4;
                 arg109.field_4 = squadron_manager.field_2BC;
-                v6->ReorganizeGroup(&arg109);
+                yw->CoopReorganize(v6, &arg109);
             }
             yw->_activeCmdrID = v6->_commandID;
             sub_4C707C(yw);
@@ -5675,6 +7338,9 @@ void NC_STACK_ypaworld::SquadManager_InputHandle(TInputState *inpt)
                     {
                         _cmdrsRemap[_activeCmdrRemapIndex]->setBACT_aggression(25 * v9);
 
+                        if ( _coopCopilot )
+                            CoopSendSimple(uamessage_coopOrder::ACTION_AGGRESSION, _cmdrsRemap[_activeCmdrRemapIndex]->_gid, 25 * v9);
+
                         if ( _GameShell )
                             SFXEngine::SFXe.startSound(&_GameShell->samples1_info, 3);
                     }
@@ -5831,7 +7497,7 @@ void ypaworld_func64__sub7__sub1__sub0(NC_STACK_ypaworld *yw)
                                             arg109.field_4 = bct;
                                             arg109.field_0 = 4;
 
-                                            v13->ReorganizeGroup(&arg109);
+                                            yw->CoopReorganize(v13, &arg109);
 
                                             v8 = 0;
                                         }
@@ -5851,7 +7517,7 @@ void ypaworld_func64__sub7__sub1__sub0(NC_STACK_ypaworld *yw)
                                             arg109.field_4 = NULL;
                                             arg109.field_0 = 3;
 
-                                            v13->ReorganizeGroup(&arg109);
+                                            yw->CoopReorganize(v13, &arg109);
 
                                             v8 = 0;
                                         }
@@ -5889,7 +7555,8 @@ void  RoboMap_InputHandle(NC_STACK_ypaworld *yw, TInputState *inpt)
 
         TClickBoxInf *winpt = &inpt->ClickInf;
 
-        if ( yw->_showDebugMode )
+        static const bool testMapAll = SDL_getenv("UA_TESTMAPALL") != NULL; // tests: whole map seen (map pictures)
+        if ( yw->_showDebugMode || testMapAll )
             robo_map.MapViewMask = -1;
 
         switch ( inpt->HotKeyID )
@@ -6340,6 +8007,8 @@ void NC_STACK_ypaworld::NetSendExitMsg(uint8_t normExit)
     exMsg.norm = normExit;
 
     NetBroadcastMessage(&exMsg, sizeof(exMsg), true);
+    if ( (_isCoop || _coopCampaign) && _netDriver ) // COOP 24-11: out now, before the disconnect ("quit" for the others)
+        _netDriver->FlushBroadcastBuffer();
 
     _GameShell->sentAQ = false;
 }
@@ -6509,10 +8178,20 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
             switch ( dword_5C8B78 )
             {
             case 8:
-                _levelInfo.State = TLevelInfo::STATE_ABORTED;
+                // COOP campaign, copilot, the station dead (mission lost): the host ends the level for everyone,
+                // so all go back to the shared map (before, the copilot left the session alone)
+                if ( CoopCopilotAskEnd() )
+                    break;
 
-                if ( _isNetGame )
-                    NetSendExitMsg(1);
+                // COOP campaign (station machine): tell the copilot, both go back to
+                // the lobby once it confirms (main loop); the session stays open
+                if ( !CoopRequestEnd(TLevelInfo::STATE_ABORTED, 0) )
+                {
+                    _levelInfo.State = TLevelInfo::STATE_ABORTED;
+
+                    if ( _isNetGame )
+                        NetSendExitMsg(1);
+                }
 
                 break;
 
@@ -6525,7 +8204,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                 break;
 
             case 11:
-                _levelInfo.State = TLevelInfo::STATE_RESTART;
+                CoopHostRestart();
                 break;
 
             case 13:
@@ -6567,6 +8246,10 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
 
         if ( _isNetGame )
             a4 |= 0xE00;
+
+        // COOP campaign: the station player may restart the level (both start it again)
+        if ( _coopCampaign && !_coopCopilot )
+            a4 &= ~0x800;
 
         if ( inpt->ClickInf.selected_btn == &exit_menu )
         {
@@ -7077,6 +8760,14 @@ bool sub_4C3E34(NC_STACK_ypabact* const &a1, NC_STACK_ypabact* const &a2)
 
 void NC_STACK_ypaworld::sub_4C40AC()
 {
+    // COOP: the station owner never answered (no energy, refused): the next click makes a new squad
+    if ( _coopSquadsPending > 0 && (int32_t)(SDL_GetTicks() - _coopSquadsUntil) >= 0 )
+    {
+        _coopSquadsPending = 0;
+        if ( bzda.field_1D0 == 4 && _activeCmdrID == 0 )
+            bzda.field_1D0 = 2;
+    }
+
     _cmdrsRemap.clear();
     _cmdrsRemap.reserve(128);
     if ( _userRobo )
@@ -7111,7 +8802,12 @@ void NC_STACK_ypaworld::sub_4C40AC()
         {
             if ( _activeCmdrID == 0 )
             {
-                if ( bzda.field_1D0 & 6 )
+                _activeCmdrRemapIndex = -1; // nobody chosen: an index of another list may be left (see below)
+
+                // COOP: not while the copilot waits for its new squad: the last one is somebody else's and
+                // the next units went into it (copilot 05-11)
+                static const bool testOld = SDL_getenv("UA_TESTCOPCREATE") && atoi(SDL_getenv("UA_TESTCOPCREATE")) == 2;
+                if ( (bzda.field_1D0 & 6) && (_coopSquadsPending <= 0 || testOld) )
                 {
                     _activeCmdrID = _cmdrsRemap.back()->_commandID;
                     _activeCmdrRemapIndex = _cmdrsRemap.size() - 1;
@@ -7138,6 +8834,14 @@ void NC_STACK_ypaworld::sub_4C40AC()
     }
     
     _cmdrIdToSelect = -1;
+
+    // COOP: an index left from a level before, in a shorter list, crashed here when joining a level again
+    // in the same run (copilot 06-11, 0xc0000005 reading 0xffffffffffffffff)
+    if ( _activeCmdrRemapIndex < -1 || _activeCmdrRemapIndex >= (int)_cmdrsRemap.size() )
+    {
+        ypa_log_out("COOP: selected squad index %d out of the list (%d)\n", _activeCmdrRemapIndex, (int)_cmdrsRemap.size());
+        _activeCmdrRemapIndex = -1;
+    }
 
     if ( _activeCmdrRemapIndex == -1 )
     {
@@ -7858,6 +9562,9 @@ void NC_STACK_ypaworld::VoiceMessagePlayMsg(NC_STACK_ypabact *unit, int priority
         {
             if ( !unit )
                 unit = _userRobo;
+
+            if ( !unit || !_userUnit ) // no player's station (level being torn down)
+                return;
             
             int vo_type = msgvals.type;
 
@@ -7942,7 +9649,25 @@ void sb_0x4d7c08__sub0__sub0(NC_STACK_ypaworld *yw)
         v10 = 10;
 
     FontUA::select_tileset(&buf, 15);
-    FontUA::set_ypos(&buf, up_panel.field_1CC + yw->_fontH / 2);
+
+    // COOP (Remastered; Classic as the original): the messages are drawn over the windows, and with the map (or
+    // another window) at the top-left their first lines wrote over its title bar (03-11). They start under it
+    int msgY = up_panel.h + yw->_fontH / 2;
+    if ( yw_TopHdOn() )
+    {
+        const int blockH = (v10 + 1) * yw->_fontH;
+        GuiBase *wins[] = { &robo_map, &squadron_manager, &info_log };
+        for ( int pass = 0; pass < 2; pass++ ) // a window may move the block onto the title of another
+            for ( GuiBase *w : wins )
+            {
+                if ( w->IsClosed() || w->x > yw->_screenSize.x / 2 || w->x + w->w < 16 )
+                    continue;
+                const int titleBottom = w->y + yw->_fontH;
+                if ( w->y < msgY + blockH && titleBottom > msgY )
+                    msgY = titleBottom + 2;
+            }
+    }
+    FontUA::set_ypos(&buf, msgY);
 
 
     int v11 = (info_log.msg_count - v10) % 64;
@@ -8116,7 +9841,7 @@ void yw_RenderVector2D(NC_STACK_ypaworld *yw, UAskeleton::Data *wire, float posX
     }
 }
 
-void yw_RenderInfoVehicleWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TVhclProto *vhcl, float a4, float a5, float a6)
+void yw_RenderInfoVehicleWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TVhclProto *vhcl, float a4, float a5, float a6, float life = 1.0f)
 {
     SDL_Color color_25 = yw->GetColor(25);
     SDL_Color color_34 = yw->GetColor(34);
@@ -8147,7 +9872,18 @@ void yw_RenderInfoVehicleWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TVhcl
         yw->_hud.cl2_b = color_25.b;
         yw->_hud.cl2_g = color_25.g;
 
-        yw_RenderVector2D(yw, wairufureimu, a4, a5, 1.0, 0.0, 0.0, 1.0, a9, v15, color_34, NULL, func, true);
+        if ( GFX::Engine.Remaster() ) // COOP: clean wire in the side's colour (mock-up 9 v25)
+        {
+            SDL_Color acc = yw_HudAccent(yw);
+            SDL_Color lc{ (uint8_t)(acc.r + (255 - acc.r) * 0.45), (uint8_t)(acc.g + (255 - acc.g) * 0.45), (uint8_t)(acc.b + (255 - acc.b) * 0.45), 235 };
+            // COOP: little life left -> the outline blinks red with the heartbeat (field_86 runs faster the less
+            // life there is, as the colour sweep of the original wire)
+            if ( life < 0.3f && wis->field_86 < 0.5f )
+                lc = SDL_Color{ 255, 55, 45, 245 };
+            yw_RenderVector2DHud(yw, wairufureimu, a4, a5, 1.0, 0.0, 0.0, 1.0, a9, v15, HUDV_FLAT, lc);
+        }
+        else
+            yw_RenderVector2D(yw, wairufureimu, a4, a5, 1.0, 0.0, 0.0, 1.0, a9, v15, color_34, NULL, func, true);
     }
 }
 
@@ -8198,9 +9934,79 @@ void sub_4E4F80(NC_STACK_ypaworld *yw, sklt_wis *wis, CmdStream *cur, float x, f
         }
     }
 
-    FontUA::select_tileset(cur, 51);
-
     v51 += wis->field_96;
+
+    if ( GFX::Engine.Remaster() )
+    {
+        // COOP (Remastered, mock-up 9 v25): EGY / AMR in 10 segments that fill little by little,
+        // RLD as a thin continuous bar; DMG (flag 1|2) has no bar, as in the original
+        if ( (flag & 3) != 3 && maxval > 0 )
+        {
+            float cx = v51 + yw->_screenSize.x / 2.0f, cy = v50 + yw->_screenSize.y / 2.0f;
+            int midx = v51 + v49 / 2;
+            if ( !wnd_vis || midx <= wnd_xpos || midx >= wnd_xpos2 || v50 <= wnd_ypos || v50 >= wnd_ypos2 )
+            {
+                float u = GFX::Engine.HudUnitPx();
+                float frac = (float)value / maxval;
+                frac = frac < 0 ? 0 : (frac > 1 ? 1 : frac);
+                SDL_Color acc = yw_HudAccent(yw);
+                SDL_Color col;
+                const bool life = valCH == 2;
+                if ( life ) // energy: green what is left and red what is lost, as the life squares over the units (04-11)
+                    col = SDL_Color{40, 220, 90, 255};
+                else
+                    col = acc;
+
+                float u2 = 2 * u;
+                cx += u2;
+                float w = v49 - 2 * u2;
+                if ( valBG == 3 ) // reload: thin bar, brighter when ready
+                {
+                    float h = 3 * u;
+                    float t[8] = {cx - u, cy - h / 2 - u, cx + w + u, cy - h / 2 - u, cx + w + u, cy + h / 2 + u, cx - u, cy + h / 2 + u};
+                    GFX::Engine.HudPolyFillPx(t, 4, 0, 0, 0, 220);
+                    float tr[8] = {cx, cy - h / 2, cx + w, cy - h / 2, cx + w, cy + h / 2, cx, cy + h / 2};
+                    GFX::Engine.HudPolyFillPx(tr, 4, 6, 14, 24, 230);
+                    if ( frac >= 1.0f )
+                        col = SDL_Color{ (uint8_t)(acc.r + (255 - acc.r) * 0.3), (uint8_t)(acc.g + (255 - acc.g) * 0.3), (uint8_t)(acc.b + (255 - acc.b) * 0.3), 255 };
+                    if ( frac > 0 )
+                    {
+                        float f[8] = {cx, cy - h / 2, cx + w * frac, cy - h / 2, cx + w * frac, cy + h / 2, cx, cy + h / 2};
+                        GFX::Engine.HudPolyFillPx(f, 4, col.r, col.g, col.b, 255);
+                    }
+                }
+                else
+                {
+                    int n = 10;
+                    float gap = 2.25f * u, h = 7 * u;
+                    float sw = (w - gap * (n - 1)) / n;
+                    for (int i = 0; i < n; i++)
+                    {
+                        float a = cx + i * (sw + gap);
+                        float f = frac * n - i;
+                        f = f < 0 ? 0 : (f > 1 ? 1 : f);
+                        float o[8] = {a - u * 0.6f, cy - h / 2 - u * 0.6f, a + sw + u * 0.6f, cy - h / 2 - u * 0.6f, a + sw + u * 0.6f, cy + h / 2 + u * 0.6f, a - u * 0.6f, cy + h / 2 + u * 0.6f};
+                        GFX::Engine.HudPolyFillPx(o, 4, 0, 0, 0, 255);
+                        float tr[8] = {a, cy - h / 2, a + sw, cy - h / 2, a + sw, cy + h / 2, a, cy + h / 2};
+                        if ( life )
+                            GFX::Engine.HudPolyFillPx(tr, 4, 225, 45, 40, 255);
+                        else
+                            GFX::Engine.HudPolyFillPx(tr, 4, 6, 14, 24, 200);
+                        if ( f > 0 )
+                        {
+                            float fl[8] = {a, cy - h / 2, a + sw * f, cy - h / 2, a + sw * f, cy + h / 2, a, cy + h / 2};
+                            GFX::Engine.HudPolyFillPx(fl, 4, col.r, col.g, col.b, 255);
+                            float hi[8] = {a, cy - h / 2, a + sw * f, cy - h / 2, a + sw * f, cy - h / 2 + u, a, cy - h / 2 + u};
+                            GFX::Engine.HudPolyFillPx(hi, 4, (col.r + 255) / 2, (col.g + 255) / 2, (col.b + 255) / 2, 255);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+    FontUA::select_tileset(cur, 51);
 
     FontUA::set_center_xpos(cur, v51);
     FontUA::set_center_ypos(cur, v50 - (yw->_guiTiles[51]->h / 2));
@@ -8231,6 +10037,7 @@ void sub_4E4F80(NC_STACK_ypaworld *yw, sklt_wis *wis, CmdStream *cur, float x, f
         }
 
         v29 += yw->_guiTiles[51]->map[1].w;
+    }
     }
 
     v51 += wis->field_9A + v49;
@@ -8348,12 +10155,33 @@ void yw_RenderInfoVehicleName(NC_STACK_ypaworld *yw, sklt_wis *wis, CmdStream *c
 
         float a10 = wis->field_92 * 1.2;
 
-        yw_RenderVector2D(yw, wis->sklts_intern[2], xpos, a4, 1.0, 0.0, 0.0, 1.0, wis->field_8A, a10, a11, NULL, a13, true);
+        if ( GFX::Engine.Remaster() ) // COOP: [ name ] instead of the frame (mock-up 9 v25)
+        {
+            if ( !wnd_vis || v29 <= wnd_xpos || v29 >= wnd_xpos2 || v33 <= wnd_ypos || v33 >= wnd_ypos2 )
+            {
+                SDL_Color acc = yw_HudAccent(yw);
+                float u = GFX::Engine.HudUnitPx();
+                float cx = v29 + yw->_screenSize.x / 2.0f, cy = v33 + yw->_screenSize.y / 2.0f;
+                float CWn, CHn;
+                GFX::Engine.getAspectCorrection(CWn, CHn, false);
+                float hw = v31 * CWn / 2.0f, hh = yw->_fontH * 0.65f, k = 5 * u;
+                float br[2][6] = { {cx - hw + k, cy - hh, cx - hw, cy - hh, cx - hw, cy + hh}, {cx + hw - k, cy - hh, cx + hw, cy - hh, cx + hw, cy + hh} };
+                for (int pass = 0; pass < 2; pass++)
+                    for (int b = 0; b < 2; b++)
+                    {
+                        GFX::Engine.HudLinePx(br[b][0], br[b][1], br[b][2], br[b][3], pass, acc.r, acc.g, acc.b, 255, 2.0, 150);
+                        GFX::Engine.HudLinePx(br[b][2], br[b][3], br[b][4], br[b][5], pass, acc.r, acc.g, acc.b, 255, 2.0, 150);
+                        GFX::Engine.HudLinePx(br[b][4], br[b][5], br[b][4] + (b ? -k : k), br[b][5], pass, acc.r, acc.g, acc.b, 255, 2.0, 150);
+                    }
+            }
+        }
+        else
+            yw_RenderVector2D(yw, wis->sklts_intern[2], xpos, a4, 1.0, 0.0, 0.0, 1.0, wis->field_8A, a10, a11, NULL, a13, true);
     }
 }
 
 
-void yw_RenderInfoWeaponWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TWeapProto *wpn, float xpos, float ypos)
+void yw_RenderInfoWeaponWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TWeapProto *wpn, float xpos, float ypos, const std::string &dmgTxt)
 {
     UAskeleton::Data *wairufureimu = NULL;
 
@@ -8381,7 +10209,61 @@ void yw_RenderInfoWeaponWire(NC_STACK_ypaworld *yw, sklt_wis *wis, World::TWeapP
             yw->_hud.cl2_b = v9.b;
             yw->_hud.cl2_g = v9.g;
 
-            yw_RenderVector2D(yw, wairufureimu, xpos, ypos, 1.0, 0.0, 0.0, 1.0, 0.0415, 0.05, v10, NULL, func, true);
+            if ( GFX::Engine.Remaster() )
+            {
+            SDL_Color acc = yw_HudAccent(yw);
+            SDL_Color lc{ (uint8_t)(acc.r + (255 - acc.r) * 0.45), (uint8_t)(acc.g + (255 - acc.g) * 0.45), (uint8_t)(acc.b + (255 - acc.b) * 0.45), 235 };
+                // COOP (24-11): the projectile goes where the original puts it, on the DMG row; one that falls on
+                // the label, the number or the RLD bar (Hetzel, flak bars, Rhino) is made just small enough for the
+                // gap between them and centred in it. The ones that fit stay exactly as in the original
+                float mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+                for (const auto &p : wairufureimu->POO)
+                {
+                    float x = p.x * 0.001f, y = -p.z * 0.001f;
+                    mnx = std::min(mnx, x); mxx = std::max(mxx, x);
+                    mny = std::min(mny, y); mxy = std::max(mxy, y);
+                }
+                float CW, CH;
+                GFX::Engine.getAspectCorrection(CW, CH, false);
+                const float hw = yw->_screenSize.x / 2.0f, hh = yw->_screenSize.y / 2.0f;
+                const float kx = 0.0415f * CW * hw, ky = 0.05f * CH * hh; // model unit -> pixels
+                float ox = xpos * hw, oy = ypos * hh, s = 1.0f;          // origin in pixels (from the centre)
+                if ( mnx <= mxx && !SDL_getenv("UA_TESTHUDOLD") ) // tests: as before, to compare
+                {
+                    // the DMG row as sub_4E4F80 lays it out: label | bar space | number (right aligned)
+                    const int v49 = yw->_guiTiles[51]->map[7].w * wis->field_9E;
+                    const float left = ox - (wis->field_9A + wis->field_96 + v49) / 2;
+                    const float right = left + wis->field_96 + v49 + wis->field_9A;
+                    const float u = GFX::Engine.HudUnitPx();
+                    auto textW = [yw](const std::string &t) { return std::max(GFX::Engine.MenuTextWidth(t), (float)yw->_guiTiles[15]->GetWidth(t)); }; // HD or old font: the wider
+                    const float gl = left + textW(Locale::Text::HUD(Locale::HUDSTR_DMG)) + 6 * u;
+                    const float gr = right - textW(dmgTxt) - 6 * u;
+                    const float rowPx = wis->field_92 * hh;
+                    const float top = oy - 4.0f * rowPx;                 // nothing above the row
+                    const float bot = oy + 2.0f * rowPx - 2.5f * u - 2 * u; // the top of the RLD bar
+                    float x0 = ox + mnx * kx, x1 = ox + mxx * kx, y0 = oy + mny * ky, y1 = oy + mxy * ky;
+                    if ( SDL_getenv("UA_TESTHUDALL") && yw->_timeStamp % 1500 < 40 )
+                        ypa_log_out("HUDWIRE %s: screen %dx%d left %.0f right %.0f labelW %.0f(%d) numW %.0f(%d) gl %.0f gr %.0f x0 %.0f x1 %.0f y0 %.0f y1 %.0f oy %.0f row %.1f\n", dmgTxt.c_str(), yw->_screenSize.x, yw->_screenSize.y, left, right, textW(Locale::Text::HUD(Locale::HUDSTR_DMG)), yw->_guiTiles[15]->GetWidth(Locale::Text::HUD(Locale::HUDSTR_DMG)), textW(dmgTxt), yw->_guiTiles[15]->GetWidth(dmgTxt), gl, gr, x0, x1, y0, y1, oy, rowPx);
+                    if ( x0 < gl || x1 > gr || y0 < top || y1 > bot )
+                    {
+                        if ( gr > gl && x1 - x0 > gr - gl )
+                            s = std::min(s, (gr - gl) / (x1 - x0));
+                        if ( y1 - y0 > bot - top )
+                            s = std::min(s, (bot - top) / (y1 - y0));
+                        x0 = ox + mnx * kx * s; x1 = ox + mxx * kx * s;
+                        y0 = oy + mny * ky * s; y1 = oy + mxy * ky * s;
+                        if ( x0 < gl || x1 > gr ) // into the gap, centred
+                            ox += (gl + gr) / 2 - (x0 + x1) / 2;
+                        if ( y1 > bot )
+                            oy -= y1 - bot;
+                        else if ( y0 < top )
+                            oy += top - y0;
+                    }
+                }
+                yw_RenderVector2DHud(yw, wairufureimu, ox / hw, oy / hh, 1.0, 0.0, 0.0, 1.0, 0.0415 * s, 0.05 * s, HUDV_FLAT, lc);
+            }
+            else
+                yw_RenderVector2D(yw, wairufureimu, xpos, ypos, 1.0, 0.0, 0.0, 1.0, 0.0415, 0.05, v10, NULL, func, true);
         }
     }
 }
@@ -8487,7 +10369,7 @@ void yw_RenderHUDInfo(NC_STACK_ypaworld *yw, sklt_wis *wis, CmdStream *cur, floa
         weap = &yw->_weaponProtos.at(vhcl->weapon);
 
     if ( v25 )
-        yw_RenderInfoVehicleWire(yw, wis, vhcl, xpos, ypos, a6a);
+        yw_RenderInfoVehicleWire(yw, wis, vhcl, xpos, ypos, a6a, (bact && bact->_energy_max > 0) ? (float)bact->_energy / bact->_energy_max : 1.0f);
 
     if ( v11 )
         yw_RenderInfoLifebar(yw, wis, cur, bact, vhcl, xpos,   wis->field_92 * 7.0 + ypos  );
@@ -8509,7 +10391,8 @@ void yw_RenderHUDInfo(NC_STACK_ypaworld *yw, sklt_wis *wis, CmdStream *cur, floa
     {
         if ( v23 )
         {
-            yw_RenderInfoWeaponWire(yw, wis, weap, xpos,   ypos - wis->field_92 * 9.0);
+            yw_RenderInfoWeaponWire(yw, wis, weap, xpos,   ypos - wis->field_92 * 9.0,
+                                    vhcl->num_weapons <= 1 ? fmt::sprintf("%d", weap->energy / 100) : fmt::sprintf("%d x%d", weap->energy / 100, vhcl->num_weapons));
 
             yw_RenderInfoReloadbar(yw, wis, cur, bact, weap, xpos,  ypos - wis->field_92 * 7.0);
 
@@ -8528,7 +10411,7 @@ void sb_0x4d7c08__sub0__sub0__sub0__sub0(NC_STACK_ypaworld *yw, sklt_wis *wis, C
         if ( yw->_timeStamp / 200 & 1 )
         {
             std::string bldName;
-            if ( yw->_isNetGame )
+            if ( yw->NetRules() )
                 bldName = yw->GetBuildingName(bldId, true);
             else
                 bldName = yw->GetBuildingName(bldId, false);
@@ -8636,8 +10519,13 @@ void wis_color2(NC_STACK_ypaworld *yw, float x1, float y1, float x2, float y2, S
 
 
 
+
 void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
 {
+    if ( !yw->_userUnit->_parent ) // COOP: nothing to point at (it crashed with a unit without parent)
+        return;
+
+    const bool remaster = GFX::Engine.Remaster(); // COOP: radar F1 (mock-up 10), same marks smooth
     float v90 = (yw->_timeStamp - wis->field_76) / 180.0;
 
     wis_color_func func = NULL;
@@ -8679,7 +10567,10 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
         yw->_hud.cl2_b = v73.b;
         yw->_hud.cl2_g = v73.g;
 
-        yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v23, -v20, v20, v23, 0.25, 0.3, v9, func, 0, true);
+        if ( remaster )
+            yw_RenderVector2DHud(yw, wis->sklts_intern[3], 0.7, 0.3, v23, -v20, v20, v23, 0.25, 0.3, HUDV_FLAT, SDL_Color{0, 167, 210, 255});
+        else
+            yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v23, -v20, v20, v23, 0.25, 0.3, v9, func, 0, true);
     }
 
     if ( yw->_userUnit->IsParentMyRobo() )
@@ -8721,7 +10612,10 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
                 yw->_hud.cl2_b = v74.b;
                 yw->_hud.cl2_g = v74.g;
 
-                yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v42, -v40, v40, v42, 0.25, 0.3, v31, func, 0, true);
+                if ( remaster )
+                    yw_RenderVector2DHud(yw, wis->sklts_intern[3], 0.7, 0.3, v42, -v40, v40, v42, 0.25, 0.3, HUDV_FLAT, SDL_Color{255, 171, 0, 255});
+                else
+                    yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v42, -v40, v40, v42, 0.25, 0.3, v31, func, 0, true);
             }
         }
     }
@@ -8752,7 +10646,10 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
             yw->_hud.cl2_b = v50.b;
             yw->_hud.cl2_g = v50.g;
 
-            yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v58, -v55, v55, v58, 0.25, 0.3, a11, func, 0, true);
+            if ( remaster )
+                yw_RenderVector2DHud(yw, wis->sklts_intern[3], 0.7, 0.3, v58, -v55, v55, v58, 0.25, 0.3, HUDV_FLAT, SDL_Color{255, 40, 30, 255});
+            else
+                yw_RenderVector2D(yw, wis->sklts_intern[3], 0.7, 0.3, v58, -v55, v55, v58, 0.25, 0.3, a11, func, 0, true);
         }
     }
 
@@ -8775,7 +10672,14 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
     yw->_hud.cl2_b = v75.b;
     yw->_hud.cl2_g = v75.g;
 
-    yw_RenderVector2D(yw, wis->sklts_intern[1], 0.7, 0.3, yy, -xx, xx, yy, v72, v71, v60, func, 0, true);
+    if ( remaster )
+    {
+        SDL_Color acc = yw_HudAccent(yw);
+        SDL_Color lc{ (uint8_t)(acc.r + (255 - acc.r) * 0.45), (uint8_t)(acc.g + (255 - acc.g) * 0.45), (uint8_t)(acc.b + (255 - acc.b) * 0.45), 210 };
+        yw_RenderVector2DHud(yw, wis->sklts_intern[1], 0.7, 0.3, yy, -xx, xx, yy, v72, v71, HUDV_FLAT, lc);
+    }
+    else
+        yw_RenderVector2D(yw, wis->sklts_intern[1], 0.7, 0.3, yy, -xx, xx, yy, v72, v71, v60, func, 0, true);
 
     int v64;
 
@@ -8827,7 +10731,20 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
     yw->_hud.cl2_b = v65.b;
     yw->_hud.cl2_g = v65.g;
 
-    yw_RenderVector2D(yw, wis->sklts_intern[2], 0.7, 0.3, yy, -xx, xx, yy, 0.07, 0.08, v65, func, 0, true);
+    if ( remaster )
+    {
+        SDL_Color c = v65;
+        if ( v64 == 1 )
+            c = SDL_Color{40, 140, 255, 255};
+        else if ( v64 == 6 )
+            c = SDL_Color{240, 60, 50, 255};
+        else if ( v64 == 0 )
+            c = SDL_Color{150, 160, 170, 255};
+        c.a = 255;
+        yw_RenderVector2DHud(yw, wis->sklts_intern[2], 0.7, 0.3, yy, -xx, xx, yy, 0.07, 0.08, HUDV_FLAT, c);
+    }
+    else
+        yw_RenderVector2D(yw, wis->sklts_intern[2], 0.7, 0.3, yy, -xx, xx, yy, 0.07, 0.08, v65, func, 0, true);
 }
 
 
@@ -8849,27 +10766,66 @@ void yw_RenderHUDVectorGFX(NC_STACK_ypaworld *yw, CmdStream *cur)
 
     sklt_wis *wis = &yw->_hud;
 
-    yw_RenderHUDCompass(yw, wis);
+    if ( !SDL_getenv("UA_TESTHUDALL") ) // tests: only the panels
+        yw_RenderHUDCompass(yw, wis);
 
     GFX::Engine.raster_func221(Common::Rect());
 
-    yw_RenderHUDTarget(yw, wis);
+    if ( !SDL_getenv("UA_TESTHUDALL") )
+        yw_RenderHUDTarget(yw, wis);
 
     GFX::Engine.raster_func221(v7);
 
-    yw_RenderHUDInfo(yw, wis, cur, -0.7, 0.3, yw->_userUnit, -1, 0x10);
+    if ( !SDL_getenv("UA_TESTHUDALL") )
+        yw_RenderHUDInfo(yw, wis, cur, -0.7, 0.3, yw->_userUnit, -1, 0x10);
+
+    // Tests: UA_TESTHUDALL=1 -> from 12 s, the info panel of every vehicle with a weapon, 5 per page, a page
+    // every 1.5 s, env:snaps/hudall_<page>.ppm of each, and it exits after the last (projectile over DMG/RLD)
+    if ( SDL_getenv("UA_TESTHUDALL") )
+    {
+        static int t0 = -1, shotPage = -1;
+        if ( t0 < 0 ) t0 = yw->_timeStamp;
+        std::vector<int> ids;
+        for (size_t i = 1; i < yw->_vhclProtos.size(); i++)
+            if ( yw->_vhclProtos[i].weapon != -1 && yw->_vhclProtos[i].weapon < (int)yw->_weaponProtos.size() && !yw->GetVehicleName(yw->_vhclProtos[i]).empty() )
+                ids.push_back(i);
+        int page = (yw->_timeStamp - t0 - 12000) / 1500;
+        int pages = ((int)ids.size() + 4) / 5;
+        if ( page >= 0 && page < pages )
+        {
+            for (int k = 0; k < 5 && page * 5 + k < (int)ids.size(); k++)
+                yw_RenderHUDInfo(yw, wis, cur, -0.8 + k * 0.4, 0.1, NULL, ids[page * 5 + k], 0);
+            if ( (yw->_timeStamp - t0 - 12000) % 1500 > 1000 && shotPage != page )
+            {
+                shotPage = page;
+                std::string list;
+                for (int k = 0; k < 5 && page * 5 + k < (int)ids.size(); k++)
+                    list += fmt::sprintf(" %d %s,", ids[page * 5 + k], yw->GetVehicleName(yw->_vhclProtos[ids[page * 5 + k]]).c_str());
+                ypa_log_out("TESTHUDALL page %d:%s\n", page, list.c_str());
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/hudall_%02d", page) );
+            }
+        }
+        else if ( page >= pages )
+            exit(0);
+    }
 
     if ( robo_map.IsOpen() )
         GFX::Engine.raster_func221(Common::Rect());
 }
 
+void yw_RenderNameOverUnit(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabact *bact, const std::string &name);
+
 void sb_0x4d7c08__sub0__sub4__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabact *bact)
 {
-    if ( yw->_GameShell )
+    if ( yw->_GameShell && yw->_isNetGame )
+        yw_RenderNameOverUnit(yw, cur, bact, yw->_GameShell->netPlayers[bact->_owner].Name);
+}
+
+void yw_RenderNameOverUnit(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabact *bact, const std::string &name)
+{
     {
-        if ( yw->_isNetGame )
         {
-            if ( !yw->_GameShell->netPlayers[bact->_owner].Name.empty() )
+            if ( !name.empty() )
             {
                 float v5 = bact->_position.x - yw->_viewerPosition.x;
                 float v6 = bact->_position.y - yw->_viewerPosition.y;
@@ -8908,7 +10864,7 @@ void sb_0x4d7c08__sub0__sub4__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *cur, 
 
                                     FontUA::set_txtColor(cur, yw->_iniColors[ bact->_owner ].r, yw->_iniColors[ bact->_owner ].g, yw->_iniColors[ bact->_owner ].b);
 
-                                    FontUA::FormateClippedText(yw->_guiTiles[15], cur,  yw->_GameShell->netPlayers[bact->_owner].Name, v28, 32);
+                                    FontUA::FormateClippedText(yw->_guiTiles[15], cur, name, v28, 32);
                                 }
                             }
                         }
@@ -8977,7 +10933,40 @@ void yw_RenderUnitLifeBar(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabac
                 {
                     if ( v42 + v43 < yw->_screenSize.x && v41 >= 0 )
                     {
-                        if ( yw->_guiTiles[50]->h + v41 < yw->_screenSize.y )
+                        if ( yw->_guiTiles[50]->h + v41 < yw->_screenSize.y && GFX::Engine.Remaster() )
+                        {
+                            // COOP (Remastered, mock-up 12): 8 squares, green the life left and red what is lost
+                            // (as the original, tile 2 / 6; 03-11: the colour by % confused him)
+                            float u = GFX::Engine.HudUnitPx();
+                            float sw = 6 * u, gap = 2 * u, tw = 8 * sw + 7 * gap;
+                            float x0 = v42 + v43 / 2.0f - tw / 2.0f, y0 = v41 + yw->_guiTiles[50]->h / 2.0f - sw / 2.0f;
+                            float frac = bact->_energy_max > 0 ? (float)bact->_energy / bact->_energy_max : 0.0f;
+                            if ( frac < 0 ) frac = 0;
+                            if ( frac > 1 ) frac = 1;
+                            const SDL_Color c = {40, 220, 90, 255}, lost = {225, 45, 40, 255};
+
+                            float m = 1 * u; // black outline (03-11: 3 was too thick)
+                            float bg[8] = {x0 - m, y0 - m, x0 + tw + m, y0 - m, x0 + tw + m, y0 + sw + m, x0 - m, y0 + sw + m};
+                            GFX::Engine.HudPolyFillPx(bg, 4, 0, 0, 0, 170);
+                            for (int i = 0; i < 8; i++)
+                            {
+                                float a = x0 + i * (sw + gap);
+                                float f = frac * 8 - i;
+                                f = f < 0 ? 0 : (f > 1 ? 1 : f);
+                                float edge[8] = {a, y0, a + sw, y0, a + sw, y0 + sw, a, y0 + sw};
+                                GFX::Engine.HudPolyFillPx(edge, 4, 70, 78, 90, 255);
+                                float in[8] = {a + u * 0.5f, y0 + u * 0.5f, a + sw - u * 0.5f, y0 + u * 0.5f, a + sw - u * 0.5f, y0 + sw - u * 0.5f, a + u * 0.5f, y0 + sw - u * 0.5f};
+                                GFX::Engine.HudPolyFillPx(in, 4, lost.r, lost.g, lost.b, 255);
+                                if ( f > 0 )
+                                {
+                                    float fill[8] = {a, y0, a + sw * f, y0, a + sw * f, y0 + sw, a, y0 + sw};
+                                    GFX::Engine.HudPolyFillPx(fill, 4, c.r, c.g, c.b, 255);
+                                    float hi[8] = {a, y0, a + sw * f, y0, a + sw * f, y0 + u, a, y0 + u};
+                                    GFX::Engine.HudPolyFillPx(hi, 4, (c.r + 255) / 2, (c.g + 255) / 2, (c.b + 255) / 2, 255);
+                                }
+                            }
+                        }
+                        else if ( yw->_guiTiles[50]->h + v41 < yw->_screenSize.y )
                         {
                             FontUA::select_tileset(cur, 50);
 
@@ -9005,6 +10994,107 @@ void yw_RenderUnitLifeBar(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabac
     }
 }
 
+
+// COOP (Remastered): where the cursor over each unit was drawn this frame (interface px, under the triangle):
+// the other player's name goes there instead of a second arrow (04-11)
+struct TCursorDrawn { NC_STACK_ypabact *bact; float x, y; };
+static std::vector<TCursorDrawn> s_cursorsDrawn;
+
+// COOP: over the unit the other player is in, at any distance and without the
+// enemy indicator option: a big arrow in our side's colour and the player's name
+void yw_RenderCoopPlayerMarks(NC_STACK_ypaworld *yw, CmdStream *cur)
+{
+    UAskeleton::Data *arrow = yw->_hud.sklts_intern[13];
+    if ( !arrow )
+        return;
+
+    yw_coopForOtherPlayerUnits(yw, [&](NC_STACK_ypabact *bact)
+    {
+        // COOP4: with more than 2, the player's colour (already light) and a darker edge; several players in one
+        // unit (the station): the arrow of the first one and every name, one under the other
+        const bool perPlayer = yw->CoopPlayerColors();
+        const std::vector<TCoopMapWho> who = yw_coopMapWho(yw, bact, false);
+        const SDL_Color pc = who[0].color;
+        // our side's colour, lighter so it shows on dark ground
+        const SDL_Color light = perPlayer ? pc : GFX::Engine.Color((pc.r + 255 * 2) / 3, (pc.g + 255 * 2) / 3, (pc.b + 255) / 2);
+
+        auto names = [&](int cx, int py)
+        {
+            TileMap *font = yw->_guiTiles[15];
+            const int boxW = 240;
+            const int px = cx - boxW / 2;
+            for (const TCoopMapWho &pl : who)
+            {
+                if ( pl.name.empty() )
+                    continue;
+                if ( px >= 0 && px + boxW < yw->_screenSize.x && py >= 0 && py + font->h < yw->_screenSize.y )
+                {
+                    const SDL_Color clr = perPlayer ? pl.color : light;
+                    FontUA::select_tileset(cur, 15);
+                    FontUA::set_center_xpos(cur, px - (yw->_screenSize.x / 2));
+                    FontUA::set_center_ypos(cur, py - (yw->_screenSize.y / 2));
+                    FontUA::set_txtColor(cur, clr.r, clr.g, clr.b);
+                    FontUA::FormateCenteredSkipableItem(font, cur, pl.name, boxW);
+                }
+                py += font->h;
+            }
+        };
+
+        // COOP (Remastered): its normal cursor is on screen (near): only the name under it, no second arrow
+        for (const TCursorDrawn &cd : s_cursorsDrawn)
+        {
+            if ( cd.bact != bact )
+                continue;
+            names((int)cd.x, (int)cd.y);
+            return;
+        }
+
+        // a point above the unit (y grows downwards), so the arrow is not inside it
+        vec3d top = bact->_position;
+        top.y -= std::max(bact->_radius, 40.0f) * 1.6;
+
+        vec3d d = top - yw->_viewerPosition;
+
+        mat3x3 corrected = yw->_viewerRotation;
+        GFX::Engine.matrixAspectCorrection(corrected, false);
+
+        float sx = corrected.m00 * d.x + corrected.m01 * d.y + corrected.m02 * d.z;
+        float sy = corrected.m10 * d.x + corrected.m11 * d.y + corrected.m12 * d.z;
+        float sz = corrected.m20 * d.x + corrected.m21 * d.y + corrected.m22 * d.z;
+
+        if ( sz > 30.0 && sx < sz && sx > -sz && sy < sz && sy > -sz )
+        {
+            SDL_Color base = perPlayer ? GFX::Engine.Color(pc.r * 3 / 5, pc.g * 3 / 5, pc.b * 3 / 5) : pc;
+            float x = sx / sz;
+            float y = sy / sz - 0.07;
+
+            if ( GFX::Engine.Remaster() )
+            {
+                // Remastered: a filled triangle as the cursors over the units (the arrow of lines looked hollow
+                // among them), in the player's colour
+                const float u = GFX::Engine.HudUnitPx();
+                const float cx = GFX::Engine.HudToPx(x, false), cy = GFX::Engine.HudToPx(y, true);
+                const float r = 15.0f * u;
+                float t[6] = {cx - r, cy - r * 0.75f, cx + r, cy - r * 0.75f, cx, cy + r * 0.9f};
+                for (int i = 0; i < 3; i++)
+                    GFX::Engine.HudLinePx(t[i * 2], t[i * 2 + 1], t[(i * 2 + 2) % 6], t[(i * 2 + 3) % 6], 0, 0, 0, 0, 0, 1.0, 190);
+                GFX::Engine.HudPolyFillPx(t, 3, light.r, light.g, light.b, 235);
+                GFX::Engine.HudLinePx(t[0], t[1], t[2], t[3], 1, (light.r + 255) / 2, (light.g + 255) / 2, (light.b + 255) / 2, 255, 1.0, 0);
+                names((int)cx, (int)(cy + r * 0.9f + 3 * u));
+                return;
+            }
+
+            // nested arrows, close together, so it looks filled (2/3 of the first try)
+            const float big = 0.0175;
+            for (float s = 0.003; s <= big; s += 0.0012)
+                yw_RenderVector2D(yw, arrow, x, y, 1.0, 0.0, 0.0, 1.0, s, s * 1.333, light, NULL, NULL, true);
+            yw_RenderVector2D(yw, arrow, x, y, 1.0, 0.0, 0.0, 1.0, big + 0.0015, (big + 0.0015) * 1.333, base, NULL, NULL, true);
+
+            // the names right under the arrow, centred (football game style)
+            names((yw->_screenSize.x / 2) * (x + 1.0), (yw->_screenSize.y / 2) * (y + 2.6 * big * 1.333 + 1.0) + 2);
+        }
+    });
+}
 
 void yw_RenderOverlayCursors(NC_STACK_ypaworld *yw, CmdStream *cur)
 {
@@ -9053,7 +11143,7 @@ void yw_RenderOverlayCursors(NC_STACK_ypaworld *yw, CmdStream *cur)
                                         yw_RenderCursorOverUnit(yw, bct);
                                 }
 
-                                if ( yw->_isNetGame )
+                                if ( yw->_isNetGame && !yw->_isCoop ) // COOP: see yw_RenderCoopPlayerMarks
                                 {
                                     if ( bct->_status_flg & BACT_STFLAG_ISVIEW )
                                     {
@@ -9073,6 +11163,8 @@ void yw_RenderOverlayCursors(NC_STACK_ypaworld *yw, CmdStream *cur)
         }
     }
 }
+
+static void yw_TestPick(NC_STACK_ypaworld *yw);
 
 void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
 {
@@ -9104,7 +11196,8 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
     }
     else if ( yw->_userUnit != yw->_userRobo && yw->_hud.field_0 )
     {
-        yw_RenderHUDRadare(yw);
+        if ( !SDL_getenv("UA_TESTHUDALL") )
+            yw_RenderHUDRadare(yw);
 
         if ( yw->_userUnit->_energy >= yw->_userUnit->_energy_max )
         {
@@ -9135,7 +11228,11 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
     if ( yw->_guiVisor.field_18 )
         yw_RenderUnitLifeBar(yw, &buf, yw->_guiVisor.field_18);
 
+    s_cursorsDrawn.clear();
     yw_RenderOverlayCursors(yw, &buf);
+    yw_TestPick(yw);
+
+    yw_RenderCoopPlayerMarks(yw, &buf);
 
     FontUA::set_end(&buf);
 
@@ -9192,6 +11289,92 @@ void sub_4E3D98(NC_STACK_ypaworld *yw, float x1, float y1, float x2, float y2, S
     *out2 = GFX::Engine.Color(v13, v15, v16);
 }
 
+// ---------------------------------------------------------------------------------------------
+// COOP (Remastered): HUD in the colours of the side you play (mock-ups: skin 11)
+SDL_Color yw_HudAccent(NC_STACK_ypaworld *yw)
+{
+    int owner = (yw->_userRobo) ? yw->_userRobo->_owner : 1;
+    switch ( owner )
+    {
+    case 4:  return SDL_Color{255, 205, 69, 255};  // Taerkasten
+    case 6:  return SDL_Color{255, 75, 69, 255};   // Ghorkov
+    case 3:  return SDL_Color{233, 244, 255, 255}; // Mykonier
+    default: return SDL_Color{69, 153, 255, 255};  // Resistance
+    }
+}
+
+static SDL_Color HudMix(SDL_Color a, SDL_Color b, float t)
+{
+    return SDL_Color{ (uint8_t)(a.r + (b.r - a.r) * t), (uint8_t)(a.g + (b.g - a.g) * t), (uint8_t)(a.b + (b.b - a.b) * t), 255 };
+}
+
+
+
+// Same figure and place as yw_RenderVector2D, drawn smooth with a dark outline (mock-up 12, style A)
+void yw_RenderVector2DHud(NC_STACK_ypaworld *yw, UAskeleton::Data *wire, float posX, float posY, float m00, float m01, float m10, float m11, float scaleX, float scaleY, int role, SDL_Color flat = SDL_Color{255, 255, 255, 255})
+{
+    if ( !wire )
+        return;
+
+    float CW, CH;
+    GFX::Engine.getAspectCorrection(CW, CH, false);
+
+    for (size_t i = 0; i < wire->POO.size(); i++)
+    {
+        float tmpx = wire->POO[i].x * 0.001;
+        float tmpz = -wire->POO[i].z * 0.001;
+        wire->tformedVertex[i].x = (tmpx * m00 + tmpz * m01) * scaleX * CW + posX;
+        wire->tformedVertex[i].y = (tmpx * m10 + tmpz * m11) * scaleY * CH + posY;
+    }
+
+    const SDL_Color white{255, 255, 255, 255};
+    SDL_Color acc = yw_HudAccent(yw);
+    float ring = yw->_hud.field_86 * 2.0 - 1.0; // the heartbeat that runs through the sight
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (size_t i = 0; i < wire->polygons.size(); i++)
+        {
+            UAskeleton::Polygon *poly = &wire->polygons[i];
+            if ( poly->num_vertices < 2 )
+                continue;
+
+            Common::FLine l;
+            l.x1 = wire->tformedVertex[ poly->v[0] ].x;
+            l.y1 = wire->tformedVertex[ poly->v[0] ].y;
+            l.x2 = wire->tformedVertex[ poly->v[1] ].x;
+            l.y2 = wire->tformedVertex[ poly->v[1] ].y;
+
+            SDL_Color c;
+            uint8_t a = 255, out = 150;
+            float t = fabs( ring - sqrt(POW2(l.x1 - posX) + POW2(l.y1 - posY)) );
+            if ( t > 1.0 )
+                t = 1.0;
+
+            switch ( role )
+            {
+            case HUDV_CABIN:
+                c = HudMix(acc, white, 0.45); a = 170; out = 75;
+                break;
+            case HUDV_MG:
+                c = HudMix(HudMix(acc, white, 0.25), white, t);
+                break;
+            case HUDV_WEAPON:
+                c = HudMix(white, HudMix(acc, white, 0.35), t);
+                break;
+            case HUDV_FLAT:
+                c = flat; a = flat.a;
+                break;
+            default:
+                c = SDL_Color{255, 66, 30, 255};
+                break;
+            }
+
+            GFX::Engine.HudLineAA(l, pass, c.r, c.g, c.b, a, 2.0, out);
+        }
+    }
+}
+
 void yw_RenderHUDTarget(NC_STACK_ypaworld *yw, sklt_wis *wis)
 {
     UAskeleton::Data *mg_wure = NULL;
@@ -9201,6 +11384,31 @@ void yw_RenderHUDTarget(NC_STACK_ypaworld *yw, sklt_wis *wis)
 
     float v86 = (yw->_timeStamp - wis->field_76 - 350) / 200.0;
 
+    // Tests: UA_TESTVISOR=1 free crosshair (machine gun + missile), =2 with a locked target (the first
+    // enemy unit), for the UA_TESTSHOT shots without having to aim
+    if ( const char *tv = SDL_getenv("UA_TESTVISOR") )
+    {
+        yw->_guiVisor.field_0 = 1;
+        yw->_guiVisor.field_4 = 4;
+        yw->_guiVisor.field_8 = 0.0;
+        yw->_guiVisor.field_C = 0.05;
+        yw->_guiVisor.field_10 = 0.0;
+        yw->_guiVisor.field_14 = 0.05;
+        yw->_guiVisor.field_18 = NULL;
+        if ( tv[0] == '2' )
+        {
+            for ( NC_STACK_ypabact *b : yw->_unitsList )
+                if ( b != yw->_userRobo && b->_owner != yw->_userRobo->_owner && b->_status != BACT_STATUS_DEAD )
+                {
+                    yw->_guiVisor.field_18 = b;
+                    yw->_guiVisor.field_10 = 0.25;
+                    yw->_guiVisor.field_14 = -0.1;
+                    break;
+                }
+        }
+        if ( v86 > 3.0 )
+            v86 = 3.0;
+    }
     if ( v86 > 0.0 )
     {
         World::TVhclProto *vhcl;
@@ -9254,7 +11462,10 @@ void yw_RenderHUDTarget(NC_STACK_ypaworld *yw, sklt_wis *wis)
         if ( hud_wure )
         {
             SDL_Color v14 = yw->GetColor(34);
-            yw_RenderVector2D(yw, hud_wure, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.99, 0.99, v14, NULL, NULL, true);
+            if ( GFX::Engine.Remaster() )
+                yw_RenderVector2DHud(yw, hud_wure, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.99, 0.99, HUDV_CABIN);
+            else
+                yw_RenderVector2D(yw, hud_wure, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.99, 0.99, v14, NULL, NULL, true);
         }
 
         if ( yw->_guiVisor.field_0 )
@@ -9285,7 +11496,28 @@ void yw_RenderHUDTarget(NC_STACK_ypaworld *yw, sklt_wis *wis)
                 v19->cl2_g = v15.g;
                 v19->cl2_b = v15.b;
 
-                yw_RenderVector2D(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9, 0.4, v16, func, NULL, true);
+                if ( GFX::Engine.Remaster() )
+                {
+                    // COOP: the machine gun's circle answers while firing: orange pulse = it is hitting an enemy,
+                    // green = one of ours is in the line of fire, grey = the bullets reach nothing (out of range). A new level restarts the clock: sinceX < 0 is ignored
+                    const int HIT_MS = 200, MISS_MS = 260;
+                    int sinceHit = yw->_timeStamp - yw->_coopGunHitAt;
+                    int sinceMiss = yw->_timeStamp - yw->_coopGunMissAt;
+                    int sinceAlly = yw->_timeStamp - yw->_coopGunAllyAt;
+                    if ( sinceHit >= 0 && sinceHit < HIT_MS )
+                    {
+                        float grow = 1.0f + 0.35f * (1.0f - (float)sinceHit / HIT_MS);
+                        yw_RenderVector2DHud(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9 * grow, 0.4 * grow, HUDV_FLAT, SDL_Color{255, 150, 40, 255});
+                    }
+                    else if ( sinceAlly >= 0 && sinceAlly < MISS_MS )
+                        yw_RenderVector2DHud(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9, 0.4, HUDV_FLAT, SDL_Color{90, 220, 110, 255});
+                    else if ( sinceMiss >= 0 && sinceMiss < MISS_MS )
+                        yw_RenderVector2DHud(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9, 0.4, HUDV_FLAT, SDL_Color{120, 120, 125, 255});
+                    else
+                        yw_RenderVector2DHud(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9, 0.4, HUDV_MG);
+                }
+                else
+                    yw_RenderVector2D(yw, mg_wure, yw->_guiVisor.field_8, yw->_guiVisor.field_C, 1.0, 0.0, 0.0, 1.0, a9, 0.4, v16, func, NULL, true);
             }
         }
 
@@ -9391,7 +11623,10 @@ void yw_RenderHUDTarget(NC_STACK_ypaworld *yw, sklt_wis *wis)
                     yw->_hud.cl2_g = v65;
                     yw->_hud.cl2_b = v64;
 
-                    yw_RenderVector2D(yw, v36, v77, v78, v83, -v35, v35, v83, v74, v80, a11, func, 0, true);
+                    if ( GFX::Engine.Remaster() )
+                        yw_RenderVector2DHud(yw, v36, v77, v78, v83, -v35, v35, v83, v74, v80, yw->_guiVisor.field_18 ? HUDV_LOCKED : HUDV_WEAPON);
+                    else
+                        yw_RenderVector2D(yw, v36, v77, v78, v83, -v35, v35, v83, v74, v80, a11, func, 0, true);
                 }
             }
         }
@@ -9421,7 +11656,44 @@ void yw_RenderCursorOverUnit(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact)
             float a3a = a3 / v30;
             float v34 = v33 / v30;
 
-            if ( v12 )
+            if ( GFX::Engine.Remaster() )
+            {
+                // COOP (Remastered, mock-up 12): filled triangle like the Squadron Manager's, in the
+                // side's colour with a dark outline and a light top edge; ours with a white one inside
+                bool mine = bact->IsParentMyRobo() && bact->_owner == yw->_userRobo->_owner;
+                SDL_Color c = v11;
+                if ( bact->_owner == 1 )
+                    c = SDL_Color{40, 140, 255, 255};
+                else if ( bact->_owner == 6 )
+                    c = SDL_Color{240, 60, 50, 255};
+                // COOP4: with more than 2 players, the unit another one is in, in that player's colour
+                // (18-11: on the host the copilot's unit has no ISVIEW, it is driven REMOTE: CoopTakenByOther)
+                if ( yw->CoopPlayerColors() && bact != yw->_userUnit
+                     && ((bact->_status_flg & BACT_STFLAG_ISVIEW) || yw->CoopTakenByOther(bact))
+                     && bact->_owner == yw->_userRobo->_owner )
+                {
+                    const int ps = yw->CoopPlayerIn(bact);
+                    if ( ps >= 0 )
+                        c = NC_STACK_ypaworld::CoopPlayerColor(ps);
+                }
+
+                float u = GFX::Engine.HudUnitPx();
+                float cx = GFX::Engine.HudToPx(a3a, false), cy = GFX::Engine.HudToPx(v34 - 0.08, true);
+                float r = (mine ? 15.0f : 9.5f) * u;
+                float t[6] = {cx - r, cy - r * 0.75f, cx + r, cy - r * 0.75f, cx, cy + r * 0.9f};
+                for (int i = 0; i < 3; i++)
+                    GFX::Engine.HudLinePx(t[i * 2], t[i * 2 + 1], t[(i * 2 + 2) % 6], t[(i * 2 + 3) % 6], 0, 0, 0, 0, 0, 1.0, 190);
+                GFX::Engine.HudPolyFillPx(t, 3, c.r, c.g, c.b, 235);
+                GFX::Engine.HudLinePx(t[0], t[1], t[2], t[3], 1, (c.r + 255) / 2, (c.g + 255) / 2, (c.b + 255) / 2, 255, 1.0, 0);
+                s_cursorsDrawn.push_back({bact, cx, cy + r * 0.9f + 3 * u});
+                if ( mine )
+                {
+                    float r2 = r * 0.42f;
+                    float t2[6] = {cx - r2, cy - r2 * 0.5f, cx + r2, cy - r2 * 0.5f, cx, cy + r2};
+                    GFX::Engine.HudPolyFillPx(t2, 3, 255, 255, 255, 235);
+                }
+            }
+            else if ( v12 )
             {
                 float a4 = v34 - 0.08;
 
@@ -9627,7 +11899,8 @@ int sub_47F360(const void *a1, const void *a2)
 
 void sb_0x4d7c08__sub0__sub2__sub1(NC_STACK_ypaworld *yw, CmdStream *cur, const std::array<World::TPlayerStatus, World::CVFractionsCount> &statuses, int a3)
 {
-    if ( yw->_isNetGame )
+    // COOP: one shared Resistance, a score per faction says nothing
+    if ( yw->_isNetGame && !yw->_isCoop )
     {
         aab v25[8];
 
@@ -9718,7 +11991,7 @@ void sb_0x4d7c08__sub0__sub2__sub1(NC_STACK_ypaworld *yw, CmdStream *cur, const 
 
 void sb_0x4d7c08__sub0__sub2__sub0(NC_STACK_ypaworld *yw, CmdStream *cur, int a3)
 {
-    if ( yw->_isNetGame )
+    if ( yw->NetRules() ) // COOP campaign: no unit limit to show
     {
         if ( yw->_countUnitsPerOwner[ yw->_userRobo->_owner ] <= yw->_levelUnitLimit )
             FontUA::set_txtColor(cur, yw->_iniColors[63].r, yw->_iniColors[63].g, yw->_iniColors[63].b);
@@ -9759,7 +12032,7 @@ void sb_0x4d7c08__sub0__sub2(NC_STACK_ypaworld *yw)
 
     FontUA::select_tileset(&buf, 15);
     FontUA::set_xpos(&buf, v25);
-    FontUA::set_ypos(&buf, up_panel.field_1CC + (yw->_fontH / 2));
+    FontUA::set_ypos(&buf, up_panel.h + (yw->_fontH / 2));
 
     sb_0x4d7c08__sub0__sub2__sub0(yw, &buf, v2);
     sb_0x4d7c08__sub0__sub2__sub1(yw, &buf, yw->_gameplayStats, v2);
@@ -10024,7 +12297,7 @@ int NC_STACK_ypaworld::sb_0x4d3d44(TClickBoxInf *winp)
     if ( !yw_MouseFindCreationPoint(winp) )
         return 1;
 
-    if ( _isNetGame && !_levelUnitLimitType && _levelUnitLimit <= _countUnitsPerOwner[_userRobo->_owner] )
+    if ( NetRules() && !_levelUnitLimitType && _levelUnitLimit <= _countUnitsPerOwner[_userRobo->_owner] )
         return 3;
 
     return 0;
@@ -10061,7 +12334,7 @@ int NC_STACK_ypaworld::UserActBuildCheck()
          _cellOnMouse->PurposeType == cellArea::PT_GATECLOSED || 
          _cellOnMouse->PurposeType == cellArea::PT_GATEOPENED || 
          _cellOnMouse->PurposeType == cellArea::PT_STOUDSON || 
-         (_cellOnMouse->PurposeType == cellArea::PT_TECHDEACTIVE && _isNetGame) )
+         (_cellOnMouse->PurposeType == cellArea::PT_TECHDEACTIVE && NetRules()) )
         return 1; // NO with no tip
 
     return 0; // Can build
@@ -10072,6 +12345,31 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub3()
 {
     if ( !(_guiActFlags & 0x10) )
         return 6;
+
+    if ( CoopFlyOn() )
+    {
+        // it flies: free and anywhere, as a move order of the units (25-11). Not seen: nothing of what there is
+        // there (an enemy station...) can be known from here. CoopFlyTop keeps it over whatever there is and
+        // CoopFlyTo inside the map
+        _updateMessage.energy = 0;
+
+        if ( (_cellMouseIsectPos.XZ() - _userRobo->_position.XZ()).length() < 100.0 )
+            return 4;
+
+        if ( _cellOnMouse->IsCanSee(_userRobo->_owner) )
+        {
+            if ( _cellOnMouse->PurposeType == cellArea::PT_CONSTRUCTING )
+                return 6;
+
+            for ( NC_STACK_ypabact* &unit : _cellOnMouse->unitsList )
+            {
+                if ( unit->_bact_type == BACT_TYPES_ROBO && unit->_status != BACT_STATUS_DEAD && unit->_owner != _userRobo->_owner )
+                    return 5;
+            }
+        }
+
+        return 0;
+    }
 
     if ( !_cellOnMouse->IsCanSee(_userRobo->_owner) )
         return 3;
@@ -10371,6 +12669,52 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub1__sub3__sub0(TClickBoxInf *w
     _mouseVector.z = v18 / v14;
 }
 
+// COOP tests: UA_TESTPICK=1: every 5 s, the mouse ray towards each unit from 500 on, as yw_3D_MouseSelect does it, with
+// the limit of the original and with the present one: how many are hit
+static void yw_TestPick(NC_STACK_ypaworld *yw)
+{
+    static const bool on = SDL_getenv("UA_TESTPICK") != NULL;
+    static uint32_t last = 0;
+    if ( !on || SDL_GetTicks() - last < 5000 )
+        return;
+    last = SDL_GetTicks();
+    int hits[2] = {0, 0}, farHits = 0;
+    float farthest = 0.0;
+    for ( const cellArea &cell : yw->_cells )
+    {
+        for ( NC_STACK_ypabact *u : cell.unitsList )
+        {
+            const vec3d d = u->_position - yw->_viewerPosition;
+            const float len = d.length();
+            if ( u == yw->_viewerBact || len < 500.0 || u->_bact_type == BACT_TYPES_MISSLE )
+                continue;
+            for (int k = 0; k < 2; k++)
+            {
+                yw_arg150 a;
+                a.field_24 = NULL;
+                a.pos = yw->_viewerPosition;
+                a.field_18 = d / len * (k ? yw->ViewPickLimit() : (float)yw->_normalVizLimit);
+                a.unit = yw->_viewerBact;
+                ypaworld_arg136 g;
+                g.stPos = a.pos;
+                g.vect = a.field_18;
+                g.flags = 0;
+                yw->ypaworld_func149(&g);
+                yw->ypaworld_func150(&a);
+                const bool hit = a.field_24 == u && (!g.isect || (g.isectPos - yw->_viewerPosition).length() > a.field_28);
+                hits[k] += hit;
+                if ( k && hit )
+                {
+                    farHits += len > yw->_normalVizLimit;
+                    farthest = std::max(farthest, len);
+                }
+            }
+        }
+    }
+    ypa_log_out("PICK limit %.0f (original %d): units hit %d, with the original limit %d; beyond it %d, farthest %.0f\n",
+                yw->ViewPickLimit(), (int)yw->_normalVizLimit, hits[1], hits[0], farHits, farthest);
+}
+
 void NC_STACK_ypaworld::yw_3D_MouseSelect(TClickBoxInf *winp)
 {
     ypaworld_func64__sub21__sub1__sub3__sub0(winp);
@@ -10378,7 +12722,7 @@ void NC_STACK_ypaworld::yw_3D_MouseSelect(TClickBoxInf *winp)
     yw_arg150 arg150;
     arg150.field_24 = NULL;
     arg150.pos = _viewerPosition;
-    arg150.field_18 = _mouseVector * _normalVizLimit;
+    arg150.field_18 = _mouseVector * ViewPickLimit(); // COOP: as far as it is seen (was _normalVizLimit)
     arg150.unit = _viewerBact;
 
     ypaworld_arg136 arg149;
@@ -10390,7 +12734,7 @@ void NC_STACK_ypaworld::yw_3D_MouseSelect(TClickBoxInf *winp)
 
     ypaworld_func150(&arg150);
 
-    float v27, v28;
+    float v27 = 0, v28 = 0;  // COOP: initialized (read uninitialized on some paths: garbage at -O0 too)
 
     if ( arg149.isect )
     {
@@ -10576,6 +12920,12 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
 
         _activeCmdrRemapIndex = -1;
         _activeCmdrID = 0;
+
+        if ( _coopCopilot )
+        {
+            _coopSquadsPending++;
+            _coopSquadsUntil = SDL_GetTicks() + 5000; // (2 s were too few with a lost packet: the list closed before it came)
+        }
         break;
 
     case World::DOACTION_ADD_UNIT2:
@@ -10620,6 +12970,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
         break;
 
     case World::DOACTION_19:
+        if ( _coopCopilot ) // COOP: the copilot cannot drive units yet
+        {
+            if ( _GameShell )
+                SFXEngine::SFXe.startSound(&_GameShell->samples1_info, World::SOUND_ID_ERROR);
+            break;
+        }
+
         _viewerBact->setBACT_viewer(false);
         _viewerBact->setBACT_inputting(false);
         _bactOnMouse->setBACT_viewer(true);
@@ -10631,12 +12988,638 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
 }
 
 
+void yw_testTakeGems(NC_STACK_ypaworld *yw); // tests (yw_game.cpp)
+
 void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
 {
     if ( _userRobo && (arg->ClickInf.flag & TClickBoxInf::FLAG_OK) && _viewerBact )
     {
         yw_MouseSelect(arg);
         ypaworld_func64__sub21__sub7();
+
+        // UA_TESTCOPCREATE=1 (copilot, 2 = without the waiting): clicks of the create list without the
+        // mouse: a new squad, 3 more units as soon as one is selected, and again every 3 s
+        if ( _coopCopilot && SDL_getenv("UA_TESTCOPCREATE") && _userRobo && bzda.field_8E8 > 0 )
+        {
+            static uint32_t next = SDL_GetTicks() + 20000;
+            static int added = 3;
+            uint32_t now = SDL_GetTicks();
+            int act = World::DOACTION_0;
+            if ( added >= 3 )
+            {
+                if ( (int32_t)(now - next) >= 0 )
+                {
+                    act = World::DOACTION_ADD_UNIT1;
+                    added = 0;
+                    next = now + 3000;
+                }
+            }
+            else if ( bzda.field_1D0 == 4 && _activeCmdrRemapIndex >= 0 )
+            {
+                act = World::DOACTION_ADD_UNIT2;
+                added++;
+            }
+            if ( act != World::DOACTION_0 )
+            {
+                if ( bzda.field_8EC == -1 )
+                    bzda.field_8EC = 0;
+                ypaworld_func64__sub21__sub5(act);
+                _updateMessage.target_point = _userRobo->_position + vec3d(200.0, 0.0, 200.0);
+            }
+        }
+
+        // UA_TESTFLY=<x>,<y>;<x>,<y>... : this machine orders the Host Station (as a click does) to those sectors, the
+        // next one 4 s after it stops at the last one. Either machine logs where its station is, twice a second.
+        // UA_TESTFLY=sweep: the four corners and the centre, the station never dies, a STAT line for each flight
+        // (how close to the ground, how long almost stopped, energy lost) and the game closes at the end
+        if ( const char *fly = SDL_getenv("UA_TESTFLY") )
+        {
+            static const bool sweep = !strcmp(fly, "sweep");
+            static std::string list = sweep ? std::string() : fly; // (the buffer of SDL_getenv is used again)
+            static size_t pos = 0;
+            static uint32_t next = _timeStamp + 8000, nextLog = 0;
+            static int flights = 0, startMs = 0, slowMs = 0, lastMs = 0, lost = 0, lastEnergy = 0;
+            static float minClear = 0.0, startDist = 0.0, maxStep = 0.0;
+            static vec3d lastPos;
+            static bool was = false;
+            const uint32_t now = _timeStamp;
+            NC_STACK_yparobo *r = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
+            if ( sweep && list.empty() )
+            {
+                const int X = _mapSize.x - 2, Y = _mapSize.y - 2;
+                list = fmt::sprintf("1,1;%d,%d;1,%d;%d,1;%d,%d", X, Y, Y, X, _mapSize.x / 2, _mapSize.y / 2);
+            }
+            // which sectors the order would be allowed on, as if the mouse were on their centre
+            static bool checked = false;
+            if ( r && !checked && SDL_getenv("UA_TESTFLYCHECK") )
+            {
+                checked = true;
+                const int flags = _guiActFlags, en = _updateMessage.energy;
+                cellArea *onMouse = _cellOnMouse;
+                const vec3d isect = _cellMouseIsectPos;
+                int res[2][8] = {};
+                for ( cellArea &c : _cells )
+                {
+                    if ( !IsGamePlaySector(c.CellId) )
+                        continue;
+                    _guiActFlags |= 0x10;
+                    _cellOnMouse = &c;
+                    _cellMouseIsectPos = vec3d(c.CenterPos.x, c.height, c.CenterPos.z);
+                    res[c.IsCanSee(r->_owner) ? 1 : 0][ypaworld_func64__sub21__sub3() & 7]++;
+                }
+                for ( int s = 0; s < 2; s++ )
+                    ypa_log_out("TESTFLYCHECK: flies %d, %s: ok %d, 1 energy %d, 2 jagged %d, 3 unknown %d, 4 near %d, 5 station %d, 6 no %d\n", (int)CoopFlyOn(), s ? "seen" : "not seen",
+                                res[s][0], res[s][1], res[s][2], res[s][3], res[s][4], res[s][5], res[s][6]);
+                _guiActFlags = flags;
+                _updateMessage.energy = en;
+                _cellOnMouse = onMouse;
+                _cellMouseIsectPos = isect;
+            }
+            if ( r && now >= nextLog )
+            {
+                nextLog = now + 500;
+                ypa_log_out("TESTFLY: %d %.0f %.0f %.0f flying %d spd %.0f cell %d,%d owner %d energy %d %d %d cam %.0f %.0f %.0f\n", _timeStamp, r->_position.x, r->_position.y, r->_position.z,
+                            r->_coopFlying, r->_fly_dir_length * 6.0, r->_cellId.x, r->_cellId.y, r->_pSector ? r->_pSector->owner : -1, r->_energy, r->getROBO_battVehicle(), r->getROBO_battBeam(),
+                            _viewerBact->_position.x, _viewerBact->_position.y, _viewerBact->_position.z);
+                std::string dirs;
+                for ( World::TRoboGun &rg : r->GetGuns() )
+                    if ( NC_STACK_ypagun *g = dynamic_cast<NC_STACK_ypagun *>(rg.gun_obj) )
+                        dirs += fmt::sprintf(" %d/%d%s", (int)(atan2(g->_gunBasis.x, g->_gunBasis.z) * 57.29578), (int)(atan2(g->_rotation.m20, g->_rotation.m22) * 57.29578), g == _userUnit ? "*" : "");
+                ypa_log_out("TESTYAW: %d yaw %.1f view %.1f userview %.1f len %.4f guns%s\n", _timeStamp, atan2(r->_rotation.m20, r->_rotation.m22) * 57.29578,
+                            atan2(r->_viewer_rotation.m20, r->_viewer_rotation.m22) * 57.29578, atan2(_viewerBact->_viewer_rotation.m20, _viewerBact->_viewer_rotation.m22) * 57.29578, r->_rotation.AxisZ().length(), dirs.c_str());
+            }
+            if ( r && sweep )
+            {
+                if ( lastEnergy > r->_energy )
+                    lost += lastEnergy - r->_energy;
+                r->_energy = r->_energy_max;
+                lastEnergy = r->_energy;
+            }
+            if ( r && r->_coopFlying )
+            {
+                ypaworld_arg136 ray;
+                ray.stPos = vec3d(r->_position.x, -25000.0, r->_position.z);
+                ray.vect = vec3d(0.0, 50000.0, 0.0);
+                ray.flags = 0;
+                ypaworld_func136(&ray);
+                const float clear = ray.isect ? ray.isectPos.y - r->_position.y : 9999.0;
+                if ( !was )
+                {
+                    startMs = lastMs = now;
+                    startDist = (r->_coopFlyTarget.XZ() - r->_position.XZ()).length();
+                    slowMs = lost = 0;
+                    minClear = 9999.0;
+                    maxStep = 0.0;
+                }
+                else
+                {
+                    if ( (int)now - startMs > 6000 && r->_fly_dir_length * 6.0 < 40.0 && (r->_coopFlyTarget.XZ() - r->_position.XZ()).length() > 60.0 )
+                        slowMs += now - lastMs;
+                    maxStep = std::max(maxStep, (float)(r->_position - lastPos).length());
+                    if ( (int)now - startMs > 10000 ) // (the level may start it inside a hill)
+                        minClear = std::min(minClear, clear);
+                }
+                static uint32_t lowNext = 0;
+                if ( clear < 120.0 && (int)now - startMs > 10000 && now >= lowNext )
+                {
+                    lowNext = now + 200;
+                    ypa_log_out("TESTFLY: LOW %.0f at %.0f %.0f %.0f ground %.0f, base %.0f want %.0f vy %.0f, spd %.0f limit %.0f, cell %d,%d purpose %d sector height %.0f\n", clear, r->_position.x, r->_position.y, r->_position.z,
+                                ray.isectPos.y, r->_roboYPos, r->_coopFlyWantY, r->_coopFlyVelY, r->_fly_dir_length * 6.0, r->_coopFlyMaxSpd, r->_cellId.x, r->_cellId.y, (int)r->_pSector->PurposeType, r->_pSector->height);
+                }
+                lastMs = now;
+                lastPos = r->_position;
+            }
+            else if ( r && was )
+            {
+                flights++;
+                ypa_log_out("TESTFLY: STAT level %d flight %d dist %.0f ms %d minclear %.0f slow %d lost %d%% maxstep %.0f height %.0f off %.0f\n", _levelInfo.LevelID, flights, startDist, (int)now - startMs, minClear, slowMs,
+                            r->_energy_max ? (int)(100LL * lost / r->_energy_max) : 0, maxStep, r->_height, (r->_coopFlyTarget.XZ() - r->_position.XZ()).length());
+            }
+            was = r && r->_coopFlying;
+            if ( sweep && pos >= list.size() && !was && now >= next )
+            {
+                ypa_log_out("TESTFLY: END level %d\n", _levelInfo.LevelID);
+                std::_Exit(0);
+            }
+            // an order <x>,<y>@<ms> goes <ms> after the one before it, even in flight (26-11: going back while it flies)
+            static uint32_t lastOrder = 0;
+            int atMs = -1;
+            {
+                const size_t end = std::min(list.find(';', pos), list.size());
+                const size_t at = list.find('@', pos);
+                if ( pos < list.size() && at < end )
+                    atMs = atoi(list.c_str() + at + 1);
+            }
+            if ( r && r->_coopFlying && atMs < 0 )
+                next = std::max(next, now + 4000);
+            else if ( r && pos < list.size() && (atMs >= 0 ? now >= lastOrder + atMs : now >= next) )
+            {
+                int sx = 0, sy = 0;
+                lastOrder = now;
+                if ( sscanf(list.c_str() + pos, "%d,%d", &sx, &sy) == 2 && IsSector({sx, sy}) )
+                {
+                    cellArea *cell = &_cells(sx, sy);
+                    _updateMessage.user_action = World::DOACTION_10;
+                    _updateMessage.target_Sect = cell;
+                    _updateMessage.target_point = vec3d(cell->CenterPos.x, cell->height, cell->CenterPos.z);
+                    _updateMessage.target_Bact = NULL;
+                    _updateMessage.energy = 0;
+                    ypa_log_out("TESTFLY: order to %d,%d\n", sx, sy);
+                }
+                pos = list.find(';', pos);
+                pos = (pos == std::string::npos) ? list.size() : pos + 1;
+                next = now + 4000;
+            }
+        }
+
+        // UA_TESTSTGUN=<n>: from 20 s this machine is in the n-th gun of its station (0..) and fires it every 700 ms;
+        // the log says how far the gun is from its place in the station
+        if ( const char *sg = SDL_getenv("UA_TESTSTGUN") )
+        {
+            static const int which = atoi(sg);
+            static NC_STACK_ypabact *mine = NULL;
+            static uint32_t sgNext = 0;
+            static const uint32_t sgT0 = _timeStamp;
+            static int shots = 0;
+            static float offMax = 0.0;
+            NC_STACK_yparobo *r = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
+            if ( r && !mine && _timeStamp - sgT0 > 20000 )
+            {
+                int k = 0;
+                for ( NC_STACK_ypabact *g : _userRobo->GetKidList() )
+                {
+                    NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>(g);
+                    if ( gun && gun->IsRoboGun() && g->CoopAlive() && k++ == which && !CoopTakenByOther(g) && _userUnit )
+                    {
+                        _userUnit->setBACT_viewer(false);
+                        _userUnit->setBACT_inputting(false);
+                        g->setBACT_viewer(true);
+                        g->setBACT_inputting(true);
+                        mine = g;
+                        ypa_log_out("TESTSTGUN: into %x, weapon %d\n", g->_gid, g->_weapon);
+                        break;
+                    }
+                }
+            }
+            if ( r && mine && _userUnit == mine && mine->CoopAlive() )
+            {
+                float best = 100000.0;
+                for ( World::TRoboGun &rg : r->GetGuns() )
+                {
+                    const vec3d at = r->_position + r->_rotation.Transpose().Transform(rg.pos);
+                    best = std::min(best, (float)(at - mine->_position).length());
+                }
+                offMax = std::max(offMax, best);
+                if ( _timeStamp >= sgNext )
+                {
+                    sgNext = _timeStamp + 700;
+                    bact_arg79 a79;
+                    a79.direction = mine->_rotation.AxisZ();
+                    a79.tgType = BACT_TGT_TYPE_DRCT;
+                    a79.tgt_pos = a79.direction;
+                    a79.weapon = mine->_weapon;
+                    a79.g_time = mine->_clock;
+                    a79.start_point = mine->_fire_pos;
+                    a79.flags = 1 | 2;
+                    const size_t ok = mine->LaunchMissile(&a79);
+                    shots += ok ? 1 : 0;
+                    ypa_log_out("TESTSTGUN: shot %d, off its place %.0f (max %.0f), flying %d, coopDrive %d, cam off %.0f\n", shots, best, offMax, r->_coopFlying, (int)mine->_coopDrive,
+                                (_viewerBact->_position - mine->_position).length());
+                }
+            }
+            else if ( mine && _userUnit != mine && _timeStamp >= sgNext )
+            {
+                sgNext = _timeStamp + 5000;
+                ypa_log_out("TESTSTGUN: not in the gun any more (in %x, gun alive %d)\n", _userUnit ? _userUnit->_gid : 0, mine->CoopAlive());
+            }
+        }
+
+        // UA_TESTWINREAL=<ms> (host, instead of UA_TESTWIN): the level is won by the real way. At <ms> every enemy
+        // station dies; 4 s later the gate that opens a closed level (as UA_TESTCAMPAIGN wants) gets its sector and
+        // its key sectors (CellSetNewOwner, every second until it opens), up to 3 of our squads are put on the gate
+        // sector with a move order there, and once it is open the station teleports onto it as a click does: it
+        // beams out with the units that are on the gate (buddies). 90 s without the end: logged as FAILED and won
+        // as UA_TESTWIN does
+        static const int winRealMs = SDL_getenv("UA_TESTWINREAL") ? atoi(SDL_getenv("UA_TESTWINREAL")) : 0;
+        if ( winRealMs && !_coopCopilot && _levelInfo.State == TLevelInfo::STATE_PLAYING && !_levelInfo.Gates.empty() )
+        {
+            static uint32_t frames = 0, t0 = 0, tPhase = 0, tOwn = 0;
+            static int phase = 0, gate = 0;
+            static std::vector<NC_STACK_ypabact *> moved;
+            if ( _framesElapsed < frames || !t0 )
+            {
+                phase = 0;
+                gate = 0;
+                t0 = _timeStamp ? _timeStamp : 1;
+                moved.clear();
+            }
+            frames = _framesElapsed;
+            const int t = _timeStamp - t0;
+            const TMapGate *g = (gate < (int)_levelInfo.Gates.size()) ? &_levelInfo.Gates[gate] : NULL;
+            auto gatePos = [&](const TMapGate &gg, float dx, float dz)
+            {
+                return vec3d((gg.CellId.x + 0.5f) * World::CVSectorLength + dx, gg.PCell->height, -(gg.CellId.y + 0.5f) * World::CVSectorLength + dz);
+            };
+            auto putOn = [&](NC_STACK_ypabact *u, vec3d p)
+            {
+                const bool air = u->_bact_type == BACT_TYPES_FLYER || u->_bact_type == BACT_TYPES_UFO;
+                bact_arg80 a;
+                a.pos = p;
+                a.pos.y = p.y - (air ? 400.0f : 100.0f);
+                a.field_C = 0;
+                u->SetPosition(&a);
+            };
+
+            if ( phase == 0 && t > winRealMs )
+            {
+                int killed = 0;
+                for ( NC_STACK_ypabact *bct : _unitsList )
+                {
+                    if ( bct->_bact_type == BACT_TYPES_ROBO && bct->_owner != _userRobo->_owner && bct->_status != BACT_STATUS_DEAD
+                         && !(bct->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) )
+                    {
+                        bact_arg84 kill;
+                        kill.energy = -100000000;
+                        kill.unit = _userRobo;
+                        bct->ModifyEnergy(&kill);
+                        killed++;
+                    }
+                }
+                bool found = false;
+                std::string gl;
+                for ( size_t gi = 0; gi < _levelInfo.Gates.size(); gi++ )
+                {
+                    gl += fmt::sprintf(" [%d:", (int)gi);
+                    for ( int lvl : _levelInfo.Gates[gi].PassToLevels )
+                    {
+                        gl += fmt::sprintf(" %d", lvl);
+                        if ( !found && lvl > 0 && lvl < (int)_globalMapRegions.MapRegions.size() && _globalMapRegions.MapRegions[lvl].Status == TMapRegionInfo::STATUS_DISABLED )
+                        {
+                            found = true;
+                            gate = gi;
+                        }
+                    }
+                    gl += fmt::sprintf(", %d keys]", (int)_levelInfo.Gates[gi].KeySectors.size());
+                }
+                yw_testTakeGems(this); // UA_TESTGEMS: by the real activation (yw_ActivateWunderstein)
+                ypa_log_out("TESTWINREAL: level %d, %d enemy stations killed at %d ms; gates:%s -> gate %d\n", _levelInfo.LevelID, killed, t, gl.c_str(), gate);
+                phase = 1;
+                tPhase = t;
+                tOwn = 0;
+            }
+            else if ( phase == 1 && g && t > (int)tPhase + 4000 )
+            {
+                std::vector<NC_STACK_ypabact *> squads;
+                for ( NC_STACK_ypabact *c : _userRobo->GetKidList() )
+                    if ( c->_bact_type != BACT_TYPES_GUN && c->_status != BACT_STATUS_DEAD && !(c->_status_flg & BACT_STFLAG_DEATH1) )
+                        squads.push_back(c);
+                if ( moved.size() < 3 && moved.size() < squads.size() ) // one squad per frame (one order per frame)
+                {
+                    NC_STACK_ypabact *c = squads[moved.size()];
+                    const float off = ((int)moved.size() - 1) * 350.0f;
+                    putOn(c, gatePos(*g, off, 300.0f));
+                    int n = 1;
+                    for ( NC_STACK_ypabact *u : c->GetKidList() )
+                    {
+                        putOn(u, gatePos(*g, off + (n % 3 - 1) * 110.0f, 300.0f - (n / 3) * 110.0f));
+                        n++;
+                    }
+                    ypa_log_out("TESTWINREAL: squad %x (%d units, type %d) put on the gate %d,%d\n", c->_gid, n, c->_vehicleID, g->CellId.x, g->CellId.y);
+                    moved.push_back(c);
+                    _updateMessage.user_action = World::DOACTION_2;
+                    _updateMessage.selectBact = c;
+                    _updateMessage.target_Sect = g->PCell;
+                    _updateMessage.target_point = gatePos(*g, off, 300.0f);
+                    _updateMessage.target_Bact = NULL;
+                }
+                else if ( g->PCell->PurposeType == cellArea::PT_GATEOPENED )
+                {
+                    int units = 0, energ = 0;
+                    for ( NC_STACK_ypabact *u : g->PCell->unitsList )
+                        if ( u->_owner == _userRobo->_owner && u->_status != BACT_STATUS_DEAD && u->_bact_type != BACT_TYPES_ROBO
+                             && u->_bact_type != BACT_TYPES_MISSLE && u->_bact_type != BACT_TYPES_GUN )
+                        {
+                            units++;
+                            energ += (u->_energy_max + 99) / 100;
+                        }
+                    ypa_log_out("TESTWINREAL: gate %d open at %d ms; on it %d units (beam energy %d of %d: %s); the station teleports\n",
+                                gate, t, units, energ, _beamEnergyCapacity, energ <= _beamEnergyCapacity ? "all should travel" : "not all fit");
+                    if ( !SDL_getenv("UA_TESTFLY") ) // (with UA_TESTFLY the gate only opens)
+                        _updateMessage.user_action = World::DOACTION_10;
+                    _updateMessage.target_Sect = g->PCell;
+                    _updateMessage.target_point = gatePos(*g, 0, 0);
+                    _updateMessage.target_Bact = NULL;
+                    phase = 2;
+                    tPhase = t;
+                }
+                if ( phase == 1 && (!tOwn || t > (int)tOwn + 1000) )
+                {
+                    tOwn = t;
+                    if ( g->PCell->owner != _userRobo->_owner )
+                        CellSetNewOwner(g->PCell, NULL, _userRobo->_owner);
+                    for ( const TMapKeySector &ks : g->KeySectors )
+                        if ( ks.PCell && ks.PCell->owner != _userRobo->_owner )
+                            CellSetNewOwner(ks.PCell, NULL, _userRobo->_owner);
+                }
+            }
+            else if ( phase == 2 && g && t > (int)tPhase + 12000 && _userRobo->_pSector != g->PCell )
+            {
+                ypa_log_out("TESTWINREAL: the station is still not on the gate, teleport again\n");
+                if ( !SDL_getenv("UA_TESTFLY") ) // (with UA_TESTFLY the gate only opens)
+                    _updateMessage.user_action = World::DOACTION_10;
+                _updateMessage.target_Sect = g->PCell;
+                _updateMessage.target_point = gatePos(*g, 0, 0);
+                _updateMessage.target_Bact = NULL;
+                tPhase = t;
+            }
+            if ( phase >= 1 && phase < 9 && t > winRealMs + 90000 )
+            {
+                ypa_log_out("TESTWINREAL: FAILED, level %d not over 90 s later (phase %d, gate %d %s); won as UA_TESTWIN\n", _levelInfo.LevelID, phase, gate,
+                            g && g->PCell->PurposeType == cellArea::PT_GATEOPENED ? "open" : "closed");
+                phase = 9;
+                if ( !CoopRequestEnd(TLevelInfo::STATE_COMPLETED, gate) )
+                {
+                    _levelInfo.GateCompleteID = gate;
+                    _levelInfo.State = TLevelInfo::STATE_COMPLETED;
+                }
+            }
+        }
+
+        // UA_TESTCHAOS=<ms> (both players at once): every <ms> an order by the same way as the clicks: new squad with
+        // two more units, add to any squad, move a squad, move the station, waypoints, a unit to another squad or to
+        // a squad of its own. The station never runs out of energy
+        static const int chaosMs = SDL_getenv("UA_TESTCHAOS") ? atoi(SDL_getenv("UA_TESTCHAOS")) : 0;
+        if ( chaosMs && _userRobo && bzda.field_8E8 > 0 )
+        {
+            static uint32_t chaosNext = SDL_GetTicks() + 12000;
+            static uint32_t chaosRnd = SDL_GetTicks() * 2654435761u + (_coopCopilot ? 77 : 13);
+            static int chaosAdds = 0;
+            static uint32_t chaosAddsUntil = 0;
+            auto rnd = [&](uint32_t n) { chaosRnd = chaosRnd * 1664525u + 1013904223u; return (chaosRnd >> 8) % n; };
+            const uint32_t now = SDL_GetTicks();
+
+            if ( !_coopCopilot )
+            {
+                _userRobo->_energy = _userRobo->_energy_max;
+                if ( NC_STACK_yparobo *r = dynamic_cast<NC_STACK_yparobo *>(_userRobo) )
+                    r->setROBO_battVehicle(_userRobo->_energy_max); // the battery new units come from (08-11)
+            }
+
+            std::vector<NC_STACK_ypabact *> squads;
+            for ( NC_STACK_ypabact *c : _userRobo->GetKidList() )
+                if ( c->_bact_type != BACT_TYPES_GUN && c->_status != BACT_STATUS_DEAD )
+                    squads.push_back(c);
+
+            cellArea *cell = NULL;
+            vec3d cellPos;
+            {
+                const int cx = 1 + rnd(std::max(1, _mapSize.x - 2)), cy = 1 + rnd(std::max(1, _mapSize.y - 2));
+                cell = &_cells(cx, cy);
+                cellPos = vec3d((cx + 0.5f) * World::CVSectorLength, cell->height, -(cy + 0.5f) * World::CVSectorLength);
+            }
+
+            if ( chaosAdds > 0 )
+            {
+                // the units that follow a new squad go into that squad, as soon as it is chosen
+                if ( bzda.field_1D0 == 4 && _activeCmdrRemapIndex >= 0 )
+                {
+                    NC_STACK_ypabact *into = _cmdrsRemap[_activeCmdrRemapIndex];
+                    ypa_log_out("TESTCHAOS: add after new into %x\n", into->_gid);
+                    if ( bzda.field_8EC == -1 )
+                        bzda.field_8EC = 0;
+                    ypaworld_func64__sub21__sub5(World::DOACTION_ADD_UNIT2);
+                    _updateMessage.target_point = _userRobo->_position + vec3d(200.0, 0.0, 200.0);
+                    chaosAdds--;
+                }
+                else if ( (int32_t)(now - chaosAddsUntil) >= 0 )
+                {
+                    ypa_log_out("TESTCHAOS: squad not chosen in time (1D0 %x 1CC %x cmdr %x idx %d list %d user %x view %x)\n", bzda.field_1D0, bzda.field_1CC, _activeCmdrID, _activeCmdrRemapIndex, (int)_cmdrsRemap.size(), _userUnit ? _userUnit->_gid : 0, _viewerBact ? _viewerBact->_gid : 0);
+                    chaosAdds = 0;
+                }
+            }
+            else if ( (int32_t)(now - chaosNext) >= 0 )
+            {
+                chaosNext = now + chaosMs / 2 + rnd(chaosMs);
+                NC_STACK_ypabact *a = squads.empty() ? NULL : squads[rnd(squads.size())];
+                NC_STACK_ypabact *b = squads.empty() ? NULL : squads[rnd(squads.size())];
+                int what = rnd(10);
+                if ( (what == 0 && !(bzda.field_1CC & 2)) || (what == 1 && !(bzda.field_1CC & 4)) ) // as the buttons: closed in a unit, or with nothing to add to
+                    what = 2;
+                ypa_log_out("TESTCHAOS: action %d, %d squads\n", what, (int)squads.size());
+                if ( bzda.field_8EC == -1 )
+                    bzda.field_8EC = 0;
+
+                switch ( what )
+                {
+                case 0: // new squad
+                    ypaworld_func64__sub21__sub5(World::DOACTION_ADD_UNIT1);
+                    _updateMessage.target_point = _userRobo->_position + vec3d(200.0, 0.0, 200.0);
+                    chaosAdds = 2;
+                    chaosAddsUntil = now + 8000;
+                    break;
+
+                case 1: // more units in any squad
+                    if ( a )
+                    {
+                        _activeCmdrID = a->_commandID;
+                        sub_4C40AC();
+                        if ( _activeCmdrRemapIndex >= 0 )
+                        {
+                            ypaworld_func64__sub21__sub5(World::DOACTION_ADD_UNIT2);
+                            _updateMessage.target_point = _userRobo->_position + vec3d(200.0, 0.0, 200.0);
+                        }
+                    }
+                    break;
+
+                case 2: // move a squad
+                case 3:
+                    if ( a )
+                    {
+                        _updateMessage.user_action = World::DOACTION_2;
+                        _updateMessage.selectBact = a;
+                        _updateMessage.target_Sect = cell;
+                        _updateMessage.target_point = cellPos;
+                        _updateMessage.target_Bact = NULL;
+                    }
+                    break;
+
+                case 7: // in and out of the units, as the two players do: also the one the other is in
+                case 8:
+                    if ( _userUnit && _userUnit != _userRobo )
+                    {
+                        ypa_log_out("TESTCHAOS: back to the station from %x\n", _userUnit->_gid);
+                        _userUnit->setBACT_viewer(false);
+                        _userUnit->setBACT_inputting(false);
+                        _userRobo->setBACT_viewer(true);
+                        _userRobo->setBACT_inputting(true);
+                    }
+                    else if ( _userUnit && SDL_getenv("UA_TESTSTEAL") && rnd(3) && [&]() -> bool {
+                        // UA_TESTSTEAL=1: tries to get into the unit ANOTHER player is in. By the click (must be
+                        // refused here) or, a copilot one time in two, forced past that check (the host must deny)
+                        NC_STACK_ypabact *taken = NULL;
+                        for ( NC_STACK_ypabact *c : squads )
+                        {
+                            if ( CoopTakenByOther(c) )
+                                taken = c;
+                            for ( NC_STACK_ypabact *k : c->GetKidList() )
+                                if ( k->_status != BACT_STATUS_DEAD && CoopTakenByOther(k) )
+                                    taken = k;
+                        }
+                        if ( !taken )
+                            return false;
+                        if ( _coopCopilot && rnd(2) )
+                        {
+                            ypa_log_out("TESTSTEAL: forced into taken %x\n", taken->_gid);
+                            _userUnit->setBACT_viewer(false);
+                            _userUnit->setBACT_inputting(false);
+                            taken->setBACT_viewer(true);
+                            taken->setBACT_inputting(true);
+                        }
+                        else
+                        {
+                            sb_0x4c66f8(this, taken, _userUnit);
+                            ypa_log_out("TESTSTEAL: click on taken %x: %s\n", taken->_gid, _userUnit == taken ? "ENTERED (BAD)" : "refused");
+                        }
+                        return true;
+                    }() )
+                    {
+                    }
+                    else if ( a && !CoopTakenByOther(a) && _userUnit ) // (as a click does: sb_0x4c66f8)
+                    {
+                        ypa_log_out("TESTCHAOS: into %x\n", a->_gid);
+                        _userUnit->setBACT_viewer(false);
+                        _userUnit->setBACT_inputting(false);
+                        a->setBACT_viewer(true);
+                        a->setBACT_inputting(true);
+                    }
+                    break;
+
+                case 4: // move the station
+                    _updateMessage.user_action = World::DOACTION_10;
+                    _updateMessage.target_Sect = cell;
+                    _updateMessage.target_point = cellPos;
+                    _updateMessage.target_Bact = NULL;
+                    break;
+
+                case 5: // waypoints of a squad
+                    if ( a )
+                    {
+                        _updateMessage.user_action = World::DOACTION_WP_BEGIN;
+                        _updateMessage.selectBact = a;
+                        _updateMessage.target_Sect = cell;
+                        _updateMessage.target_point = cellPos;
+                        _updateMessage.target_Bact = NULL;
+                    }
+                    break;
+
+                case 9: // build next to the station, as a click with the build list open (08-11)
+                {
+                    ypaworld_func64__sub17(this);
+                    if ( bzda.field_8E4 <= 0 )
+                    {
+                        ypa_log_out("TESTCHAOS: build: nothing to build\n");
+                        break;
+                    }
+                    cellArea *oldMouse = _cellOnMouse;
+                    const int oldSel = bzda.field_8F4, old1D0 = bzda.field_1D0;
+                    const Common::Point rc = _userRobo->_cellId;
+                    int why = -1;
+                    for ( int tries = 0; tries < 8 && why != 0; tries++ )
+                    {
+                        const int bx = rc.x + (int)rnd(3) - 1, by = rc.y + (int)rnd(3) - 1;
+                        if ( bx < 1 || by < 1 || bx >= _mapSize.x - 1 || by >= _mapSize.y - 1 )
+                            continue;
+                        _cellOnMouse = &_cells(bx, by);
+                        bzda.field_8F4 = rnd(bzda.field_8E4);
+                        bzda.field_1D0 = 16;
+                        ypaworld_func64__sub21__sub7();
+                        const int oldAct = _guiActFlags;
+                        _guiActFlags |= 0x10; // the build list open
+                        why = UserActBuildCheck();
+                        _guiActFlags = oldAct;
+                        if ( why == 6 && _coopCopilot ) // the copilot's copy of the energy is not refilled by the test: the host checks it
+                            why = 0;
+                    }
+                    if ( why == 0 )
+                    {
+                        ypa_log_out("TESTCHAOS: build %d at %d,%d energy %d\n", (int)bzda.field_3DC[bzda.field_8F4], _cellOnMouse->CellId.x, _cellOnMouse->CellId.y, _updateMessage.energy);
+                        _updateMessage.user_action = World::DOACTION_6;
+                        _updateMessage.protoID = bzda.field_3DC[bzda.field_8F4];
+                        _updateMessage.target_Sect = _cellOnMouse;
+                        _updateMessage.target_point = _cellOnMouse->CenterPos;
+                        _updateMessage.target_point.y = _cellOnMouse->height;
+                        _updateMessage.target_Bact = NULL;
+                    }
+                    else
+                        ypa_log_out("TESTCHAOS: build: no place (%d)\n", why);
+                    _cellOnMouse = oldMouse;
+                    bzda.field_8F4 = oldSel;
+                    bzda.field_1D0 = old1D0;
+                    break;
+                }
+
+                default: // a unit changes squad, or a squad of its own
+                    if ( a && b && a != b && !b->GetKidList().empty() )
+                    {
+                        NC_STACK_ypabact *moved = b->GetKidList().front();
+                        bact_arg109 reorg;
+                        if ( rnd(2) )
+                        {
+                            reorg.field_0 = 4;
+                            reorg.field_4 = moved;
+                            CoopReorganize(a, &reorg);
+                        }
+                        else
+                        {
+                            reorg.field_0 = 3;
+                            reorg.field_4 = NULL;
+                            CoopReorganize(moved, &reorg);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         int tooltip = 0;
         int mousePointer = 0;
@@ -10875,7 +13858,23 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                 }
                 else
                 {
-                    switch ( UserActBuildCheck() )
+                    const int why = UserActBuildCheck();
+                    // COOP: why a sector cannot be built on, once per sector and answer (19-11: no icon nor text on
+                    // a sector with no owner, built on it after taking it)
+                    static int s_buildWhy = -1;
+                    static const cellArea *s_buildCell = NULL;
+                    if ( why != s_buildWhy || _cellOnMouse != s_buildCell )
+                    {
+                        s_buildWhy = why;
+                        s_buildCell = _cellOnMouse;
+                        if ( why != 0 && _cellOnMouse )
+                            log_netlog("BUILD: no (%d) at %d,%d: owner %d (mine %d), purpose %d, station at %d,%d, energy %d of %d, building %d\n", why,
+                                       _cellOnMouse->CellId.x, _cellOnMouse->CellId.y, (int)_cellOnMouse->owner, (int)_userRobo->_owner,
+                                       (int)_cellOnMouse->PurposeType, _userRobo->_cellId.x, _userRobo->_cellId.y, _updateMessage.energy,
+                                       dynamic_cast<NC_STACK_yparobo *>(_userRobo) ? dynamic_cast<NC_STACK_yparobo *>(_userRobo)->getROBO_battVehicle() : -1,
+                                       (int)IsAnyBuildingProcess(_playerOwner));
+                    }
+                    switch ( why )
                     {
                     case 0:
                         doAction = World::DOACTION_6;
@@ -10931,8 +13930,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                     {
                     case 0:
                         doAction = World::DOACTION_10;
-                        mousePointer = 9;
-                        tooltip = Locale::TIP_DO_TELEPORT;
+                        mousePointer = 9; // COOP: the station cursor also when it flies (goto is the plain arrow in Remastered)
+                        tooltip = CoopFlyOn() ? (int)TIP_COOP_FLYTO : (int)Locale::TIP_DO_TELEPORT;
                         break;
 
                     case 5:
@@ -11115,6 +14114,19 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
 
     if ( gui_lstvw.IsOpen() )
         inpt->Sliders[1] = 0;
+
+    // COOP: invert the vertical axis (keyboard 1, mouse 11, joystick 13) in everything that does not
+    // go on the ground: planes, turrets and the station itself. Here 1 still only has
+    // the keyboard (mouse and joystick are added later, already inverted)
+    if ( _userUnit->_bact_type != BACT_TYPES_TANK && _userUnit->_bact_type != BACT_TYPES_CAR )
+    {
+        if ( _preferences & World::PREF_INVERTY )
+        {
+            inpt->Sliders[1] = -inpt->Sliders[1];
+            inpt->Sliders[11] = -inpt->Sliders[11];
+            inpt->Sliders[13] = -inpt->Sliders[13];
+        }
+    }
 
     if ( _mouseGrabbed ) // If grabbed mouse
     {

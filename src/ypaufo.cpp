@@ -118,7 +118,7 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
                     if ( fabs(_fly_dir_length * _fly_dir.x) >= 0.1 || fabs(_fly_dir_length * _fly_dir.z) >= 0.1 )
                     {
                         _thraction = 0;
-                        _fly_dir_length *= 0.8;
+                        _fly_dir_length *= FrameDecay(0.8, arg->frameTime);
                     }
                     else
                     {
@@ -152,6 +152,29 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
                             if ( _ufoFlags & 4 )
                                 _ufoBoost = _mass * 0.3 * 9.80665;
                         }
+                    }
+                }
+
+                // COOP: dodge decided the frame before (CoopUfoDodge): turn without
+                // stopping towards the free side, braking the closer the obstacle is,
+                // or climb if both sides are closed
+                bool coopAI = CoopBetterAI();
+
+                if ( coopAI && !(_ufoFlags & 1) && (_ufoFlags & UFO_COOP_MASK) )
+                {
+                    if ( _ufoFlags & UFO_COOP_CLIMB )
+                    {
+                        _ufoBoost = _mass * 4.0 * 9.80665;
+                        _thraction = 0;
+                    }
+                    else
+                    {
+                        float a = _maxrot * v110;
+                        if ( _ufoFlags & UFO_COOP_TURN_NEG )
+                            a = -a;
+
+                        _rotation = mat3x3::RotateY(a) * _rotation;
+                        _thraction = _force * _ufoCoopSlow;
                     }
                 }
 
@@ -195,6 +218,9 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
 
                     Recoil(&arg88);
                 }
+
+                if ( coopAI && !(_ufoFlags & 1) )
+                    CoopUfoDodge(v110, v29);
 
                 if ( _ufoFlags & 1 )
                 {
@@ -250,7 +276,7 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
                         _ufoProcAngle = C_PI_2 - clp_acos(v104);
                     }
                 }
-                else if ( _ufoTogoRisidue <= 0.0 )
+                else if ( _ufoTogoRisidue <= 0.0 && !(_ufoFlags & UFO_COOP_MASK) )
                 {
                     if ( arg136.isect )
                     {
@@ -475,6 +501,86 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
     }
 }
 
+// COOP: the original UFO flies blind and only reacts 150 from the wall (it stops
+// and turns). Here: front ray by speed (300..1200, not past the
+// target) and two side rays at +-40 degrees; if the front one hits, turn towards the free
+// side without stopping (CoopUfoDodge marks it, AI_layer3 applies it the next frame) or
+// climb if both sides are closed. Once clear, it goes straight on for a while
+// before facing the target again.
+void NC_STACK_ypaufo::CoopUfoDodge(float frameSec, float moved)
+{
+    vec3d hd = _rotation.AxisZ().X0Z();
+    float hl = hd.length();
+    if ( hl < 0.001 )
+        return;
+    hd /= hl;
+
+    float len = (frameSec > 0.0) ? moved / frameSec * 0.65 : 0.0;
+    float tdist = _target_vec.length();
+
+    if ( len > 1200.0 )
+        len = 1200.0;
+    if ( len > tdist + _radius ) // what is behind the target does not get in the way
+        len = tdist + _radius;
+    if ( len < 300.0 )
+        len = 300.0;
+
+    const float c = 0.76604; // cos 40
+    const float s = 0.64279; // sin 40
+
+    vec3d dir = hd * len;
+    vec3d d1(dir.x * c - dir.z * s, 0.0, dir.z * c + dir.x * s);
+    vec3d d2(dir.x * c + dir.z * s, 0.0, dir.z * c - dir.x * s);
+
+    ypaworld_arg136 fwd, r1, r2;
+    fwd.stPos = r1.stPos = r2.stPos = _position;
+    fwd.flags = r1.flags = r2.flags = 0;
+    fwd.isect = r1.isect = r2.isect = 0;
+    fwd.vect = dir;
+    r1.vect = d1 * 0.75;
+    r2.vect = d2 * 0.75;
+
+    _world->ypaworld_func136(&fwd);
+
+    if ( !fwd.isect )
+    {
+        if ( _ufoFlags & UFO_COOP_MASK )
+        {
+            _ufoFlags &= ~UFO_COOP_MASK;
+            if ( _ufoTogoRisidue < len * 0.5 )
+                _ufoTogoRisidue = len * 0.5; // leave the obstacle behind
+        }
+        _ufoCoopSlow = 1.0;
+        return;
+    }
+
+    // closer = slower (the turn needs time)
+    _ufoCoopSlow = fwd.tVal;
+    if ( _ufoCoopSlow < 0.25 )
+        _ufoCoopSlow = 0.25;
+
+    if ( _ufoFlags & (UFO_COOP_TURN_POS | UFO_COOP_TURN_NEG) )
+        return; // already turning: keep on until the front is clear
+
+    _world->ypaworld_func136(&r1);
+    _world->ypaworld_func136(&r2);
+
+    if ( r1.isect && r2.isect )
+    {
+        _ufoFlags |= UFO_COOP_CLIMB;
+        return;
+    }
+
+    _ufoFlags &= ~UFO_COOP_CLIMB;
+
+    // turning direction: the one that brings the nose to the free ray
+    vec3d freeDir = r1.isect ? d2 : d1;
+    float dPos = (mat3x3::RotateY(0.3) * _rotation).AxisZ().X0Z().dot(freeDir);
+    float dNeg = (mat3x3::RotateY(-0.3) * _rotation).AxisZ().X0Z().dot(freeDir);
+
+    _ufoFlags |= (dPos >= dNeg) ? UFO_COOP_TURN_POS : UFO_COOP_TURN_NEG;
+}
+
 void NC_STACK_ypaufo::User_layer(update_msg *arg)
 {
     float v88 = arg->frameTime / 1000.0;
@@ -613,7 +719,7 @@ void NC_STACK_ypaufo::User_layer(update_msg *arg)
 
             _ufoBoost = _mass * 9.80665;
 
-            _fly_dir_length *= 0.7;
+            _fly_dir_length *= FrameDecay(0.7, arg->frameTime);
 
             if ( _fly_dir_length < 0.1 )
                 _fly_dir_length = 0;
@@ -671,7 +777,7 @@ void NC_STACK_ypaufo::User_layer(update_msg *arg)
                 _thraction = 0;
 
                 if ( arg->inpt->Sliders[2] == 0.0 )
-                    _fly_dir_length *= 0.6;
+                    _fly_dir_length *= FrameDecay(0.6, arg->frameTime);
 
                 if ( _fly_dir_length < 0.1 )
                     _fly_dir_length = 0;
@@ -682,7 +788,7 @@ void NC_STACK_ypaufo::User_layer(update_msg *arg)
             _thraction = 0;
 
             if ( fabs(_fly_dir.x * _fly_dir_length) > 0.1 || fabs(_fly_dir.z * _fly_dir_length) > 0.1 )
-                _fly_dir_length *= 0.6;
+                _fly_dir_length *= FrameDecay(0.6, arg->frameTime);
 
             if ( _fly_dir_length < 0.1 )
                 _fly_dir_length = 0;

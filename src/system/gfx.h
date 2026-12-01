@@ -1,6 +1,7 @@
 #ifndef ENGINE_GFX_H_INCLUDED
 #define ENGINE_GFX_H_INCLUDED
 
+#include <climits>
 #include <array>
 #include <deque>
 #include <math.h>
@@ -339,6 +340,7 @@ struct GfxStates
     bool LinearFilter = true;
     bool AlphaTest = false;
     bool Fog = false;
+    float FogClip = 0.0; // COOP: > 0: fog by distance instead of by depth, and nothing drawn beyond this distance
     float FogStart = 3496.0;
     float FogLength = 600.0;
     bool AFog = false;
@@ -410,6 +412,7 @@ struct TGFXDeviceInfo
 
 struct ScreenText
 {
+    float xFine = 0.0f; // COOP: fraction of interface px added to p1 at native resolution
     std::string string;
     int p1;
     int p2;
@@ -422,6 +425,9 @@ struct ScreenFont
 {
     TTF_Font *ttfFont = NULL;
     int height = 0;
+    std::string face;          // COOP: the same font at native size for the HD skin text
+    TTF_Font *hiFont = NULL;
+    int hiHeight = 0;
     uint8_t r = 0, g = 0, b = 0;
 
     std::list<ScreenText *> entries;
@@ -508,6 +514,23 @@ public:
     static int can_destblend;
     static int can_stippling;
     static uint32_t FpsMaxTicks;
+    // COOP: frame limiter in microseconds (0 = none), see ApplyFrameRate / main.cpp
+    static uint64_t FpsPeriodUs;
+    // COOP: frame pacing with Max FPS. The old limiter waited after the swap, so images came out
+    // 1.8-3 ms off (as long as each frame took). Now PaceFrameStart (main loop, before reading input)
+    // sleeps until the next image minus what frames take, and PacePresent (first EndFrame of the loop,
+    // before the swap) waits the rest: evenly spaced images and the input as fresh as possible.
+    static void PaceFrameStart();
+    static void PacePresent();
+    static uint64_t PresentGapUs; // time between the last two images (the bench measures it)
+    // COOP: Options -> VSync and Max FPS (0 = Auto: the monitor's refresh rate, 1000 = no limit),
+    // saved in env/coop_display.txt; Auto with VSync on = no extra limit (VSync already does it)
+    static const std::vector<int> &MaxFpsSteps();
+    bool VsyncSetting() const;
+    int MaxFpsSetting() const;
+    void SetFrameRate(bool vsync, int maxFps);
+    void ApplyFrameRate();
+    int MonitorHz() const;
 
 protected:
     static SDL_PixelFormat *_pixfmt;
@@ -522,6 +545,7 @@ public:
     
     void RecreateScreenSurface();
     void DrawScreenSurface();
+    void DrawSurfaceQuad(SDL_Surface *surf, GLuint tex, float bottom = -1.0);
     
     uint32_t LoadShader(int32_t type, const std::string &fl);
     uint32_t CompileShader(int32_t type, const std::string &string);
@@ -532,6 +556,46 @@ public:
     
     
     SDL_Surface *Screen();
+    // COOP: rows of the 2D surface drawn this frame, in bands of LINE_BAND rows: only those are cleared and
+    // uploaded (uploading the whole surface every frame cost ~0.5 ms). WHOEVER DRAWS INTO Screen() MUST CALL IT
+    // (no-op while Screen() is the top bar). UA_SCRCHECK=1 logs pixels drawn outside the marked bands.
+    // COOP: each band also keeps the columns drawn (x0..x1) and the columns cleared and not yet uploaded
+    // (px0..px1): only that rectangle is cleared and uploaded (at 3440x1440 the HUD touches every band,
+    // and whole bands = ~25 MB cleared and uploaded per frame: ~100 fps on an RTX 2070 Super)
+    // Ring of 3 textures per layer: each frame goes into the one used longest ago (never into a texture
+    // that frames still queued with VSync draw from: uploading only the bands drawn into the same texture
+    // blinked with VSync, 04-11), with what was drawn in the last 4 frames (the 3 before, in hx0/hx1)
+    static const int RING = 3;
+    struct BandX
+    {
+        std::vector<int> x0, x1, px0, px1;
+        std::vector<int> hx0[RING], hx1[RING];
+        int hpos = 0;
+        GLuint ring[RING] = {0, 0, 0};
+        bool ringFull[RING] = {true, true, true};
+        int ringW = 0, ringH = 0, slot = 0;
+        void Reset(size_t n, int w)
+        {
+            x0.assign(n, INT_MAX); x1.assign(n, -1); px0.assign(n, 0); px1.assign(n, w - 1);
+            for (int i = 0; i < RING; i++) { hx0[i].assign(n, INT_MAX); hx1[i].assign(n, -1); ringFull[i] = true; }
+        }
+        void Mark(int b, int a, int z) { if ( a < x0[b] ) x0[b] = a; if ( z > x1[b] ) x1[b] = z; }
+        void MarkAll(int w) { for (size_t b = 0; b < x0.size(); b++) Mark(b, 0, w - 1); }
+        void RingAllFull() { for (int i = 0; i < RING; i++) ringFull[i] = true; }
+    };
+    GLuint UploadRing(SDL_Surface *s, std::vector<uint8_t> &dirty, BandX &bx, bool linear);
+    static void MarkBands(std::vector<uint8_t> &dirty, BandX &bx, int y0, int y1, int x0, int x1)
+    {
+        if ( y1 < y0 || dirty.empty() || bx.x0.size() != dirty.size() ) return;
+        int b0 = std::max(0, y0 / LINE_BAND), b1 = std::min((int)dirty.size() - 1, y1 / LINE_BAND);
+        for (int b = b0; b <= b1; b++) { dirty[b] = 1; bx.Mark(b, x0, x1); }
+    }
+    void MarkScreenRows(int y0, int y1, int x0 = 0, int x1 = INT_MAX / 2)
+    {
+        if ( ScreenSurface != _screenMain ) return;
+        MarkBands(_scrDirty, _scrX, y0, y1, x0, x1);
+    }
+    void MarkScreenRect(const SDL_Rect &r) { if ( r.w > 0 && r.h > 0 ) MarkScreenRows(r.y, r.y + r.h - 1, r.x, r.x + r.w - 1); }
     
 
     uint8_t *MakeScreenCopy(int *ow, int *oh);
@@ -685,6 +749,11 @@ public:
     float GetColorEffectPower(int id);
     
     Common::Point ConvertPosTo2DStuff(const Common::Point &pos);
+    void GetOutputRect(int &x, int &y, int &w, int &h) const; // COOP: where the game image goes in the window (keeps its aspect)
+    void SetOutputViewport() const;
+    // COOP: draw the 3D only in part of the game image (fractions of it, y from the top), cleared; PipEnd: back
+    void PipBegin(float fx, float fy, float fw, float fh);
+    void PipEnd();
     
     void RenderingMeshOld(TRenderNode *mesh);
     void RenderingMesh(TRenderNode *mesh);
@@ -698,6 +767,8 @@ public:
     
     GfxStates& States() { return _states; };
     const GfxStates& GetLastStates() { return _lastStates; };
+    void ForgetBoundTex(GLuint t);
+    void BindTexNow(GLuint t);
     
     const TShaderProg &GetStdShaderProg() { return _stdShaderProg; }; 
     
@@ -743,15 +814,227 @@ public:
     
 public:
     static GFXEngine Instance;
-    
+
+    // COOP (Remastered): explosion sprites of hdfx.cpp (animated from res/fx/atlas_anim.py), facing the camera,
+    // drawn at the end of Rasterize (after the game's transparent meshes, depth test without depth write).
+    // c = centre in camera space, s = half size, atlas 0 = fire light (added), 1 = smoke (alpha: darkens),
+    // frame 0..15 of the 4 x 4 atlas, a = opacity 0..1, rot = turn in radians, r/g/b = tint
+    struct HdFxQuad { vec3f c; float s = 1; float rot = 0; uint8_t atlas = 0; uint8_t frame = 0; float a = 1; float r = 1, g = 1, b = 1; };
+    void HdFxAdd(const HdFxQuad &q) { _hdFx.push_back(q); }
+    void DrawHdFx();
+    std::vector<HdFxQuad> _hdFx;
+
 private:
     std::vector<GfxMode> graphicsModes;
     std::array<SDL_Cursor *, 11> cursors;
+    std::array<SDL_Cursor *, 11> _hdCursors = {}; // COOP (Remastered): CUR_<name>_<px>.png of this size
+    int _hdCursorPx = 0; // their size in px, 0 = none loaded
+    int _shownCursorKey = -1; // what is on screen: 0 Classic, otherwise the size of the HD ones
+    SDL_Cursor *HdCursor(int id, int px);
+    int HdCursorPx() const;
     int CurrentCursorID = -1;
     GfxMode GfxSelectedMode;
     
     SDL_Surface *ScreenSurface = NULL;
     GLuint screenTex = 0;
+    // COOP: with the interface scaled up, HUD lines (crosshair, radar, arrows)
+    // go to this native-size layer so they stay thin and sharp
+    SDL_Surface *LineSurface = NULL;
+    GLuint lineTex = 0;
+    // COOP: rows of the line layer touched, in bands of LINE_BAND rows: only those are cleared and uploaded
+    // (clearing and uploading the whole native layer every frame cost ~3 ms at 3440x1440)
+    enum { LINE_BAND = 16 };
+    std::vector<uint8_t> _lineDirty, _lineDirtyPrev;
+    SDL_Surface *_screenMain = NULL; // ScreenSurface when it is not the top bar
+    std::vector<uint8_t> _scrDirty, _scrDirtyPrev;
+    BandX _scrX, _lineX;
+    void ClearBands(SDL_Surface *s, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx);
+    void UploadBands(SDL_Surface *s, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx);
+    void ClearScreenSurface();
+    void MarkLineRows(int y0, int y1, int x0 = 0, int x1 = INT_MAX / 2) { MarkBands(_lineDirty, _lineX, y0, y1, x0, x1); }
+    void ClearLineSurface();
+    void UploadLineSurface();
+    void UiLine(const Common::Line &line, uint8_t r, uint8_t g, uint8_t b);
+    void UpdateLineSurface();
+    void HudSeg(float x1, float y1, float x2, float y2, float halfW, float feather, uint8_t r, uint8_t g, uint8_t b, float a);
+public:
+    // COOP (Remastered HUD): smooth line at native resolution on the line layer. Coordinates as
+    // raster_func200 (-1..1). pass 0 = dark outline, pass 1 = colour: draw every line of a figure
+    // with pass 0 first and then with pass 1, so the outlines never cover a neighbour's colour.
+    // width in pixels of a 900-line screen (it grows with the resolution)
+    void HudLineAA(const Common::FLine &l, int pass, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, uint8_t outlineA);
+    float HudPxScale() const; // native pixels per pixel of a 900-line screen
+    // HD tile picture (DATA/HDUI/T<tileset>_<code>.png, RGBA) or NULL; drawn instead of the tile in Remastered.
+    // tileset + 256 = the same tileset in the shell (menus: other pictures, DATA/HDUI/S<tileset>_<code>.png)
+    SDL_Surface *HdTile(int tileset, int code, int faction = 0);
+    // Same, as a place in an atlas with all the HD tiles of the tileset (one texture: drawn in batches)
+    struct HdTileRef { SDL_Surface *img = NULL; float u0 = 0, v0 = 0, u1 = 1, v1 = 1; };
+    HdTileRef HdTileAt(int tileset, int code);
+    // Any HD picture by file name (cached, RGBA) or NULL, e.g. "data:hdui/TOP_r_pan_l.png"
+    SDL_Surface *HdImage(const std::string &name);
+    SDL_Surface *HdTopChar(int N, uint8_t c);
+    bool HdMayExist(const std::string &name);
+    void PreloadHdTiles();
+    bool HasHudLayer() const { return LineSurface != NULL; }
+    // COOP (Remastered): window skin tiles (fonts 0, 6, 9, 11-13, 24, 25) in HD only while the in-game
+    // interface is drawn (the shell menus use the same fonts with their own look)
+    bool HdSkin = false;
+    int HudFaction = 0; // COOP: colour of the game interface: 0 Resistance, 1 Taerkasten, 2 Ghorkov, 3 Mykonier
+    // COOP (Remastered): shell menus at native resolution. HdText = TTF text rasterized at native size
+    // on the native layer (without the HD skin tiles). ShellBkg = picture drawn on the GPU under the
+    // 2D surface for this frame (instead of blitting it into the 640x480 surface); the black bands
+    // around the 4:3 menu are filled with a dimmed copy of it.
+    bool HdText = false;
+    float ShellTextScale = 1.0f; // COOP: size of HudTextImage in the shell (debriefing: titles and big numbers)
+    // COOP: menu text in Remastered against the size of the original: 0.8 (06-11), 1 in the briefing (24-11:
+    // the same size as Classic). Set every frame by ProcessGameShell
+    float ShellTextBase = 0.8f;
+    bool HdTextTitle = false; // COOP: main menu buttons (their big bars keep the full size text)
+    // band: picture for the side bands, put next to img at its scale (NULL: img zoomed and dimmed)
+    // blackBands: the sides of a wide window stay black, like Classic (briefing/debriefing, 24-11)
+    void SetShellBkg(SDL_Surface *img, SDL_Surface *band = NULL, bool blackBands = false) { _shellBkg = img; _shellBand = band; _shellBlack = blackBands; }
+    void ShellBkgForget();
+    void ShellBkgForget(SDL_Surface *src); // only that picture (it is going to be freed)
+    // a scaled picture (raster_func204) drawn the same way, under the 2D surface: true if queued
+    bool ShellUnder(SDL_Surface *img, const Common::Rect &src, const Common::Rect &dst);
+    // the part of an HD picture where an 8-bit mask (smaller, e.g. 640x480) is index, drawn the same way
+    // (campaign map regions); sRect in mask pixels
+    // under = the picture below it (same size as hd) or NULL: the colour of the transparent edge (no fringe)
+    bool ShellUnderMasked(SDL_Surface *hd, SDL_Surface *mask, uint8_t index, const Common::Rect &sRect, const Common::Rect &dst, SDL_Surface *under = NULL);
+    // HD picture loaded from a file (RGBA, NOT cached: free it with ShellBkgForget + SDL_FreeSurface) or NULL
+    SDL_Surface *LoadHdPicture(const std::string &name);
+    void ShellModeNext() { _shellModeNext = true; }
+    float HudNativeScale() const { return LineSurface ? (float)LineSurface->h / _resolution.y : 1.0f; } // native px per interface px
+    SDL_Surface *HudTextImage(const std::string &str, uint8_t r, uint8_t g, uint8_t b, float *pxPerUnit = NULL, float *pxPerUnitY = NULL);
+    float HudTextCapMid(); // COOP: height of the middle of the capitals from the top of a text image, in its px
+    float MenuTextWidth(const std::string &str); // COOP: width in interface px of a menu text as it is drawn in this style
+    int TextWidthPx(const std::string &str); // COOP: width of str in interface px with the TTF font (-1: none)
+    void HudForget(SDL_Surface *img);
+    static void HudName(SDL_Surface *img, const std::string &name); // for the log of the blink detector
+    float FogEnd = 0.0, FogLen = 0.0, FogClip = 0.0; // COOP: more view than the original: fog of everything drawn in the 3D view (0 = each its own)
+    static std::string FlickerContext; // COOP: what is going on, for that log (empty until the first frame of a game)
+    // COOP test aid (UA_TESTUI): tiles drawn by the 2D sequences, key = tileset<<16 | code<<8 | stretched
+    std::map<uint32_t, std::string> *TileDump = NULL;
+    // Picture scaled to a rectangle in interface pixels, at native resolution on the line layer
+    void HudImagePx(SDL_Surface *img, float x, float y, float w, float h);
+    // Same, multiplied by a colour (white pieces tinted, fades)
+    void HudImagePxTint(SDL_Surface *img, float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    // Same, only the part u0..u1 / v0..v1 (0..1) of the picture
+    void HudImagePxSub(SDL_Surface *img, float u0, float v0, float u1, float v1, float x, float y, float w, float h);
+    // Clip of the native layer drawing (interface px, absolute); ClearHudClip = whole screen
+    void SetHudClip(float x0, float y0, float x1, float y1);
+    void ClearHudClip() { _hudClipOn = false; }
+    bool HudClipOn() const { return _hudClipOn; }
+    void SetHudClipFromRaster(); // = the clip of the 2D drawing (raster_func211)
+    // Erase the native layer in a rectangle (interface px): a window drawn on top hides what is below
+    void HudClearRect(float x, float y, float w, float h);
+    // Flat rectangle (interface px), on the GPU like the pictures
+    void HudFillRectPx(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    // Smooth convex polygon, points in interface pixels (like FontUA / tiles); a = 0..255
+    void HudPolyFillPx(const float *xy, int n, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    // Smooth line in interface pixels (pass as HudLineAA; width in 900-line pixels)
+    void HudLinePx(float x1, float y1, float x2, float y2, int pass, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, uint8_t outlineA);
+    float HudUnitPx() const { return LineSurface ? HudPxScale() * _resolution.y / LineSurface->h : 1.0f; } // interface px per 900-line px
+    float HudToPx(float v, bool y) const { return (v + 1.0f) * ((y ? _field_558 : _field_554) - 1.0f); } // -1..1 -> interface px
+
+    // COOP: the top energy bar drawn small on its own surface and stretched
+    // (gfx.barscale), so it can be bigger than the rest of the interface
+    float BarScale() const;
+    void ProcessDrawSeqBar(const CmdStream &drawSeq, int w, int h);
+
+    // COOP: interface and energy bar sizes in % (0 = automatic), from the
+    // Settings screen (env/coop_display.txt) or else NUCLEUS.INI
+    int UiScalePct() const;
+    int BarScalePct() const;
+    int DisplayH() const { return GfxSelectedMode.h; } // COOP: window/screen height in pixels (the interface may be smaller)
+    void SetScalePcts(int ui, int bar); // saves them; the next SetResolution applies
+    bool ScaleDirty() const { return _scaleDirty; }
+
+    // COOP: Classic (original look) / Remastered (new menus, HD textures, new HUD).
+    // Settings screen, saved in env/coop_display.txt as "style"; UA_HD=0 forces Classic
+    bool Remaster() const;
+    static int RemasterForced(); // COOP tests: UA_HD=0/1 force Classic/Remastered (not saved); -1 = the setting
+    void SetRemaster(bool on);
+    // COOP: fps counter on screen (F11 in a game), saved in env/coop_display.txt
+    bool ShowFps() const;
+    void SetShowFps(bool on);
+    // COOP: Options, slider of Horizon Depth: how far is drawn, in steps of 0.5 over the Far view of the original
+    // (0 = x1, the original ... 2 = x2, the most), saved in env/coop_display.txt as "view" (in tenths)
+    static constexpr int VIEW_STEPS = 3, VIEW_STEP_DEFAULT = 2;
+    int ViewStep() const;
+    void SetViewStep(int step);
+private:
+    void LoadScalePcts() const;
+    void SaveScalePcts() const;
+    mutable int _remaster = -1;
+    mutable int _uiScalePct = -1;
+    mutable int _barScalePct = -1;
+    mutable int _vsyncSet = -1;
+    mutable int _maxFpsSet = -1;
+    mutable int _showFps = -1;
+    mutable int _viewStep = -1;
+    bool _scaleDirty = false;
+    SDL_Surface *_shellBkg = NULL;
+    SDL_Surface *_shellBand = NULL;
+    bool _shellBlack = false;
+    bool _shellModeNext = false; // the next SetResolution is for the shell: interface exactly the asked size
+    bool _shellModeCur = false;
+    void DrawShellBkg();
+    struct UnderOp { SDL_Surface *img; Common::Rect src, dst; bool cut = false; }; // cut: RGBA with alpha, as is
+    std::vector<UnderOp> _underOps;
+    SDL_Surface *ShellConv(SDL_Surface *src);
+    void DrawUnderOps();
+    bool _hudClipOn = false;
+    // COOP (Remastered): HD pictures and fills are queued and drawn on the GPU at the end of the frame,
+    // just under the line layer (the CPU was far too slow at native resolution). A window drawn later
+    // (HudClearRect) hides the queued ones below it: they are cut out when drawing.
+    struct HudOp
+    {
+        GLuint tex;
+        float u0, v0, u1, v1;
+        float x0, y0, x1, y1; // native px
+        uint8_t r, g, b, a;
+        int level;
+    };
+    struct HudCut
+    {
+        int level;
+        float x0, y0, x1, y1;
+    };
+    std::vector<HudOp> _hudOps;
+    std::vector<HudCut> _hudCuts;
+    int _hudLevel = 0;
+    GLuint HudTexture(SDL_Surface *img);
+    void HudQueue(GLuint tex, float u0, float v0, float u1, float v1, float X0, float Y0, float X1, float Y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    void HudFlush();
+    void HudReset() { _hudOps.clear(); _hudCuts.clear(); _hudLevel = 0; }
+    void HudDrawBatch(GLuint tex, const std::vector<TVertex> &vtx);
+    GLuint _hudVbo = 0, _hudIbo = 0;
+    size_t _hudIboQuads = 0;
+    // COOP (05-11): the smooth HUD lines (HudSeg) on the GPU, in their own layer (an FBO the size of the
+    // line layer) above the line layer: drawn pixel by pixel on the CPU they took 43 ms per frame with
+    // 1000 units a side at 3440x1440. Each line = 3x3 quads, coverage in the vertex alpha (premultiplied);
+    // the clip of each call becomes a scissor and HudClearRect a scissored clear, in drawing order.
+    struct SegOp
+    {
+        bool clear;           // HudClearRect: clear x1,y1..x2,y2
+        float x1, y1, x2, y2; // native px
+        float halfW, feather;
+        float r, g, b, a;     // 0..1
+        bool clip;
+        float c0, c1, c2, c3; // clip, native px
+    };
+    std::vector<SegOp> _segOps;
+    GLuint _segFbo = 0, _segTex = 0, _segWhite = 0;
+    int _segW = 0, _segH = 0;
+    bool _segGpu = false;
+    void DrawSegLayer();
+    void SegDrawBatch(const std::vector<TVertex> &vtx);
+    float _hudClip[4] = {0, 0, 0, 0}; // native px
+    void HudBounds(int &bx0, int &by0, int &bx1, int &by1) const;
+    SDL_Surface *BarSurface = NULL;
+    GLuint barTex = 0;
+    bool barDrawn = false;
     
     static const std::string _stdPShaderText;
     static const std::string _stdVShaderText;

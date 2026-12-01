@@ -1,4 +1,6 @@
 #include "zndNet.h"
+#include "../log.h"
+#include "../netdiag.h"
 #include <regex>
 
 
@@ -90,11 +92,50 @@ void ZNDNet::ConfirmQueueCheck()
 
         if (tcur >= dta->timeout)
         {
+            // COOP (15-11): resends to one address within a budget (RESEND_RATE). Over it the message waits its
+            // turn, oldest first, without spending a try: after a link cut the backlog goes out in a few
+            // seconds instead of all at once every 2 s (see types.h)
+            const uint64_t key = ((uint64_t)dta->addr.addr.host << 16) | dta->addr.addr.port;
+            ResendBudget &b = resendBudget[key];
+            if ( b.last == 0 )
+                b.tokens = RESEND_BURST;
+            else
+                b.tokens = std::min<int64_t>(RESEND_BURST, b.tokens + (int64_t)(tcur - b.last) * RESEND_RATE / 1000);
+            b.last = tcur;
+
+            const int64_t sz = (int64_t)dta->pdata->size();
+            if ( b.tokens < std::min<int64_t>(sz, RESEND_BURST) )
+            {
+                dta->timeout = tcur + 50;
+                resendHeld++;
+                it++;
+                continue;
+            }
+            b.tokens -= sz;
+
             if ( SDL_LockMutex(confirmQueueMutex) == 0 )
             {
                 it = confirmQueue.erase(it);
                 SDL_UnlockMutex(confirmQueueMutex);
 
+                // one line per resend and a file opened for each: with hundreds a second the log itself
+                // stalled the main thread. The first few of each second, and a count of the rest
+                if ( tcur / 1000 != resendLogSec )
+                {
+                    if ( resendLogSkipped || resendHeld )
+                        log_netlog("NETDBG %u: %d more resends in that second, %d waits for the resend limit\n",
+                                   (uint32_t)tcur, resendLogSkipped, resendHeld);
+                    resendLogSec = tcur / 1000;
+                    resendLogN = 0;
+                    resendLogSkipped = 0;
+                    resendHeld = 0;
+                }
+                if ( resendLogN++ < 4 )
+                    log_netlog("NETDBG %u: not acknowledged in %d ms, full resend of seq %u (%d bytes, %d attempts left)\n",
+                               (uint32_t)tcur, (int)dta->ConfirmWait(), dta->addr.seq, (int)dta->pdata->size(), (int)dta->tr_cnt);
+                else
+                    resendLogSkipped++;
+                NetDiag::C.fullResends++;
                 Send_RetryData(dta);
             }
         }
@@ -117,6 +158,7 @@ void ZNDNet::PendingCheck()
                 size_t upto = pkt->RetryUpTo();
                 if (!upto)
                 {
+                    log_netlog("NETDBG %u: incomplete packet seq %u discarded\n", (uint32_t)tcur, pkt->ipseq.seq);
                     it = pendingPkt.erase(it);
                     delete pkt;
                 }
@@ -124,11 +166,16 @@ void ZNDNet::PendingCheck()
                 {
                     pkt->retry--;
                     pkt->timeout = tcur + TIMEOUT_PENDING_GARANT;
+                    log_netlog("NETDBG %u: pieces of seq %u missing (received up to %u), asking for a resend\n",
+                               (uint32_t)tcur, pkt->ipseq.seq, (uint32_t)pkt->nextOff);
+                    NetDiag::C.askedParts++;
                     SendRetry(pkt->ipseq.seq, pkt->ipseq.addr, pkt->nextOff, upto);
                 }
             }
             else
             {
+                log_netlog("NETDBG %u: incomplete packet seq %u LOST (no more retries)\n", (uint32_t)tcur, pkt->ipseq.seq);
+                NetDiag::C.lostPkts++;
                 it = pendingPkt.erase(it);
                 delete pkt;
             }
@@ -157,6 +204,28 @@ void ZNDNet::ConfirmReceive(AddrSeq _seq)
         else
             it++;
     }
+
+    // COOP: the game now waits for what is missing: something older, sent to the same place, still without a
+    // confirmation is lost. Again soon, not when its whole time is up
+    const uint64_t tnow = ttime.GetTicks();
+    for (SendingData *dta : confirmQueue)
+    {
+        // Once for each: after a resend its time started again, and every later confirmation cut it to 250 ms
+        // once more: with a ping over that, a copy every 250 ms until its DELIVERED came back, and the 8 tries
+        // gone in 2 s instead of 16 (the message then given up without a word)
+        if ( dta->addr.addr.host != _seq.addr.host || dta->addr.addr.port != _seq.addr.port || dta->addr.seq >= _seq.seq )
+            continue;
+        if ( !dta->fastDone )
+        {
+            dta->fastDone = true;
+            dta->timeout = std::min<uint64_t>(dta->timeout, dta->sentAt + TIMEOUT_GARANT_FAST);
+        }
+        // COOP (15-11): with the waits now growing (4, 8, 16 s), a message whose try went out during a link
+        // cut would sit out the whole wait after the link is back. Later ones are being confirmed, so it is
+        // lost: again now, at most once a second for each (and within the resend budget)
+        else if ( tnow >= dta->sentAt + 1000 )
+            dta->timeout = std::min<uint64_t>(dta->timeout, tnow);
+    }
 }
 
 void ZNDNet::ConfirmRetry(AddrSeq _seq, uint32_t from, uint32_t to)
@@ -176,6 +245,8 @@ void ZNDNet::ConfirmRetry(AddrSeq _seq, uint32_t from, uint32_t to)
                     it = confirmQueue.erase(it);
                     SDL_UnlockMutex(confirmQueueMutex);
 
+                    log_netlog("NETDBG: the other side asks for a resend of seq %u (%u-%u)\n", _seq.seq, (uint32_t)from, (uint32_t)to);
+                    NetDiag::C.servedParts++;
                     Send_RetryData(dta, from, to, false);
                 }
             }
@@ -184,6 +255,47 @@ void ZNDNet::ConfirmRetry(AddrSeq _seq, uint32_t from, uint32_t to)
         else
             it++;
     }
+}
+
+void ZNDNet::DbgCheckOrder(const IPaddress &addr, uint32_t seq)
+{
+    uint64_t key = ((uint64_t)addr.host << 16) | addr.port;
+    std::map<uint64_t, uint32_t>::iterator it = dbgLastSeq.find(key);
+    if (it != dbgLastSeq.end() && seq <= it->second)
+        log_netlog("NETDBG %u: seq %u arrives %s (last delivered %u)\n", (uint32_t)ttime.GetTicks(), seq,
+                   seq == it->second ? "DUPLICATE" : "OUT OF ORDER", it->second);
+    else
+        dbgLastSeq[key] = seq;
+}
+
+bool ZNDNet::AlreadyDelivered(const IPaddress &addr, uint32_t seq)
+{
+    uint64_t key = ((uint64_t)addr.host << 16) | addr.port;
+    DeliveredSeqs &d = deliveredSeqs[key];
+
+    if ( d.seen.count(seq) )
+    {
+        log_netlog("NETDBG %u: seq %u already delivered to the game, duplicate discarded\n", (uint32_t)ttime.GetTicks(), seq);
+        return true;
+    }
+
+    d.seen.insert(seq);
+    d.order.push_back(seq);
+
+    // a full resend comes 15 s later (twice at most): a few thousand packets is plenty
+    while ( d.order.size() > 4096 )
+    {
+        d.seen.erase(d.order.front());
+        d.order.pop_front();
+    }
+    return false;
+}
+
+void ZNDNet::Delivered_Clear(const IPaddress &addr)
+{
+    uint64_t key = ((uint64_t)addr.host << 16) | addr.port;
+    deliveredSeqs.erase(key);
+    dbgLastSeq.erase(key);
 }
 
 void ZNDNet::SendDelivered(uint32_t _seqid, const IPaddress &addr)
@@ -670,7 +782,7 @@ void ZNDNet::SrvSessionBroadcast(NetSession *ses, RefData *dat, uint8_t flags, u
         for(NetUserList::iterator it = ses->users.begin(); it != ses->users.end(); it++)
         {
             NetUser *usr = *it;
-            if (usr && usr != from && usr->net && usr->IsOnline())
+            if (usr && usr != from && usr->net && usr->IsOnline() && usr->addr.host) // COOP: host 0 = the host itself (ZNDSingle::ME), nothing to send
             {
                 SendingData *dta = new SendingData(usr->addr, usr->GetSeq(), dat, flags);
                 dta->SetChannel(usr->__idx, chnl);

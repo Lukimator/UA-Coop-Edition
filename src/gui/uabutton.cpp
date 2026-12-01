@@ -133,6 +133,31 @@ void UATextButton::Draw(SDL_Surface *surface, const Common::Rect &dirt)
     DrawText(surface, _text, tflags, _color, txtRect);
 }
 
+int UATextButton::HdState() const
+{
+    return (_btnFlags & FLAG_PRESSED) && !(_btnFlags & FLAG_TOUCH) ? 1 : 0;
+}
+
+void UATextButton::DrawHd(SDL_Surface *dst, Common::Point pos, float sc)
+{
+    const int state = HdState();
+    TileMap *tiles = _UATiles[state ? _tilesetDown : _tilesetUp];
+    if (!tiles)
+        return;
+
+    // the same pictures as the other menu buttons: S18 (up) / S19 (down)
+    const int set = 256 + (state ? 19 : 18);
+    SDL_Surface *l = GFX::Engine.HdTile(set, _lTile), *m = GFX::Engine.HdTile(set, _mTile), *r = GFX::Engine.HdTile(set, _rTile);
+    const float lw = tiles->map[_lTile].w * sc, rw = tiles->map[_rTile].w * sc, h = tiles->h * sc;
+    const float x = pos.x * sc, y = pos.y * sc, w = _rect.Width() * sc;
+
+    HdBlit(m, dst, x + lw, y, w - lw - rw, h);
+    HdBlit(l, dst, x, y, lw, h);
+    HdBlit(r, dst, x + w - rw, y, rw, h);
+
+    HdText(dst, _text, _color, Common::PointRect(pos.x, pos.y, _rect.Width(), tiles->h), sc, state);
+}
+
 Common::Point UATextButton::FixSizes(Common::Point sz)
 {
     if (_UATiles[_tilesetUp])

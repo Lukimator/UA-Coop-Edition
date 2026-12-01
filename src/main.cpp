@@ -1,4 +1,8 @@
 #define GLOBAL
+#ifdef _WIN32
+#include <windows.h>
+#include <mmsystem.h>
+#endif
 #include "system/fsmgr.h"
 #include "system/system.h"
 #include "env.h"
@@ -44,6 +48,33 @@
 #include "system/movie.h"
 #include "system/inivals.h"
 #include "obj3d.h"
+#include "coop_version.h"
+#include "coopupdate.h"
+
+// Tests: list of the tiles drawn (GFX::Engine.TileDump) in env:snaps/<name>_tiles.txt
+static void TestWriteTileDump(const std::string &name)
+{
+    if ( !GFX::Engine.TileDump )
+        return;
+    if ( FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("env:snaps/%s_tiles.txt", name.c_str()), "w") )
+    {
+        for (const auto &t : *GFX::Engine.TileDump)
+            f->printf("%s\n", t.second.c_str());
+        delete f;
+    }
+}
+
+#ifdef UA_TESTZERONEW
+// Test builds only (-DUA_TESTZERONEW): every new'd object starts zeroed, to tell uninitialized memory
+// from other differences between two runs of the deterministic bench (UA_TESTFIXEDDT)
+#include <new>
+void *operator new(size_t n) { void *p = calloc(1, n ? n : 1); if ( !p ) throw std::bad_alloc(); return p; }
+void *operator new[](size_t n) { void *p = calloc(1, n ? n : 1); if ( !p ) throw std::bad_alloc(); return p; }
+void operator delete(void *p) noexcept { free(p); }
+void operator delete[](void *p) noexcept { free(p); }
+void operator delete(void *p, size_t) noexcept { free(p); }
+void operator delete[](void *p, size_t) noexcept { free(p); }
+#endif
 
 
 int dword_513638 = 0;
@@ -52,6 +83,7 @@ int dword_513630 = 0;
 std::string buildDate;
 
 int tform_inited = 0;
+std::string campaignEnvAtStart; // Metropolis Dawn: env given with -env or remembered
 int audio_inited = 0;
 int input_inited = 0;
 
@@ -76,15 +108,50 @@ int ProcessGameplayFrame()
     case TLevelInfo::STATE_COMPLETED:
     case TLevelInfo::STATE_ABORTED:
     {
+        // Metropolis Dawn: the final level of this campaign was won -> the next one after the
+        // victory video and the debriefing (ProcessMenuFrame)
+        if ( levelInfo.State == TLevelInfo::STATE_COMPLETED && !SDL_getenv("UA_TESTDEBRIEF") ) // (the test stays in this campaign)
+        {
+            std::string next = NC_STACK_ypaworld::CampaignNextEnv(ypaworld->_campaignEnv, levelInfo.LevelID);
+            if ( !next.empty() )
+            {
+                ypaworld->_campaignNext = next;
+                ypaworld->_campaignUnlockNew = NC_STACK_ypaworld::CampaignIndex(next) > NC_STACK_ypaworld::CampaignMaxReached(ypaworld->_GameShell->UserName);
+                ypa_log_out("CAMPAIGN: final level %d won, next campaign %s%s\n", levelInfo.LevelID, next.c_str(), ypaworld->_campaignUnlockNew ? " (new)" : "");
+            }
+        }
+
         ypaworld->DeleteLevel();
+
+        // Tests: UA_TESTWINMAP=1: this coop level was played from the shared campaign map (the normal way)
+        if ( SDL_getenv("UA_TESTWINMAP") && ypaworld->_coopBackToLobby )
+        {
+            userdata.coopMap = true;
+            userdata.coopMapHost = userdata.isHost;
+        }
+
+        // COOP campaign: the station player keeps the progress of a won level, as in the campaign
+        // (also when nobody else was left in the session: the level was still won and
+        // the unlocked units must stay)
+        bool coopLobby = ypaworld->_coopBackToLobby;
+
+        if ( SDL_getenv("UA_TESTDEBRIEF") || SDL_getenv("UA_TESTWIN") ) // back from the level: the debriefing runs in the campaign screen
+        {
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+        }
+        if ( ypaworld->_gameWasCoopCampaign && !ypaworld->_coopCopilot && levelInfo.State == TLevelInfo::STATE_COMPLETED )
+            dword_513638 = 0;
 
         if ( dword_513638 || levelInfo.State == TLevelInfo::STATE_ABORTED )
         {
-            if ( !ypaworld->LoadSettings("settings.tmp", 
+            // (it would take the name from callsign.def: the coop copilot came back as "Unnamed")
+            const std::string callsign = userdata.netPlayerName;
+            if ( !ypaworld->LoadSettings(userdata.BuildProtoStateFile(), 
                                          userdata.UserName,
                                          (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER),
                                          false))
                 return 0;
+            userdata.netPlayerName = callsign;
 
             dword_513638 = 0;
         }
@@ -94,7 +161,34 @@ int ProcessGameplayFrame()
         if ( userdata.remoteMode )
             v0 = 0;
 
-        if ( userdata.EnvMode == ENVMODE_NETPLAY )
+        if ( coopLobby )
+            log_netlog("COOP: after the level, back to the %s (%s)\n", userdata.coopMap ? "shared map" : "lobby", userdata.isHost ? "host" : "copilot");
+        if ( coopLobby && userdata.coopMap )
+        {
+            // COOP campaign: back to the shared campaign map, session kept
+            userdata.returnToLobby = false;
+            userdata.returnToTitle = false;
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+        }
+        else if ( coopLobby )
+        {
+            // COOP campaign: after the debriefing (if any) back to the lobby, session kept
+            // Like after any net game the shell starts in the campaign screen; the
+            // lobby opens after the debriefing, or at once if there is none
+            userdata.returnToLobby = true;
+            userdata.returnToTitle = true;
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+        }
+        else if ( ypaworld->_gameWasCoopCampaign && ypaworld->_coopCopilot ) // (isHost is already cleared with the session)
+        {
+            // COOP campaign: the copilot left the level alone (Exit, host lost): out of the session, to the
+            // title (GameShellUiHandleInput, once its campaign is its own again). It ended on its campaign map
+            userdata.returnToTitle = false;
+            userdata.coopLeftToTitle = true;
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+            log_netlog("COOP: left the level out of the session, to the title\n");
+        }
+        else if ( userdata.EnvMode == ENVMODE_NETPLAY )
         {
             userdata.returnToTitle = true;
             userdata.EnvMode = ENVMODE_SINGLEPLAY;
@@ -264,7 +358,7 @@ int ProcessReplayFrame()
 
         if ( dword_513638 )
         {
-            if ( !ypaworld->LoadSettings("settings.tmp",
+            if ( !ypaworld->LoadSettings(userdata.BuildProtoStateFile(),
                                          userdata.UserName,
                                          (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER),
                                          false) )
@@ -302,8 +396,532 @@ int ProcessMenuFrame()
     userdata.DTime = world_update_arg.DTime;
     userdata.Input = &input_states;
 
+    // Metropolis Dawn: back on the map after the final level (video and debriefing done):
+    // on to the next campaign. Before the shell runs, so that a briefing the coop host
+    // opens meanwhile is shown with the new campaign.
+    // Tests: UA_TESTNEWPROFILE=<name>: 3 s after the menu opens, «new game» with that name, as from the profiles screen
+    if ( const char *np = SDL_getenv("UA_TESTNEWPROFILE") )
+    {
+        static uint32_t t0 = 0;
+        static bool done = false;
+        if ( !t0 && userdata.HasInited )
+            t0 = SDL_GetTicks();
+        if ( t0 && !done && SDL_GetTicks() - t0 > 3000 && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU )
+        {
+            done = true;
+            userdata.userNameDir = np;
+            userdata.diskListActiveElement = 0;
+            int idx = 1; // an existing profile: «start again» (the overwrite question answered yes)
+            for (const ProfilesNode &p : userdata.profiles)
+            {
+                if ( !StriCmp(p.name, np) )
+                    userdata.diskListActiveElement = idx;
+                idx++;
+            }
+            userdata.sb_0x46cdf8();
+        }
+    }
+    // Tests: UA_TESTLOADPROFILE=<name>: 3 s after the menu opens, «load» that profile; UA_TESTPROFILES=1 lists them in the log
+    if ( const char *lp = SDL_getenv("UA_TESTLOADPROFILE") )
+    {
+        static uint32_t t0 = 0;
+        static bool done = false;
+        if ( !t0 && userdata.HasInited )
+            t0 = SDL_GetTicks();
+        if ( t0 && !done && SDL_GetTicks() - t0 > 3000 && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU )
+        {
+            done = true;
+            int idx = 1;
+            for (const ProfilesNode &p : userdata.profiles)
+            {
+                if ( !StriCmp(p.name, lp) )
+                {
+                    userdata.diskListActiveElement = idx;
+                    userdata.sub_46C914();
+                    break;
+                }
+                idx++;
+            }
+        }
+    }
+    // Tests: UA_TESTDELPROFILE=<name>: 3 s after the menu opens, «delete» that profile, as from the profiles screen
+    if ( const char *dp = SDL_getenv("UA_TESTDELPROFILE") )
+    {
+        static uint32_t t0 = 0;
+        static bool done = false;
+        if ( !t0 && userdata.HasInited )
+            t0 = SDL_GetTicks();
+        if ( t0 && !done && SDL_GetTicks() - t0 > 3000 && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU )
+        {
+            done = true;
+            int idx = 1;
+            for (const ProfilesNode &p : userdata.profiles)
+            {
+                if ( !StriCmp(p.name, dp) )
+                {
+                    userdata.diskListActiveElement = idx;
+                    userdata.userNameDir = p.name;
+                    userdata.sub_46C748();
+                    break;
+                }
+                idx++;
+            }
+        }
+    }
+    if ( SDL_getenv("UA_TESTPROFILES") && userdata.HasInited )
+    {
+        static std::string last;
+        std::string now = ypaworld->_campaignEnv + ":";
+        for (const ProfilesNode &p : userdata.profiles)
+            now += fmt::sprintf(" %s(%ds)", p.name, p.totalElapsedTime / 1024);
+        now += " | current " + userdata.UserName;
+        if ( now != last )
+        {
+            last = now;
+            ypa_log_out("TESTPROFILES %s\n", now.c_str());
+        }
+    }
+    // Tests: UA_TESTCAMPCYCLE=<n>: n campaign changes from the menu, one every 4 s (Resistance -> Ghorkov -> Taerkasten -> ...), then exits
+    if ( const char *cyc = SDL_getenv("UA_TESTCAMPCYCLE") )
+    {
+        static int done = 0;
+        static uint32_t last = SDL_GetTicks();
+        if ( userdata.EnvMode == ENVMODE_TITLE )
+        {
+            userdata.sub_bar_button->ShowScreen();
+            userdata.titel_button->HideScreen();
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+            ypaworld->GameShellInitBkgMode(userdata.EnvMode);
+        }
+        if ( SDL_GetTicks() - last > 4000 && ypaworld->_campaignNext.empty() )
+        {
+            if ( done++ >= atoi(cyc) )
+                exit(0);
+            last = SDL_GetTicks();
+            ypaworld->_campaignNext = NC_STACK_ypaworld::CampaignEnvOf((NC_STACK_ypaworld::CampaignIndex(ypaworld->_campaignEnv) + 1) % 3);
+        }
+    }
+    if ( !ypaworld->_campaignNext.empty()
+         && (userdata.EnvMode == ENVMODE_SINGLEPLAY || userdata.EnvMode == ENVMODE_NETPLAY)
+         && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU
+         && ypaworld->_briefScreen.Stage == TBriefengScreen::STAGE_NONE )
+    {
+        std::string next = ypaworld->_campaignNext;
+        ypaworld->_campaignNext.clear();
+        if ( !ypaworld->SwitchCampaign(next) )
+            return 0;
+        if ( ypaworld->_campaignUnlockNew )
+        {
+            ypaworld->_campaignUnlockNew = false;
+            ypaworld->CampaignUnlockStart();
+        }
+    }
+
+    // Tests: UA_TESTWINEND=<ms>: closes the debriefing that long after it opens, as a click on it would.
+    // UA_TESTUNLOCKAT=<ms,ms,...> since the "new campaign unlocked" screen opens: saves env:snaps/<UA_TESTSHOT>_<i>.ppm
+    // at each; with UA_TESTUNLOCKEND=1 it is then closed, otherwise the game exits
+    if ( const char *te = SDL_getenv("UA_TESTWINEND") )
+    {
+        static uint32_t t0 = 0;
+        if ( ypaworld->GetLevelInfo().State == TLevelInfo::STATE_DEBRIEFING )
+        {
+            if ( !t0 )
+                t0 = SDL_GetTicks();
+            if ( (int)(SDL_GetTicks() - t0) > atoi(te) )
+            {
+                ypaworld->_briefScreen.Stage = TBriefengScreen::STAGE_CANCEL;
+                // as a click or Esc on it does (yw_func2.cpp, HotKeyID 24): with returnToTitle, on at once (the coop
+                // copilot to the lobby). Without this the test left it on its campaign screen, which a player never sees
+                if ( userdata.returnToTitle )
+                    userdata.yw_returnToTitle();
+            }
+        }
+        else
+            t0 = 0; // the next debriefing counts again (UA_TESTCAMPAIGN)
+    }
+    if ( const char *tu = SDL_getenv("UA_TESTUNLOCKAT") )
+    {
+        static size_t idx = 0;
+        if ( ypaworld->_campaignUnlockOn )
+        {
+            std::vector<int> ats;
+            for (const char *p = tu; *p; )
+            {
+                ats.push_back(atoi(p));
+                const char *c = strchr(p, ',');
+                if ( !c )
+                    break;
+                p = c + 1;
+            }
+            if ( idx < ats.size() && (int)(SDL_GetTicks() - ypaworld->_campaignUnlockT0) > ats[idx] )
+            {
+                const char *shot = SDL_getenv("UA_TESTSHOT");
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_%d", shot ? shot : "unlock", (int)idx) );
+                idx++;
+                if ( idx == ats.size() )
+                {
+                    if ( SDL_getenv("UA_TESTUNLOCKEND") )
+                        ypaworld->CampaignUnlockStop();
+                    else
+                        exit(0);
+                }
+            }
+        }
+        else if ( idx && SDL_getenv("UA_TESTUNLOCKEND") )
+        {
+            // the map behind it, 2 s later (UA_TESTUNLOCKSTAY=1: the game goes on, the coop test ends by its time limit)
+            static uint32_t tEnd = SDL_GetTicks();
+            static bool shotDone = false;
+            if ( !shotDone && SDL_GetTicks() - tEnd > 2000 )
+            {
+                shotDone = true;
+                const char *shot = SDL_getenv("UA_TESTSHOT");
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_after", shot ? shot : "unlock") );
+                if ( !SDL_getenv("UA_TESTUNLOCKSTAY") )
+                    exit(0);
+            }
+        }
+    }
+
     ypaworld->ProcessGameShell();
-    
+
+    // Tests: UA_TESTNEXTLEVEL=<n>: the coop host starts that level from the map, 5 s after the "new campaign unlocked" screen closes
+    if ( const char *tn = SDL_getenv("UA_TESTNEXTLEVEL") )
+    {
+        static uint32_t tOff = 0;
+        static bool sawOn = false, started = false;
+        // after the "new campaign unlocked" screen, or after the debriefing of any level (08-11)
+        if ( ypaworld->_campaignUnlockOn || ypaworld->GetLevelInfo().State == TLevelInfo::STATE_DEBRIEFING )
+            sawOn = true;
+        else if ( sawOn && !started && userdata.isHost && userdata.coopMap && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU )
+        {
+            if ( !tOff )
+                tOff = SDL_GetTicks();
+            if ( SDL_GetTicks() - tOff > 5000 && !ypaworld->_campaignUnlockOn )
+            {
+                started = true;
+                ypa_log_out("TESTNEXTLEVEL: host starts level %d\n", atoi(tn));
+                userdata.envAction.action = EnvAction::ACTION_PLAY;
+                userdata.envAction.params[0] = atoi(tn);
+                userdata.envAction.params[1] = atoi(tn);
+            }
+        }
+    }
+
+    // Tests: UA_TESTCAMPAIGN=<max levels> (coop host, with UA_TESTWIN and UA_TESTWINMAP): follows the campaign by
+    // itself: after each debriefing, back on the shared map, logs the map and starts the lowest open level not won
+    // yet (the "new campaign unlocked" screen is closed after 4 s); exits when nothing is open or after the maximum
+    if ( const char *tc = SDL_getenv("UA_TESTCAMPAIGN") )
+    {
+        static uint32_t tOff = 0, tUnlock = 0;
+        static bool sawOn = false;
+        static int played = 1; // the first one came from -cooptest
+        const int maxLevels = atoi(tc) > 0 ? atoi(tc) : 200;
+        if ( ypaworld->_campaignUnlockOn )
+        {
+            sawOn = true;
+            tOff = 0;
+            if ( !tUnlock )
+                tUnlock = SDL_GetTicks();
+            if ( SDL_GetTicks() - tUnlock > 4000 )
+            {
+                ypa_log_out("TESTCAMPAIGN: unlock screen closed (campaign '%s')\n", ypaworld->_campaignEnv.c_str());
+                ypaworld->CampaignUnlockStop();
+                tUnlock = 0;
+            }
+        }
+        else if ( ypaworld->GetLevelInfo().State == TLevelInfo::STATE_DEBRIEFING )
+        {
+            sawOn = true;
+            tOff = 0;
+        }
+        else if ( sawOn && userdata.isHost && userdata.coopMap && ypaworld->GetLevelInfo().State == TLevelInfo::STATE_MENU
+                  && userdata.envAction.action == EnvAction::ACTION_NONE )
+        {
+            if ( !tOff )
+                tOff = SDL_GetTicks();
+            if ( SDL_GetTicks() - tOff > 5000 )
+            {
+                sawOn = false;
+                tOff = 0;
+                std::string done, open, closed;
+                // the order of a player: the trainings first (25, 26 of the Resistance), then what the last win has
+                // just opened (the story goes on), then whatever else is open, and the final level of the campaign
+                // the last one (it moves to the next campaign: the rest would stay unplayed)
+                static std::string prevEnv = "-";
+                static std::array<int, 256> prev;
+                if ( prevEnv != ypaworld->_campaignEnv )
+                {
+                    prev.fill(-1);
+                    prevEnv = ypaworld->_campaignEnv;
+                }
+                const std::string &env = ypaworld->_campaignEnv;
+                auto isFinal = [&](int l) { return !NC_STACK_ypaworld::CampaignNextEnv(env, l).empty() || (!StriCmp(env, "Taer_env") && l == 78); };
+                auto isTraining = [&](int l) { return env.empty() && (l == 25 || l == 26 || l == 27); };
+                int nTrain = 0, nNew = 0, nOpen = 0, nFinal = 0;
+                for (size_t i = 1; i < ypaworld->_globalMapRegions.MapRegions.size() && i < 256; i++)
+                {
+                    const TMapRegionInfo &r = ypaworld->_globalMapRegions.MapRegions[i];
+                    if ( r.Status == TMapRegionInfo::STATUS_COMPLETED )
+                        done += fmt::sprintf(" %d", (int)i);
+                    else if ( r.Status == TMapRegionInfo::STATUS_ENABLED )
+                    {
+                        open += fmt::sprintf(" %d", (int)i);
+                        int &slot = isTraining(i) ? nTrain : (isFinal(i) ? nFinal : (prev[i] == TMapRegionInfo::STATUS_DISABLED ? nNew : nOpen));
+                        if ( !slot )
+                            slot = i;
+                    }
+                    else if ( r.Status == TMapRegionInfo::STATUS_DISABLED )
+                        closed += fmt::sprintf(" %d", (int)i);
+                    prev[i] = r.Status;
+                }
+                int next = nTrain ? nTrain : (nNew ? nNew : (nOpen ? nOpen : nFinal));
+                ypa_log_out("TESTCAMPAIGN: campaign '%s', won:%s\n", ypaworld->_campaignEnv.c_str(), done.c_str());
+                ypa_log_out("TESTCAMPAIGN: open:%s | closed:%s\n", open.c_str(), closed.c_str());
+                // UA_TESTCAMPLOBBY=<n>: after n levels the host takes everyone from the map back to the lobby (with the
+                // copilots maybe still in their debriefing) and stays there
+                if ( SDL_getenv("UA_TESTCAMPLOBBY") && played >= atoi(SDL_getenv("UA_TESTCAMPLOBBY")) )
+                {
+                    ypa_log_out("TESTCAMPAIGN: host back to the lobby after %d levels\n", played);
+                    userdata.CoopCloseMap(true);
+                }
+                else if ( !next || played >= maxLevels )
+                {
+                    ypa_log_out("TESTCAMPAIGN: end (%d levels played, %s)\n", played, next ? "maximum reached" : "nothing open");
+                    exit(0);
+                }
+                else
+                {
+                    if ( ypaworld->_globalMapRegions.MapRegions[next].MapDirectory.empty() )
+                        ypa_log_out("TESTCAMPAIGN: level %d is open but has no level file!\n", next);
+                    played++;
+                    ypa_log_out("TESTCAMPAIGN: host starts level %d (%s), #%d\n", next, ypaworld->_globalMapRegions.MapRegions[next].MapName.c_str(), played);
+                    userdata.envAction.action = EnvAction::ACTION_PLAY;
+                    userdata.envAction.params[0] = next;
+                    userdata.envAction.params[1] = next;
+                }
+            }
+        }
+    }
+
+    // Remaster (tests): UA_TESTLEVEL=N starts level N straight from the menu (once)
+    {
+        static bool testLevelDone = false;
+        const char *tl = SDL_getenv("UA_TESTLEVEL");
+        if ( !testLevelDone && tl && atoi(tl) > 0 && userdata.envAction.action == EnvAction::ACTION_NONE )
+        {
+            testLevelDone = true;
+            userdata.envAction.action = EnvAction::ACTION_PLAY;
+            userdata.envAction.params[0] = atoi(tl);
+        }
+    }
+
+    // Tests: UA_TESTOPTS=<name> opens the options menu at 2 s, saves env:snaps/<name>.ppm at 4 s and exits
+    if ( const char *to = SDL_getenv("UA_TESTOPTS") )
+    {
+        static int stage = 0;
+        static uint32_t t0 = 0;
+        const std::string name = to;
+        if ( stage == 0 && userdata.EnvMode == ENVMODE_TITLE ) { stage = 1; t0 = SDL_GetTicks(); }
+        else if ( stage == 1 && SDL_GetTicks() - t0 > 2000 ) {
+            // UA_TESTMENU=save|input|msg: another screen instead of the options
+            const char *m = SDL_getenv("UA_TESTMENU");
+            const std::string menu = m ? m : "";
+            if ( menu == "save" ) userdata.ShowSaveLoadMenu();
+            else if ( menu == "input" ) userdata.ShowInputSettings();
+            else if ( menu == "msg" ) userdata.ShowMenuMsgBox(0, "Test message box", "Second line of the test", false);
+            else userdata.ShowOptionsMenu();
+            stage = 2; t0 = SDL_GetTicks(); GFX::Engine.TileDump = new std::map<uint32_t, std::string>; }
+        else if ( stage == 2 && SDL_GetTicks() - t0 > 2000 )
+        {
+            GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", name.c_str()) );
+            if ( const char *vs = SDL_getenv("UA_TESTVIEWSTEP") ) // the slider of Horizon Depth was moved there: OK (>= 10: Cancel)
+            {
+                if ( atoi(vs) >= 10 )
+                    userdata.sub_46A3C0();
+                else
+                    userdata.sb_0x46aa8c();
+                ypa_log_out("TESTVIEWSTEP: slider %d of %d, setting %d, far view %d\n", userdata.video_button->GetSliderData(1174)->value, userdata.video_button->GetSliderData(1174)->max, GFX::Engine.ViewStep(), userdata.GFXFlags & World::GFX_FLAG_FARVIEW ? 1 : 0);
+            }
+            TestWriteTileDump(name);
+            exit(0);
+        }
+        if ( stage == 2 && SDL_getenv("UA_TESTVIEWSTEP") )
+        {
+            // once: where the mouse would leave it (0 Min ... 3 = x2); with UA_TESTVIEWSTEP2, there a second later
+            static bool moved = false, moved2 = false;
+            const char *v2 = NULL;
+            if ( !moved )
+                userdata.video_button->GetSliderData(1174)->value = atoi(SDL_getenv("UA_TESTVIEWSTEP")) % 10;
+            else if ( !moved2 && SDL_GetTicks() - t0 > 1000 )
+            {
+                moved2 = true;
+                if ( (v2 = SDL_getenv("UA_TESTVIEWSTEP2")) )
+                    userdata.video_button->GetSliderData(1174)->value = atoi(v2);
+                if ( SDL_getenv("UA_TESTVIEWCLASSIC") ) // and the style chosen in the list
+                    userdata.confRemaster = 0;
+            }
+            userdata.video_button->Refresh(1174); // the mouse does it
+            moved = true;
+        }
+        // UA_TESTTIP=1: with the two-line tooltip of the Style option
+        if ( stage == 2 && SDL_getenv("UA_TESTTIP") )
+        {
+            userdata.p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_STYLE);
+            // and once the width in interface px of each line of the two-line tooltips
+            static bool tipLogged = false;
+            if ( !tipLogged )
+            {
+                tipLogged = true;
+                for (int32_t id : {NC_STACK_ypaworld::TIP_COOP_STYLE, NC_STACK_ypaworld::TIP_COOP_UISCALE, NC_STACK_ypaworld::TIP_COOP_BARSCALE, NC_STACK_ypaworld::TIP_COOP_FPS, NC_STACK_ypaworld::TIP_COOP_VIEW})
+                {
+                    userdata.p_YW->SetShowingTooltip(id);
+                    std::string tip = userdata.p_YW->GetTooltipString();
+                    size_t nl = tip.find('\n');
+                    ypa_log_out("TESTTIP %d %d\n", GFX::Engine.TextWidthPx(tip.substr(0, nl)), GFX::Engine.TextWidthPx(tip.substr(nl + 1)));
+                }
+                userdata.p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_STYLE);
+            }
+        }
+    }
+
+    // Tests: UA_TESTTITLE=<name> saves the main menu at 3 s (env:snaps/<name>.ppm) and exits
+    if ( const char *tt = SDL_getenv("UA_TESTTITLE") )
+    {
+        // UA_TESTPRESS=<button id>: that button held down
+        if ( const char *press = SDL_getenv("UA_TESTPRESS") )
+            if ( userdata.titel_button )
+                userdata.titel_button->TestPressed = atoi(press);
+        if ( SDL_getenv("UA_TESTTIP") ) // with the tooltip of a button
+            userdata.p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_CAMPAIGN);
+        tt = SDL_getenv("UA_TESTTITLE"); // SDL_getenv shares its buffer
+        static uint32_t t0 = 0;
+        if ( !GFX::Engine.TileDump )
+            GFX::Engine.TileDump = new std::map<uint32_t, std::string>;
+        if ( userdata.EnvMode == ENVMODE_TITLE )
+        {
+            if ( !t0 )
+                t0 = SDL_GetTicks();
+            else if ( SDL_GetTicks() - t0 > 3000 )
+            {
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", tt) );
+                TestWriteTileDump(tt);
+                exit(0);
+            }
+        }
+    }
+
+    // Tests: UA_TESTMAP=<name> opens the campaign map (UA_TESTMAPCOOP=1: with the coop look),
+    // saves env:snaps/<name>.ppm at 3 s and exits
+    if ( const char *tm = SDL_getenv("UA_TESTMAP") )
+    {
+        static int stage = 0;
+        static uint32_t t0 = 0;
+        if ( stage == 0 && userdata.EnvMode == ENVMODE_TITLE )
+        {
+            if ( SDL_getenv("UA_TESTMAPCOOP") )
+                userdata.coopMap = true;
+            userdata.sub_bar_button->ShowScreen();
+            userdata.titel_button->HideScreen();
+            userdata.EnvMode = SDL_getenv("UA_TESTMAPTUT") ? ENVMODE_TUTORIAL : ENVMODE_SINGLEPLAY; // UA_TESTMAPTUT=1: the tutorial's
+            ypaworld->GameShellInitBkgMode(userdata.EnvMode);
+            stage = 1;
+            t0 = SDL_GetTicks();
+        }
+        else if ( stage == 1 && SDL_GetTicks() - t0 > 3000 )
+        {
+            GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", tm) );
+            exit(0);
+        }
+    }
+
+    // Tests: UA_TESTDEBRIEF=1 + UA_TESTDEBRIEFAT=<ms,ms,...> since the debriefing opens: saves
+    // env:snaps/<UA_TESTSHOT or debrief>_<i>.ppm at each and exits after the last. UA_TESTDEBRIEFCOOP=1: coop campaign
+    if ( const char *ta = SDL_getenv("UA_TESTDEBRIEFAT") )
+    {
+        static uint32_t t0 = 0;
+        static int idx = 0;
+        if ( ypaworld->GetLevelInfo().State == TLevelInfo::STATE_DEBRIEFING )
+        {
+            if ( !t0 )
+            {
+                t0 = SDL_GetTicks();
+                if ( SDL_getenv("UA_TESTDEBRIEFCOOP") )
+                    ypaworld->_gameWasCoopCampaign = true;
+            }
+            std::vector<int> ats;
+            for (const char *p = ta; *p; )
+            {
+                ats.push_back(atoi(p));
+                const char *c = strchr(p, ',');
+                if ( !c )
+                    break;
+                p = c + 1;
+            }
+            if ( idx < (int)ats.size() && (int)(SDL_GetTicks() - t0) > ats[idx] )
+            {
+                const char *shot = SDL_getenv("UA_TESTSHOT");
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_%d", shot ? shot : "debrief", idx) );
+                idx++;
+                if ( idx == (int)ats.size() )
+                    exit(0);
+            }
+        }
+    }
+
+    // Tests: UA_TESTBRIEF=N opens the briefing of level N (no video), saves at 8 s
+    // env:snaps/<UA_TESTSHOT or brief_N>.ppm and exits (for the briefing mock-ups)
+    if ( const char *tb = SDL_getenv("UA_TESTBRIEF") )
+    {
+        static int stage = 0;
+        static uint32_t t0 = 0;
+        int lvl = atoi(tb);
+        if ( stage == 0 && lvl > 0 && userdata.EnvMode == ENVMODE_TITLE )
+        {
+            userdata.sub_bar_button->ShowScreen();
+            userdata.titel_button->HideScreen();
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+            stage = 1;
+            t0 = SDL_GetTicks();
+        }
+        else if ( stage == 1 && SDL_GetTicks() - t0 > 1500 )
+        {
+            if ( ypaworld->InitBriefing(lvl) )
+            {
+                if ( ypaworld->_briefScreen.Stage == TBriefengScreen::STAGE_MOVIE )
+                    ypaworld->_briefScreen.Stage = TBriefengScreen::STAGE_LOADED;
+            }
+            stage = 2;
+            t0 = SDL_GetTicks();
+        }
+        else if ( stage == 2 && SDL_getenv("UA_TESTBRIEFPLAY") && SDL_GetTicks() - t0 > 3000 )
+        {
+            // UA_TESTBRIEFPLAY=1: Start Mission (as the briefing button); UA_TESTDUMPFRAMES=N saves the
+            // next N frames shown (env:snaps/f_NNN.ppm, quarter size)
+            if ( const char *df = SDL_getenv("UA_TESTDUMPFRAMES") )
+                System::TestDumpFrames = atoi(df);
+            userdata.envAction.action = EnvAction::ACTION_PLAY;
+            userdata.envAction.params[0] = lvl;
+            userdata.envAction.params[1] = lvl;
+            stage = 3;
+        }
+        else if ( stage == 2 && (int)(SDL_GetTicks() - t0) > (SDL_getenv("UA_TESTBRIEFAT") ? atoi(SDL_getenv("UA_TESTBRIEFAT")) : 8000) )
+        {
+            const char *shot = SDL_getenv("UA_TESTSHOT");
+            GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", shot ? shot : fmt::sprintf("brief_%d", lvl).c_str()) );
+            exit(0);
+        }
+    }
+
+    // COOP map: the host's pick (after its briefing) starts the level for both
+    if ( userdata.envAction.action == EnvAction::ACTION_PLAY && userdata.CoopMapActive() && userdata.isHost )
+    {
+        userdata.netLevelID = userdata.envAction.params[0];
+        userdata.netLevelName = ypaworld->GetLevelName(userdata.netLevelID);
+        log_netlog("COOP: the host starts level %d from the map\n", userdata.netLevelID);
+        userdata.sub_46DC1C(); // UAMSG_LOAD to the copilot, ACTION_NETPLAY here
+    }
+
     if ( userdata.envAction.action == EnvAction::ACTION_QUIT )
         return 0;
     else if ( userdata.envAction.action == EnvAction::ACTION_PLAY )
@@ -361,7 +979,29 @@ int ProcessMenuFrame()
 
         dword_513638 = 1;
 
+        // COOP: a briefing the host opened while I was still in my debriefing was never shown; the level
+        // starts anyway, so forget it (it opened by itself after the next debriefing, 11-11)
+        if ( ypaworld->_coopBriefPending )
+        {
+            log_netlog("COOP: briefing of level %d not shown, forgotten (the level starts)\n", ypaworld->_coopBriefPending);
+            ypaworld->_coopBriefPending = 0;
+        }
+
         ypaworld->CloseGameShell();
+
+        // Tests: UA_TESTSLOWLOAD=<ms>,<n>: the n-th net level starts loading that much later here (a slower machine:
+        // the copilots reach the host in another order than in the level before)
+        if ( const char *sl = SDL_getenv("UA_TESTSLOWLOAD") )
+        {
+            static int netLevels = 0;
+            netLevels++;
+            const char *at = strchr(sl, ',');
+            if ( netLevels == (at ? atoi(at + 1) : 1) )
+            {
+                ypa_log_out("TESTSLOWLOAD: net level #%d loads %d ms later\n", netLevels, atoi(sl));
+                SDL_Delay(atoi(sl));
+            }
+        }
 
         yw_arg161 v22;
         v22.lvlID = userdata.envAction.params[0];
@@ -437,8 +1077,18 @@ int ProcessNextFrame()
         userdata.ResetInputPeriod = false;
     }
 
-    input_states.Period++;
-    
+    // COOP: the original added 1 tick (1/1024 s) every frame here: the game ran faster than real time,
+    // the more the higher the fps (+7 % at 60, +15 % at 144) and the two coop machines drifted apart.
+    // The timer now never gives 0 (wintimer.cpp), so this is only a guard
+    if ( input_states.Period < 1 )
+        input_states.Period = 1;
+
+    // Tests: UA_TESTFIXEDDT=<ticks> -> every frame advances the game by exactly that (1024 ticks = 1 s):
+    // the same run every time, so two builds can be compared state by state (UA_TESTBENCH hash)
+    static const int fixedDt = SDL_getenv("UA_TESTFIXEDDT") ? atoi(SDL_getenv("UA_TESTFIXEDDT")) : 0;
+    if ( fixedDt > 0 )
+        input_states.Period = fixedDt;
+
     world_update_arg.DTime = input_states.Period;
     world_update_arg.field_8 = &input_states;
 
@@ -471,6 +1121,20 @@ int ProcessNextFrame()
 int init_classesLists_and_variables()
 {
     ypa_log__ypa_general_log();
+    log_install_crash_handler();
+
+    // Test of the crash log: "-crashtest" crashes on purpose
+    if ( System::FindCmdLineArg("-crashtest") >= 0 )
+    {
+        volatile int *p = NULL;
+        *p = 1;
+    }
+    if ( System::FindCmdLineArg("-crashtest2") >= 0 )
+    {
+        std::vector<int> v;
+        v.at(3) = 1; // uncaught std::out_of_range -> terminate
+    }
+
     init_d3dlog();
     init_dinputlog();
 
@@ -591,43 +1255,109 @@ int WinMain__sub0__sub0()
     return 1;
 }
 
+// COOP: first line of a file of one word (user.def), without the end of line
+static std::string FirstLineOf(FSMgr::FileHandle *f)
+{
+    std::string line;
+    if ( f )
+    {
+        f->ReadLine(&line);
+        while ( !line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ') )
+            line.pop_back();
+        delete f;
+    }
+    return line;
+}
+
+static bool SavedProfileExists(const std::string &name)
+{
+    if ( name.empty() )
+        return false;
+    FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("save:%s/user.txt", name), "r");
+    const bool ok = f != NULL;
+    delete f;
+    return ok;
+}
+
+void sub_44A1FC(NC_STACK_ypaworld *yw); // yw_func2.cpp
+
+// COOP 25-11: no profile at all to start with: a new one, as in "new game" (the game closed itself without a word)
+static void MakeFirstProfile(const std::string &name)
+{
+    ypa_log_out("Warning: no profile to start with, making a new one (%s)\n", name.c_str());
+    uaCreateDir("save:");
+    uaCreateDir(fmt::sprintf("save:%s", name));
+
+    for (TMapRegionInfo &mp : ypaworld->_globalMapRegions.MapRegions)
+    {
+        if ( mp.Status != TMapRegionInfo::STATUS_NONE && mp.Status != TMapRegionInfo::STATUS_NETWORK )
+            mp.Status = TMapRegionInfo::STATUS_DISABLED;
+    }
+    sub_44A1FC(ypaworld); // first level(s): env:levels.def
+
+    ypaworld->_maxRoboEnergy = 0;
+    ypaworld->_maxReloadConst = 0;
+    ypaworld->_playersStats.fill(World::TPlayerStatus());
+    ypaworld->_beamEnergyCapacity = ypaworld->_beamEnergyStart;
+    ypaworld->_levelInfo.JodieFoster.fill(0);
+
+    // sound and video as the game brings them (SDU7); the rest of userdata is still empty here
+    userdata.soundVolume = userdata.musicVolume = 127;
+    userdata.soundFlags |= World::SF_CDSOUND;
+    userdata.GFXFlags |= World::GFX_FLAG_FARVIEW | World::GFX_FLAG_SKYRENDER | World::GFX_FLAG_SOFTMOUSE | World::GFX_FLAG_16BITTEXTURE;
+    userdata.enemyIndicator = true;
+    userdata.fxnumber = 16;
+
+    userdata.UserName = name;
+    if ( !ypaworld->SaveSettings(&userdata, fmt::sprintf("%s/user.txt", name), World::SDF_ALL) )
+        ypa_log_out("Warning! Error while saving user data for %s\n", name.c_str());
+
+    for (const ProfilesNode &p : userdata.profiles)
+        if ( !StriCmp(p.name, name) )
+            return;
+    userdata.profiles.emplace_back();
+    userdata.profiles.back().name = name;
+}
+
 int yw_initGameWithSettings()
 {
-    FSMgr::FileHandle *user_def = uaOpenFileAlloc("env:user.def", "r");
-
-    std::string settingsFileName;
-
-    if ( user_def )
-    {
-        std::string line;
-        user_def->ReadLine(&line);
-
-        settingsFileName = fmt::sprintf("save:%s/user.txt", line);
-
-        FSMgr::FileHandle *user_txt = uaOpenFileAlloc(settingsFileName, "r");
-
-        if ( user_txt )
-        {
-            delete user_txt;
-
-            userdata.UserName = line;
-            settingsFileName = fmt::sprintf("%s/user.txt", line);
-        }
-        else
-        {
-            ypa_log_out("Warning: default user file doesn't exist (%s)\n", settingsFileName.c_str());
-            settingsFileName = fmt::sprintf("sdu7/user.txt");
-            userdata.UserName = "SDU7";
-        }
-
-        delete user_def;
-    }
-    else
-    {
-        settingsFileName = fmt::sprintf("sdu7/user.txt");
-        userdata.UserName = "SDU7";
+    // COOP 25-11: the profile of this campaign's user.def; if it is not there, SDU7 (only the Resistance has it),
+    // the commander of the Resistance's user.def, or any other of this campaign
+    const std::string wanted = FirstLineOf( uaOpenFileAlloc("env:user.def", "r") );
+    if ( wanted.empty() )
         ypa_log_out("Warning: No default user set\n");
+
+    std::string user = wanted;
+    if ( !SavedProfileExists(user) )
+    {
+        if ( !wanted.empty() )
+            ypa_log_out("Warning: default user file doesn't exist (save:%s/user.txt)\n", wanted.c_str());
+
+        user = "SDU7";
+        if ( !SavedProfileExists(user) )
+            user = FirstLineOf( FSMgr::iDir::openFileAlloc("env/user.def", "r") );
+        if ( !SavedProfileExists(user) )
+        {
+            user.clear();
+            for (const ProfilesNode &p : userdata.profiles)
+            {
+                if ( SavedProfileExists(p.name) )
+                {
+                    user = p.name;
+                    break;
+                }
+            }
+        }
+        if ( user.empty() )
+        {
+            user = wanted.empty() ? std::string("NEWUSER") : wanted;
+            MakeFirstProfile(user);
+        }
+        ypa_log_out("Starting with the profile %s\n", user.c_str());
     }
+
+    userdata.UserName = user;
+    const std::string settingsFileName = fmt::sprintf("%s/user.txt", user);
 
     userdata.diskListActiveElement = -1;
 
@@ -688,7 +1418,7 @@ void sub_4113E8()
 
 int WinMain__sub0__sub1()
 {
-    buildDate = "Jul 09 1998  23:52:47";
+    buildDate = "COOP " UA_COOP_VERSION; // COOP: the host and the copilot need the same exe (checked on join)
 //    strcpy(buildDate, __DATE__);
 //    strcat(buildDate, " ");
 //    strcat(buildDate, __TIME__);
@@ -696,6 +1426,18 @@ int WinMain__sub0__sub1()
     ypaworld = Nucleus::CInit<NC_STACK_ypaworld>( { {NC_STACK_ypaworld::YW_ATT_BUILD_DATE, std::string(buildDate)} } );
     
     Gui::UA::yw = ypaworld;
+    if ( ypaworld )
+    {
+        ypaworld->_campaignEnv = campaignEnvAtStart;
+        // Test: "-campaign Ghor_env" switches to that campaign on entering the campaign map
+        // (as if the final level had been won). "-campaign base" goes back to the Resistance.
+        int32_t ci = System::FindCmdLineArg("-campaign");
+        if ( ci < 0 )
+            ci = System::FindCmdLineArg("-campana"); // before 27-11
+        std::vector<std::string> &cl = System::GetCmdLineArray();
+        if ( ci >= 0 && ci + 1 < (int32_t)cl.size() )
+            ypaworld->_campaignNext = cl[ci + 1];
+    }
     
     if ( !ypaworld )
     {
@@ -771,7 +1513,22 @@ void HandleMods()
     // Make sure save and env created in mod dir and complete replace it
     FSMgr::iDir::GetRoot()->addNode( mod->MakeDir("save") );
     FSMgr::iDir::GetRoot()->addNode( mod->MakeDir("env") );
-    
+
+    // COOP: the same for Metropolis Dawn's campaigns (Ghor_env/Taer_env assign save = Ghorsave/Taersave):
+    // their profiles, settings and logs stay in the mod and never mix with the game's own folders.
+    // The env dirs only when the mod brings its own copy (they hold assign.txt, levels.def...)
+    for (const char *d : {"Ghorsave", "Taersave", "Ghor_env", "Taer_env"})
+    {
+        bool isSave = !StriCmp(d, "Ghorsave") || !StriCmp(d, "Taersave");
+        FSMgr::iNode *mine = mod->getNode(d);
+        if ( !mine && isSave && FSMgr::iDir::GetRoot()->getNode(d) )
+            mine = mod->MakeDir(d);
+        if ( !mine || mine->getType() != FSMgr::iNode::NTYPE_DIR )
+            continue;
+        FSMgr::iDir::GetRoot()->Detach(d);
+        FSMgr::iDir::GetRoot()->addNode( mine );
+    }
+
     FSMgr::iDir::GetRoot()->Override( mod );
     
     delete mod;
@@ -785,8 +1542,35 @@ int WinMain__sub0()
     {
         std::vector<std::string> &cmdl = System::GetCmdLineArray();
         int32_t i = System::FindCmdLineArg("-env");
+        std::string envDir;
         if (i >= 0 && i + 1 < (int32_t)cmdl.size())
-            Common::Env.SetPrefix("env", cmdl[i + 1]);
+            envDir = cmdl[i + 1];
+        else
+        {
+            // Metropolis Dawn: start in the campaign we were playing (yw_func2.cpp SwitchCampaign)
+            FSMgr::FileHandle *cf = FSMgr::iDir::openFileAlloc("env/coop_campaign.txt", "r");
+            if ( cf )
+            {
+                cf->ReadLine(&envDir);
+                while ( !envDir.empty() && (envDir.back() == '\r' || envDir.back() == '\n' || envDir.back() == ' ') )
+                    envDir.pop_back();
+                delete cf;
+                // Only if that campaign is there
+                FSMgr::FileHandle *as = envDir.empty() ? NULL : FSMgr::iDir::openFileAlloc(envDir + "/assign.txt", "r");
+                if ( !as )
+                    envDir.clear();
+                delete as;
+                // COOP 25-11: and with a profile to play it; otherwise the Resistance
+                if ( !envDir.empty() && !NC_STACK_ypaworld::CampaignCanStart(envDir) )
+                {
+                    ypa_log_out("CAMPAIGN: no profile of %s to start with, starting in the Resistance\n", envDir.c_str());
+                    envDir.clear();
+                }
+            }
+        }
+        if ( !envDir.empty() )
+            Common::Env.SetPrefix("env", envDir);
+        campaignEnvAtStart = envDir;
 
         if ( WinMain__sub0__sub1() )
             return 1;
@@ -798,11 +1582,221 @@ int WinMain__sub0()
 
 uint32_t maxTicks = 1000/60; // init on 60FPS
 
+// COOP 27-11: our own copies (the players) are the Standalone Package + mods\coop, with OUR exe in the
+// game folder as well (the old layout's, that the earlier updater relaunches): started from there it only
+// launches mods\coop\UA_coop.exe with the same arguments. A public install has OpenUA's own exe there, so this
+// never runs for anyone else. UA_NOREDIRECT=1: no (tests that run the exe of a folder made from another one)
+static void RedirectToInstalledMod()
+{
+#ifdef _WIN32
+    if ( System::FindCmdLineArg("-mod") >= 0 || SDL_getenv("UA_NOREDIRECT") )
+        return;
+    wchar_t self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if ( n == 0 || n >= MAX_PATH )
+        return;
+    std::wstring dir(self, n);
+    size_t sl = dir.find_last_of(L"\\/");
+    if ( sl == std::wstring::npos )
+        return;
+    dir.resize(sl);
+    // already the mod's exe (…\mods\<name>\): StartAsInstalledMod
+    size_t up = dir.find_last_of(L"\\/");
+    if ( up != std::wstring::npos )
+    {
+        std::wstring parent = dir.substr(0, up);
+        size_t pp = parent.find_last_of(L"\\/");
+        if ( _wcsicmp(parent.substr(pp == std::wstring::npos ? 0 : pp + 1).c_str(), L"mods") == 0 )
+            return;
+    }
+    std::wstring target = dir + L"\\mods\\coop\\UA_coop.exe";
+    if ( GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES )
+        return;
+
+    // the same arguments: what follows the program in the command line
+    std::wstring args;
+    const wchar_t *cl = GetCommandLineW();
+    bool quoted = false;
+    for ( ; *cl && (quoted || (*cl != L' ' && *cl != L'\t')); cl++ )
+        if ( *cl == L'"' )
+            quoted = !quoted;
+    args = cl;
+    std::wstring cmd = L"\"" + target + L"\"" + args;
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if ( CreateProcessW(target.c_str(), buf.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) )
+    {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        exit(0);
+    }
+#endif
+}
+
+// COOP: installed as an OpenUA mod (<game>/mods/<name>/UA_coop.exe with its own DLLs) the exe can be
+// started with a double click: without -mod, if it sits in a "mods" folder it moves to the game folder
+// and loads itself as the mod <name> (HandleMods). Anywhere else nothing changes.
+static void StartAsInstalledMod()
+{
+    if ( System::FindCmdLineArg("-mod") >= 0 )
+        return;
+
+    char *bp = SDL_GetBasePath();
+    if ( !bp )
+        return;
+    std::string base = bp;
+    SDL_free(bp);
+
+    while ( !base.empty() && (base.back() == '\\' || base.back() == '/') )
+        base.pop_back();
+    size_t p = base.find_last_of("\\/");
+    if ( p == std::string::npos )
+        return;
+    std::string name = base.substr(p + 1);
+    std::string parent = base.substr(0, p);
+    size_t q = parent.find_last_of("\\/");
+    if ( name.empty() || q == std::string::npos || StriCmp(parent.substr(q + 1), "mods") )
+        return;
+    std::string game = parent.substr(0, q);
+
+#ifdef _WIN32
+    // SDL gives UTF-8: wide call, the folder may have accents
+    std::wstring wgame(game.size() + 1, L'\0');
+    int n = MultiByteToWideChar(CP_UTF8, 0, game.c_str(), -1, &wgame[0], (int)wgame.size());
+    if ( n <= 0 || !SetCurrentDirectoryW(wgame.c_str()) )
+        return;
+#else
+    if ( chdir(game.c_str()) != 0 )
+        return;
+#endif
+    System::AddCmdLine("-mod");
+    System::AddCmdLine(name);
+}
+
+// COOP: a mod keeps its own profiles, settings and logs (HandleMods detaches the game's). The first time,
+// the mod gets a copy of the game's ENV, SAVE and Metropolis Dawn folders (assign.txt, startup.def,
+// settings.tmp, the default profiles...): the mod's zip carries none of the game's files and the game's
+// own folders are only read, never written
+#ifdef _WIN32
+static bool CopyDirTree(const std::wstring &from, const std::wstring &to)
+{
+    if ( !CreateDirectoryW(to.c_str(), NULL) && GetLastError() != ERROR_ALREADY_EXISTS )
+        return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((from + L"\\*").c_str(), &fd);
+    if ( h == INVALID_HANDLE_VALUE )
+        return true;
+    do
+    {
+        std::wstring n = fd.cFileName;
+        if ( n == L"." || n == L".." )
+            continue;
+        if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+            CopyDirTree(from + L"\\" + n, to + L"\\" + n);
+        else
+            CopyFileW((from + L"\\" + n).c_str(), (to + L"\\" + n).c_str(), TRUE);
+    } while ( FindNextFileW(h, &fd) );
+    FindClose(h);
+    return true;
+}
+#endif
+
+static void SeedModFolders()
+{
+#ifdef _WIN32
+    std::vector<std::string> &cmdl = System::GetCmdLineArray();
+    int32_t i = System::FindCmdLineArg("-mod");
+    if ( i < 0 || i + 1 >= (int32_t)cmdl.size() || cmdl[i + 1].empty() )
+        return;
+
+    std::wstring name(cmdl[i + 1].size() + 1, L'\0');
+    if ( MultiByteToWideChar(CP_UTF8, 0, cmdl[i + 1].c_str(), -1, &name[0], (int)name.size()) <= 0 )
+        return;
+    name.resize(wcslen(name.c_str()));
+    std::wstring mod = L"mods\\" + name;
+    DWORD m = GetFileAttributesW(mod.c_str());
+    if ( m == INVALID_FILE_ATTRIBUTES || !(m & FILE_ATTRIBUTE_DIRECTORY) )
+        return;
+
+    for (const wchar_t *d : {L"ENV", L"SAVE", L"Ghor_env", L"Taer_env", L"Ghorsave", L"Taersave"})
+    {
+        DWORD src = GetFileAttributesW(d), dst = GetFileAttributesW((mod + L"\\" + d).c_str());
+        if ( src == INVALID_FILE_ATTRIBUTES || !(src & FILE_ATTRIBUTE_DIRECTORY) || dst != INVALID_FILE_ATTRIBUTES )
+            continue;
+        CopyDirTree(d, mod + L"\\" + d);
+        // The game's logs are not ours
+        for (const wchar_t *log : {L"ypa_log.txt", L"d3dlog.txt", L"dinplog.txt", L"sdlInputLog.txt"})
+            DeleteFileW((mod + L"\\" + d + L"\\" + log).c_str());
+    }
+#endif
+}
+
+// COOP 27-11: our files had Spanish names until 27-11; the old ones are renamed once, on start (before the
+// folders are scanned), so the rest of the code only knows the English names. Never over an existing file.
+static void RenameOldFiles()
+{
+#ifdef _WIN32
+    std::string base;
+    {
+        std::vector<std::string> &cmdl = System::GetCmdLineArray();
+        int32_t i = System::FindCmdLineArg("-mod");
+        if ( i >= 0 && i + 1 < (int32_t)cmdl.size() )
+            base = "mods\\" + cmdl[i + 1] + "\\";
+    }
+    auto ren = [](const std::string &from, const std::string &to)
+    {
+        if ( GetFileAttributesA(from.c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(to.c_str()) == INVALID_FILE_ATTRIBUTES )
+            MoveFileA(from.c_str(), to.c_str());
+    };
+    // settings of this machine: in ENV (or, older still, in the campaigns' env: uaOpenMachineFile)
+    for ( const char *env : {"ENV\\", "Ghor_env\\", "Taer_env\\"} )
+    {
+        const std::string d = base + env;
+        ren(d + "coop_campana.txt", d + "coop_campaign.txt");
+        ren(d + "coop_campana_max.txt", d + "coop_campaign_max.txt");
+        ren(d + "coop_escala.txt", d + "coop_display.txt");
+        ren(d + "coop_dificultad.txt", d + "coop_difficulty.txt");
+        ren(d + "coop_estacion.txt", d + "coop_station.txt");
+        ren(d + "coop_red.txt", d + "coop_network.txt");
+        ren(d + "ypa_crash_pendiente.txt", d + "ypa_crash_pending.txt");
+        ren(d + "ypa_log_anterior.txt", d + "ypa_log_previous.txt");
+        for ( int n = 0; n < 30; n++ )
+            ren(d + "ypa_log_anterior_" + std::to_string(n) + ".txt", d + "ypa_log_previous_" + std::to_string(n) + ".txt");
+        ren(d + "logs\\pendiente_envio.bin", d + "logs\\pending_send.bin");
+    }
+    // per commander (save/<name>/, the Resistance's save folder)
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((base + "SAVE\\*").c_str(), &fd);
+    if ( h != INVALID_HANDLE_VALUE )
+    {
+        do
+        {
+            std::string n = fd.cFileName;
+            if ( n == "." || n == ".." || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) )
+                continue;
+            const std::string d = base + "SAVE\\" + n + "\\";
+            ren(d + "coop_campana.txt", d + "coop_campaign.txt");
+            ren(d + "coop_campana_max.txt", d + "coop_campaign_max.txt");
+        } while ( FindNextFileA(h, &fd) );
+        FindClose(h);
+    }
+#endif
+}
+
 int main(int argc, char *argv[])
 {
     for(int i = 0; i < argc; ++i)
         System::AddCmdLine( std::string(argv[i]) );
-    
+
+    RedirectToInstalledMod();
+    StartAsInstalledMod();
+    SeedModFolders();
+    RenameOldFiles();
+
     System::IniConf::Init();
     FSMgr::iDir::setBaseDir("");
     
@@ -820,6 +1814,8 @@ int main(int argc, char *argv[])
     System::Movie.Init();
     
     Gui::UA::Init();
+
+    CoopUpdate::Init(); // copies for the other players: look for a new version
 
     if ( !WinMain__sub0() )
         return 0;
@@ -868,43 +1864,43 @@ int main(int argc, char *argv[])
 //    int fps = 0;
 //    uint32_t fpstick = SDL_GetTicks() + 1000;
 
+    GFX::Engine.ApplyFrameRate(); // COOP: VSync / Max FPS of the Options screen
+
+    // COOP: frame limiter on the performance counter (it counted whole ms: 144 gave ~166 fps)
+    const uint64_t pfreq = SDL_GetPerformanceFrequency();
+#ifdef _WIN32
+    timeBeginPeriod(1); // 1 ms sleeps (else SDL_Delay(1) can take up to 15 ms and the limiter falls short)
+#endif
+    (void)ticks;
+    (void)pfreq;
+
     while ( true )
     {
-
-        if (GFX::Engine.FpsMaxTicks == 0)
+        // UA_TESTCRASHAFTER=s: a crash after s seconds; UA_TESTHANGAFTER=s: 25 s without events (the crash log
+        // and the hang watcher, log.cpp)
+        static const uint32_t testCrash = SDL_getenv("UA_TESTCRASHAFTER") ? atoi(SDL_getenv("UA_TESTCRASHAFTER")) * 1000 : 0;
+        static uint32_t testHang = SDL_getenv("UA_TESTHANGAFTER") ? atoi(SDL_getenv("UA_TESTHANGAFTER")) * 1000 : 0;
+        if ( testCrash && SDL_GetTicks() > testCrash )
         {
-            if ( !ProcessNextFrame() )
-                break;
-
-            if ( System::ProcessEvents() )
-                break;
+            volatile int *volatile nothing = NULL; // the compiler must not see it coming
+            *nothing = 1;
         }
-        else
+        if ( testHang && SDL_GetTicks() > testHang )
         {
-            uint32_t curTick = SDL_GetTicks();
-
-            if (curTick >= ticks)
-            {
-                if ( !ProcessNextFrame() )
-                    break;
-
-                if ( System::ProcessEvents() )
-                    break;
-
-                ticks = curTick;
-
-                uint32_t diffTick = SDL_GetTicks() - curTick;
-
-                if (diffTick < GFX::Engine.FpsMaxTicks)
-                {
-                    uint16_t delay = GFX::Engine.FpsMaxTicks - diffTick;
-                    ticks += delay;
-                    SDL_Delay(delay);
-                }
-            }
-            else
-                SDL_Delay(1);
+            testHang = 0;
+            SDL_Delay(25000);
         }
+
+        if ( !ProcessNextFrame() )
+            break;
+
+        // COOP: frame pacing (GFXEngine::PaceFrameStart / PacePresent): wait here only until the next frame
+        // has to start, then read the input; the rest of the wait goes right before the swap (even images)
+        GFX::Engine.PaceFrameStart();
+
+        if ( System::ProcessEvents() )
+            break;
+
 
 //        fps++;
 //        if (SDL_GetTicks() > fpstick)
@@ -922,6 +1918,8 @@ int main(int argc, char *argv[])
     Gui::UA::Deinit();
     
     System::Deinit();
+
+    CoopUpdate::RelaunchIfPending(); // after an in-game update: start the new exe
 
     return 0;
 }

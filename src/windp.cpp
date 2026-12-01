@@ -5,10 +5,13 @@
 #include "includes.h"
 #include "system/inpt.h"
 #include "windp.h"
+#include "netdiag.h"
 #include "button.h"
 #include "yw_net.h"
 #include "system/inivals.h"
 #include "locale/locale.h"
+#include "netupnp.h"
+#include "coopupdate.h"
 
 const char *SERV_STR = "UA:SOURCE TEST NETWORK";
 
@@ -26,6 +29,9 @@ size_t NC_STACK_windp::Init(IDVList &stak)
     System::IniConf::ReadFromNucleusIni();
     guaranteed_md = System::IniConf::NetGmode.Get<int>();
     version_check = System::IniConf::NetVersionCheck.Get<bool>();
+    _port = System::IniConf::NetPort.Get<int>();
+    if ( _port <= 0 || _port > 65535 )
+        _port = 61234;
     debug = System::IniConf::GameDebug.Get<bool>();
     return 1;
 }
@@ -121,7 +127,7 @@ size_t NC_STACK_windp::GetMode()
 
 void NC_STACK_windp::SetWantedName(const std::string &name)
 {
-    _myName = name;
+    _myName = name.substr(0, ZNDNET_USER_NAME_MAX); // as netlib does with the others' (the host's own was kept whole)
 }
 
 std::string NC_STACK_windp::GetMyName()
@@ -131,72 +137,180 @@ std::string NC_STACK_windp::GetMyName()
 
 bool NC_STACK_windp::Connect(const std::string &connString)
 {
-    if (connType != 2)
+    if ( !ConnectStart(connString) )
         return false;
-    
-    IPaddress server;
-    if ( SDLNet_ResolveHost(&server, connString.c_str(), 61234) != 0)
-        return false;
-    
-    zcli->Start(_myName, server);
-    
-    uint32_t deadTime = SDL_GetTicks() + CONF_CONN_WAIT;
-    bool waitConn = true;
-    
-    while (waitConn)
+
+    while ( true )
     {
         SDL_Delay(5);
+        int r = ConnectPoll();
+        if ( r != 0 )
+            return r > 0;
+    }
+}
 
-        if (SDL_GetTicks() > deadTime)
-        {
-            zcli->Stop();
-            return false;
-        }
-        
-        for(ZNDNet::Event *evt = zcli->Events_PopSystem(); evt != NULL; evt = zcli->Events_PopSystem())
-        {
-            switch( evt->type )
-            {
-                case ZNDNet::EVENT_CONNECTED:
-                    {
-                        ZNDNet::EventNameID *dat = (ZNDNet::EventNameID *)evt;
-                        _myName = dat->name;
-                        _hasLobby = dat->value == 1 ? true : false;
-                        _myID = dat->id;
-                        
-                        if (_hasLobby)
-                            waitConn = false;
-                    }
-                    break;
-                
-                case ZNDNet::EVENT_SESSION_JOIN:
-                {
-                    ZNDNet::EventNameID *dat = (ZNDNet::EventNameID *)evt;
-                    _sesID = dat->id;
-                    _sesName = dat->name;
-                    waitConn = false;
-                }
-                break;
+// COOP 24-11: "a.b.c.d" with a part over 255 or missing went to the name lookup and failed after a long wait
+static bool LooksLikeBadIPv4(const std::string &host)
+{
+    if ( host.empty() || host.find_first_not_of("0123456789.") != std::string::npos )
+        return false; // a name: the lookup says
+    int parts = 0;
+    size_t p = 0;
+    while ( true )
+    {
+        size_t d = host.find('.', p);
+        std::string part = host.substr(p, d == std::string::npos ? std::string::npos : d - p);
+        if ( part.empty() || part.size() > 3 || atoi(part.c_str()) > 255 )
+            return true;
+        parts++;
+        if ( d == std::string::npos )
+            break;
+        p = d + 1;
+    }
+    return parts != 4;
+}
 
-                case ZNDNet::EVENT_DISCONNECT:
-                case ZNDNet::EVENT_CONNERR:
-                    {
-                        zcli->Stop();
-                        return false;
-                    }
-                    break;
-                    
-                default:
-                    break;
-            }
-            delete evt;
-        }
+bool NC_STACK_windp::ConnectStart(const std::string &connString)
+{
+    _connErr.clear();
+    _connWaiting = false;
+
+    if (connType != 2)
+    {
+        _connErr = "No network.";
+        return false;
     }
     
+    // "host" or "host:port" (the host's net.port, if not the default)
+    std::string hostName = connString;
+    int port = _port;
+    size_t colon = connString.rfind(':');
+    if ( colon != std::string::npos && connString.find(':') == colon )
+    {
+        int p = atoi(connString.c_str() + colon + 1);
+        if ( p > 0 && p <= 65535 )
+            port = p;
+        else
+        {
+            _connErr = "Bad port number.";
+            return false;
+        }
+        hostName = connString.substr(0, colon);
+    }
+
+    if ( LooksLikeBadIPv4(hostName) )
+    {
+        _connErr = "That is not a valid IP address.";
+        return false;
+    }
+
+    IPaddress server;
+    if ( SDLNet_ResolveHost(&server, hostName.c_str(), port) != 0)
+    {
+        _connErr = "Unknown address.";
+        return false;
+    }
+    
+    _connLost = false;
+    zcli->Start(_myName, server);
+    
+    _connDeadTime = SDL_GetTicks() + CONF_CONN_WAIT;
+    _connWaiting = true;
+    // COOP: both are needed and may come in any order, or one of them lost and repeated by the host. Going on
+    // with only "you are in the session", I did not know who I was and stayed in the IP screen, connected
+    _connGotConnected = false;
+    _connGotJoined = false;
+    return true;
+}
+
+int NC_STACK_windp::ConnectMsLeft() const
+{
+    if ( !_connWaiting )
+        return 0;
+    int left = (int32_t)(_connDeadTime - SDL_GetTicks());
+    return left > 0 ? left : 0;
+}
+
+void NC_STACK_windp::ConnectCancel()
+{
+    if ( !_connWaiting )
+        return;
+    _connWaiting = false;
+    if ( zcli ) // COOP 27-11: Reset may have deleted it already (Esc while connecting: crash)
+        zcli->Stop();
+}
+
+int NC_STACK_windp::ConnectPoll()
+{
+    if ( !_connWaiting || !zcli )
+    {
+        _connWaiting = false;
+        return -1;
+    }
+
+    bool waitConn = true;
+
+    for(ZNDNet::Event *evt = zcli->Events_PopSystem(); evt != NULL; evt = zcli->Events_PopSystem())
+    {
+        switch( evt->type )
+        {
+            case ZNDNet::EVENT_CONNECTED:
+                {
+                    ZNDNet::EventNameID *dat = (ZNDNet::EventNameID *)evt;
+                    _myName = dat->name;
+                    _hasLobby = dat->value == 1 ? true : false;
+                    _myID = dat->id;
+                    _connGotConnected = true;
+                    if (_hasLobby || _connGotJoined)
+                        waitConn = false;
+                }
+                break;
+            
+            case ZNDNet::EVENT_SESSION_JOIN:
+            {
+                ZNDNet::EventNameID *dat = (ZNDNet::EventNameID *)evt;
+                _sesID = dat->id;
+                _sesName = dat->name;
+                _connGotJoined = true;
+                if ( _connGotConnected )
+                    waitConn = false;
+            }
+            break;
+
+            case ZNDNet::EVENT_DISCONNECT:
+            case ZNDNet::EVENT_CONNERR:
+                {
+                    delete evt;
+                    _connWaiting = false;
+                    zcli->Stop();
+                    _connErr = "The connection was refused.";
+                    return -1;
+                }
+                break;
+                
+            default:
+                break;
+        }
+        delete evt;
+    }
+
+    if ( waitConn )
+    {
+        if ( (int32_t)(SDL_GetTicks() - _connDeadTime) > 0 )
+        {
+            _connWaiting = false;
+            zcli->Stop();
+            _connErr = fmt::sprintf("No answer in %d s: check the IP.", CONF_CONN_WAIT / 1000);
+            return -1;
+        }
+        return 0;
+    }
+
+    _connWaiting = false;
     ReloadUsersList();
     ReloadSessionsList();
     
-    return true;
+    return 1;
 }
 
 bool NC_STACK_windp::IsConnected()
@@ -229,8 +343,11 @@ bool NC_STACK_windp::Host(const std::string &gameName, int playerNum)
     if (connType != 1)
         return false;
     
-    zhost->Start(_myName, 61234, gameName, playerNum);
+    zhost->Start(_myName, _port, gameName, playerNum);
     _myID = zhost->GetMyID();
+
+    if ( !SDL_getenv("UA_TESTNOUPNP") ) // (tests: the router is left alone)
+        NetUpnp::Start(_port); // open the port on the router and find the public IP
     
     ReloadUsersList();
     return true;
@@ -414,14 +531,129 @@ size_t NC_STACK_windp::QueueBroadcast(void *data, size_t dataSize, bool garantee
     return dataSize;
 }
 
+static const size_t ORDER_HEADER = sizeof(uint32_t);
+static const uint32_t ORDER_HOLD_MS = 5000; // what is missing was given up by the other side, or it is taking too long
+
+uint32_t NC_STACK_windp::OrderNext(uint64_t recipient)
+{
+    uint32_t &n = _orderOut[recipient];
+    return ++n;
+}
+
+// Every game message goes with a number in front: 0 = no order
+void NC_STACK_windp::OrderSendTo(uint64_t id, void *data, size_t dataSize, bool garantee)
+{
+    // The host numbers per recipient, so sending to one leaves no hole for the others: always in order (coop4,
+    // 17-11: with three or four players there was no order at all and after a cut a unit's release came before its
+    // death -> "Drastic Error"). A client with more than two players: the original way, with no order (its
+    // broadcast and what it sends to one player share the counter and would leave holes)
+    const bool ordered = garantee && (zhost || _rawUsers.size() <= 2);
+    const uint32_t order = ordered ? OrderNext(zcli ? 0 : id) : 0;
+
+    std::vector<uint8_t> out(ORDER_HEADER + dataSize);
+    std::memcpy(out.data(), &order, ORDER_HEADER);
+    std::memcpy(out.data() + ORDER_HEADER, data, dataSize);
+    zcon->SendData(id, out.data(), out.size(), (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+}
+
 size_t NC_STACK_windp::BroadcastLowLevel(void *data, size_t dataSize, bool garantee)
 {
     if (!zcon)
         return 0;
-    
-    zcon->BroadcastData(data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
-    
+
+    if ( !_bcExclude.empty() || zhost )
+    {
+        // one by one to everybody else (COOP join in progress: not to that one)
+        for (size_t i = 0; i < _rawUsers.size(); i++)
+        {
+            if ( (int32_t)i == _myIndex || !StriCmp(_rawUsers[i].name, _bcExclude) )
+                continue;
+
+            OrderSendTo(_rawUsers[i].ID, data, dataSize, garantee);
+        }
+        return dataSize;
+    }
+
+    // (a client: the list of players may not have come yet; its only other one is the host)
+    const uint32_t order = (garantee && zcli && _rawUsers.size() <= 2) ? OrderNext(0) : 0;
+    std::vector<uint8_t> out(ORDER_HEADER + dataSize);
+    std::memcpy(out.data(), &order, ORDER_HEADER);
+    std::memcpy(out.data() + ORDER_HEADER, data, dataSize);
+    zcon->BroadcastData(out.data(), out.size(), (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+
     return dataSize;
+}
+
+void NC_STACK_windp::OrderReceive(uint64_t from, windp_recvMsg &&msg)
+{
+    uint32_t order = 0;
+    std::memcpy(&order, msg._data.data(), ORDER_HEADER);
+    msg._data.erase(msg._data.begin(), msg._data.begin() + ORDER_HEADER);
+    msg.data = msg._data.data();
+    msg.size = msg._data.size();
+
+    OrderedIn &in = _orderIn[from];
+
+    if ( order == 0 || order < in.next ) // no order, or late: given up waiting for it
+    {
+        if ( order != 0 )
+            log_netlog("NETORDER: %u came late (waiting for %u)\n", order, in.next);
+        _orderReady.push_back(std::move(msg));
+        return;
+    }
+
+    const bool wasEmpty = in.held.empty();
+    if ( wasEmpty )
+        in.heldSince = SDL_GetTicks();
+    in.held.emplace(order, std::move(msg));
+
+    for ( auto it = in.held.find(in.next); it != in.held.end(); it = in.held.find(in.next) )
+    {
+        _orderReady.push_back(std::move(it->second));
+        in.held.erase(it);
+        in.next++;
+        in.heldSince = SDL_GetTicks();
+    }
+
+    if ( wasEmpty && !in.held.empty() )
+        in.holeSince = SDL_GetTicks();
+    else if ( !wasEmpty && in.held.empty() )
+        NetDiag::OrderHole(SDL_GetTicks() - in.holeSince);
+}
+
+void NC_STACK_windp::OrderExpire()
+{
+    const uint32_t now = SDL_GetTicks();
+    for ( auto &p : _orderIn )
+    {
+        OrderedIn &in = p.second;
+        if ( in.held.empty() || now - in.heldSince < ORDER_HOLD_MS )
+            continue;
+
+        log_netlog("NETORDER: gave up waiting for %u, going on with %u (%d held)\n", in.next, in.held.begin()->first, (int)in.held.size());
+        in.next = in.held.begin()->first;
+        for ( auto it = in.held.find(in.next); it != in.held.end(); it = in.held.find(in.next) )
+        {
+            _orderReady.push_back(std::move(it->second));
+            in.held.erase(it);
+            in.next++;
+        }
+        NetDiag::OrderGiveUp();
+        if ( in.held.empty() )
+            NetDiag::OrderHole(now - in.holeSince);
+        else
+            in.holeSince = now; // another hole behind
+        in.heldSince = now;
+    }
+}
+
+void NC_STACK_windp::SetBroadcastExclude(const std::string &name)
+{
+    // Starting: what is already queued is held back from that player too.
+    // Ending: what was queued meanwhile still skips it.
+    if ( name.empty() )
+        FlushBroadcastBuffer();
+    _bcExclude = name;
 }
 
 size_t NC_STACK_windp::SendLowLevel(void *data, size_t dataSize, const std::string &recvID, bool garantee)
@@ -433,13 +665,32 @@ size_t NC_STACK_windp::SendLowLevel(void *data, size_t dataSize, const std::stri
     if (!id)
         return 0;
 
-    zcon->SendData(id, data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+    OrderSendTo(id, data, dataSize, garantee);
  
     return dataSize;
 }
 
 bool NC_STACK_windp::Recv(windp_recvMsg *recv)
 {
+    OrderExpire();
+
+    if ( !_orderReady.empty() && !_orderHoldLoad )
+    {
+        windp_recvMsg &first = _orderReady.front();
+        if ( first.senderName.empty() )
+            first.senderName = GetUserName(first.from);
+
+        // without the name of the sender the game takes it as nobody's: the list of players is on its way
+        if ( !first.senderName.empty() || SDL_GetTicks() - first.since > ORDER_HOLD_MS )
+        {
+            *recv = std::move(first);
+            recv->data = recv->_data.data();
+            recv->size = recv->_data.size();
+            _orderReady.pop_front();
+            return true;
+        }
+    }
+
     ZNDNet::Event *evt = zcon->Events_Pop(); 
     
     if (!evt)
@@ -485,6 +736,7 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
             
             recv->msgType = RECVMSG_DESTROYPLAYER;
             recv->senderName = dat->name;
+            recv->leaveType = (int)dat->value;
         }
         break;
         
@@ -492,12 +744,15 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
         {
             ZNDNet::EventData *dat = (ZNDNet::EventData *)evt;
             
-            recv->msgType = RECVMSG_NORMAL;
-            recv->_data.assign(dat->data, dat->data + dat->size);
-            recv->data = recv->_data.data();
-            recv->size = recv->_data.size();
-            recv->senderName = GetUserName(dat->from);
-            recv->cast = dat->cast;
+            windp_recvMsg in;
+            in.msgType = RECVMSG_NORMAL;
+            in._data.assign(dat->data, dat->data + dat->size);
+            in.senderName = GetUserName(dat->from);
+            in.cast = dat->cast;
+            in.from = dat->from;
+            in.since = SDL_GetTicks();
+            if ( in._data.size() > ORDER_HEADER )
+                OrderReceive(dat->from, std::move(in));
         }
         break;
         
@@ -508,10 +763,16 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
         }
         break;
 
+        case ZNDNet::EVENT_SESSION_END: // COOP: the host closed it
+            if ( zcli )
+                _connLost = true;
+            break;
+
         case ZNDNet::EVENT_DISCONNECT:
         case ZNDNet::EVENT_CONNERR:
         {
             zcon->Stop();
+            _connLost = true;
             continueRecv = false;
         }
         break;
@@ -565,11 +826,21 @@ size_t NC_STACK_windp::Reset(IDVPair *stak)
         zhost->CloseSession(0);
         zhost->Stop();
         delete zhost;
+        NetUpnp::Stop(); // close the port on the router
     }
     
     zcon = NULL;
     zcli = NULL;
     zhost = NULL;
+    _connLost = false;
+    _connWaiting = false; // COOP 27-11: a connection in progress dies with the client
+    _rawUsers.clear(); // COOP: nobody left from the old session
+    _orderOut.clear();
+    _orderIn.clear();
+    _orderReady.clear();
+    _orderLater.clear();
+    _orderHoldLoad = false;
+    _bcExclude.clear();
     // reset
     printf("%s\n", __PRETTY_FUNCTION__);
     return 0;
@@ -701,7 +972,6 @@ void UserData::yw_FractionInit()
 
     FreeFraction = lvl.FractionsBits & ( World::OWNER_RESIST_BIT |   World::OWNER_GHOR_BIT
                                      |   World::OWNER_MYKO_BIT   |   World::OWNER_TAER_BIT );
-
     uint32_t frkt = 0;
     if ( FreeFraction & World::OWNER_RESIST_BIT )
     {
@@ -728,13 +998,34 @@ void UserData::AfterMapChoose()
 {
     if ( netSel < 0 )
         return;
-    
+
+    if ( !p_YW->_isNetGame )
+    {
+        if ( netLevelID == 0 )
+        {
+            // COOP campaign entry: a placeholder level for the session, the real one is picked on the map
+            netCoopMode = NETMODE_COOPCAMPAIGN;
+            CoopHostSession();
+            return;
+        }
+
+        if ( netCoopMode != NETMODE_COOPCAMPAIGN )
+            netCoopMode = NETMODE_NORMAL; // multiplayer maps: everyone with their own faction
+    }
+    else if ( netLevelID == 0 )
+        return; // no switching to the coop campaign inside a session
+
+    // COOP campaign: back in the lobby of a running session, the host picks the
+    // next level; the old in-session code below (SETLEVEL) does it.
+    bool coopInSession = p_YW->_coopBackToLobby && p_YW->_isNetGame;
+
+    if ( !coopInSession )
     switch ( p_YW->_netDriver->GetMode() )
     {
         case 1:
         {
             std::string bff = fmt::sprintf("%d%s%s%s%s", netLevelID, "|", p_YW->_netDriver->GetMyName(), "|", p_YW->_buildDate);
-            p_YW->_netDriver->Host(bff, 4);
+            p_YW->_netDriver->Host(bff, netCoopMode == NETMODE_COOPCAMPAIGN ? NC_STACK_ypaworld::COOP_MAXPLAYERS : 4); // COOP4: station player + up to 3 copilots
             
             p_YW->_isNetGame = true;
             netSel = -1;
@@ -760,9 +1051,11 @@ void UserData::AfterMapChoose()
         default:
             break;
     }
-    return;
 
-    if ( p_YW->_netDriver->GetSessionStatus() )
+    if ( !coopInSession )
+        return;
+
+    if ( coopInSession || p_YW->_netDriver->GetSessionStatus() )
     {
         TMapRegionInfo &lvl = p_YW->_globalMapRegions.MapRegions[ netLevelID ];
 
@@ -1032,6 +1325,9 @@ void UserData::yw_NetOKProvider()
 
             p_YW->GuiWinClose( &network_listvw );
 
+            CoopNetPrefsLoad();
+            if ( netPlayerName.size() > ZNDNET_USER_NAME_MAX ) // (from callsign.def)
+                netPlayerName.resize(ZNDNET_USER_NAME_MAX);
             netName = netPlayerName;
 
             netNameCurPos = netName.size();
@@ -1166,6 +1462,21 @@ void UserData::JoinLobbyLessGame()
 
             std::string buf = p_YW->_netDriver->GetCurrentSessionName();
             printf("%s\n", buf.c_str());
+
+            // Session name = "level|host name|version": a different exe desyncs or
+            // crashes the game, so don't even enter the lobby.
+            size_t verPos = buf.rfind('|');
+            std::string hostVer = (verPos != std::string::npos) ? buf.substr(verPos + 1) : std::string();
+            if ( hostVer != p_YW->_buildDate )
+            {
+                log_netlog("VERSION: host has '%s', I have '%s' -> not joining\n", hostVer.c_str(), p_YW->_buildDate.c_str());
+                yw_netcleanup();
+                // With the updater set up (update_url.txt) it offers the update right here
+                const std::string vers = fmt::sprintf("Host: version %s - You: version %s", CoopUpdate::ShortVersion(hostVer), CoopUpdate::ShortVersion(p_YW->_buildDate));
+                if ( !CoopUpdate::Offer(this, vers) )
+                    ShowMenuMsgBox(0, "Different game version than the host: update the game.", vers, true);
+                return;
+            }
 
             for (size_t i = 0; i < buf.length(); i++)
             {
@@ -1325,6 +1636,20 @@ int yw_DestroyPlayer(NC_STACK_ypaworld *yw, const char *playerName)
 
 void UserData::yw_netcleanup()
 {
+    coopMap = false;
+    netCoopMode = NETMODE_NORMAL;
+    p_YW->CoopRestoreOwnMap();
+    p_YW->CoopBackToOwnCampaign(); // copilot in the host's campaign: its own again
+
+    // COOP join in progress: nothing of it outlives the session
+    p_YW->_coopJipQueue.clear();
+    p_YW->CoopJipAbort("the session is closed");
+    p_YW->_coopJipExpect = 0;
+    p_YW->_coopJipReqSent = false;
+    p_YW->_coopJipIn.clear();
+    p_YW->_coopJipLevel = 0;
+    p_YW->_coopJipUse = false;
+
     p_YW->_netDriver->FlushBroadcastBuffer();
 
     if( netSelMode ==NETSCREEN_INSESSION || p_YW->_isNetGameStarted )

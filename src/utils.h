@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <cctype>
 #include <regex>
 
 #define C_2PI		6.28318530717958647693
@@ -124,6 +125,10 @@ uint32_t profiler_end(uint32_t prev);
 FSMgr::FileHandle *uaOpenFileAlloc(const std::string &src_path, const std::string &mode);
 FSMgr::FileHandle uaOpenFile(const std::string &src_path, const std::string &mode);
 FSMgr::DirIter uaOpenDir(const std::string &dir);
+// COOP 24-11: settings of this machine (coop name/IP, scale, difficulty) in the base ENV folder, whatever the campaign
+// (env: points at Ghor_env/Taer_env there: a player's name came out "Unnamed" in Taerkasten). Reading falls back to
+// the campaign's env: file of older versions.
+FSMgr::FileHandle *uaOpenMachineFile(const std::string &name, const std::string &mode);
 
 bool uaDeleteFile(const std::string &path);
 bool uaDeleteDir(const std::string &path);
@@ -177,6 +182,22 @@ inline bool StrIsDigitsOnly(const std::string &s)
 inline bool CheckValidUsername(const std::string &s)
 {
     if (s == "." || s == "..")
+        return false;
+    // COOP (01-12): Windows takes the dots and spaces off the end of a folder name: "...", "....", ". ." and "  "
+    // were the SAVE folder itself, the same trap as ".." (and "a." the profile "a"). And the device names
+    // (CON, NUL, COM1...) are no folder at all
+    if (!s.empty() && (s.back() == '.' || s.back() == ' '))
+        return false;
+    std::string base = s.substr(0, s.find('.'));
+    for (char &c : base)
+        c = toupper((unsigned char)c);
+    while (!base.empty() && base.back() == ' ')
+        base.pop_back();
+    static const char *dev[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+    for (const char *d : dev)
+        if (base == d)
+            return false;
+    if (base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) && base[3] >= '0' && base[3] <= '9')
         return false;
     return true;
 }
@@ -301,6 +322,37 @@ inline void ByteUL32(void *dat, uint32_t v)
     ((uint8_t *)dat)[2] = (v >> 16) & 0xFF;
     ((uint8_t *)dat)[3] = (v >> 24) & 0xFF;
 }
+
+// COOP: the same snapshot as IterateListCopy / safe_iter, on the stack when the list is small: units
+// take one of their kids and missiles every frame, and the heap copy was ~15 % of the AI time
+template <typename T, size_t N = 32>
+class SnapList
+{
+public:
+    template <class L>
+    explicit SnapList(const L &lst) : _n(lst.size())
+    {
+        if ( _n <= N )
+        {
+            std::copy(lst.begin(), lst.end(), _buf);
+            _p = _buf;
+        }
+        else
+        {
+            _big.assign(lst.begin(), lst.end());
+            _p = _big.data();
+        }
+    }
+    SnapList(const SnapList &) = delete;
+    SnapList &operator=(const SnapList &) = delete;
+    T *begin() { return _p; }
+    T *end() { return _p + _n; }
+private:
+    size_t _n;
+    T _buf[N];
+    std::vector<T> _big;
+    T *_p;
+};
 
 template <typename T>
 const std::vector<T> IterateListCopy(std::list<T> &lst)
