@@ -22,6 +22,18 @@ What the mod does to your installation:
 - The mod keeps its own profiles, settings and logs (`mods\coop\SAVE`, `ENV`, `Ghorsave`, `Taersave`, ...).
 - To uninstall, delete `mods\coop`.
 
+### Linux
+
+1. Unzip the same **OpenUA Standalone Package** anywhere (its game data works on Linux too; its `.exe` and
+   `.dll` files are simply not used).
+2. Unpack `UA-Coop-Edition-<version>-linux.tar.gz` into the package folder, so that you end up with
+   `<game>/mods/coop/UA_coop`.
+3. Start **`mods/coop/UA_coop`** (double-click, or `./UA_coop` from a terminal in that folder).
+
+It needs a 64-bit distribution as new as Ubuntu 22.04 / Linux Mint 21 / Debian 12 or newer, and working
+OpenGL drivers. The libraries it needs come with it (`mods/coop/lib`); the system's own graphics, sound
+and display libraries are used. Linux and Windows players can play together.
+
 ## Playing coop
 
 - Main menu → **Coop Campaign**. The host creates the session; the others join over LAN or by IP.
@@ -125,6 +137,8 @@ Open an issue on GitHub and attach the logs from `mods\coop\ENV\`: `ypa_log.txt`
 ## Building
 
 Windows, MSYS2 UCRT64: gcc, CMake, Ninja, SDL2 (+ image, net, ttf), OpenAL, FFmpeg, Lua, libcurl, miniupnpc.
+Linux: the same libraries (`-dev` packages); `linux/Dockerfile` and `linux/build_in_docker.sh` build the
+Linux package in an Ubuntu 22.04 container.
 
 ```
 mkdir build && cd build
