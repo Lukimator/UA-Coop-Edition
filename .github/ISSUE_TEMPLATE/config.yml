@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Feature request / idea
+    url: https://github.com/Lukimator/UA-Coop-Edition/discussions/categories/ideas
+    about: Suggest something new or a change in Discussions → Ideas
+  - name: Question / help
+    url: https://github.com/Lukimator/UA-Coop-Edition/discussions/categories/q-a
+    about: Installing, hosting, ports, how something works

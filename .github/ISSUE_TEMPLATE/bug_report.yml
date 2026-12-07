@@ -1,0 +1,40 @@
+name: Bug report
+description: Something in the game does not work as it should (crash, desync, wrong behaviour)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! For ideas and feature requests use [Discussions → Ideas](https://github.com/Lukimator/UA-Coop-Edition/discussions/categories/ideas) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in the lobby and on the main menu (for example 437-gec7b18d)
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where did it happen?
+      options:
+        - Coop campaign (host)
+        - Coop campaign (copilot)
+        - Single player
+        - Lobby / menus
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Mission, faction, what you were doing, how many players
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Attach `mods\coop\ENV\ypa_log.txt` from every player if you can (drag the files here).
