@@ -19,6 +19,9 @@ extern "C" {
 #include "system.h"
 #include "../log.h"
 #include "sound.h"
+#ifndef _WIN32
+extern char **environ; // Windows declares it in stdlib.h
+#endif
 
 #if (LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(57, 33, 100))
 #define OLDCTX 

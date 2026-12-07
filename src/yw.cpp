@@ -5442,7 +5442,7 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
             ypa_log_out("Unable to add the coop difficulty button\n");
 
         // below it: how the Host Station moves
-        dif.ypos = (16 * (vertMenuSpace + _fontH));
+        dif.ypos = (15.85 * (vertMenuSpace + _fontH)); // rows a bit closer: three fit above Start (07-12)
         dif.caption = UserData::CoopFlyName(false);
         dif.downCode = 1251;
         dif.upCode = 1236;
@@ -5450,12 +5450,21 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
         if ( !_GameShell->network_button->Add(&dif) )
             ypa_log_out("Unable to add the coop station button\n");
 
+        // below it: friendly fire between players (07-12)
+        dif.ypos = (16.7 * (vertMenuSpace + _fontH));
+        dif.caption = UserData::CoopFFName(false);
+        dif.upCode = 1238;
+        dif.button_id = 1238;
+        if ( !_GameShell->network_button->Add(&dif) )
+            ypa_log_out("Unable to add the coop friendly fire button\n");
+
         dif.tileset_up = 16;
         dif.tileset_down = 16;
         dif.field_3A = 16;
         dif.button_type = NC_STACK_button::TYPE_CAPTION;
         dif.xpos = 0;
         dif.width = dword_5A50B6 * 0.4 - 2 * buttonsSpace;
+        dif.ypos = (15.85 * (vertMenuSpace + _fontH)); // rows a bit closer: three fit above Start (07-12)
         dif.caption = "Station:";
         dif.downCode = 0;
         dif.upCode = 0;
@@ -5466,6 +5475,12 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
         dif.txt_b = _iniColors[60].b;
         if ( !_GameShell->network_button->Add(&dif) )
             ypa_log_out("Unable to add the coop station text\n");
+
+        dif.ypos = (16.7 * (vertMenuSpace + _fontH));
+        dif.caption = "Friendly fire:";
+        dif.button_id = 1239;
+        if ( !_GameShell->network_button->Add(&dif) )
+            ypa_log_out("Unable to add the coop friendly fire text\n");
     }
 
     NC_STACK_button::button_66arg v228;
@@ -5480,6 +5495,12 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
     _GameShell->network_button->Disable(&v228);
 
     v228.butID = 1237;
+    _GameShell->network_button->Disable(&v228);
+
+    v228.butID = 1238;
+    _GameShell->network_button->Disable(&v228);
+
+    v228.butID = 1239;
     _GameShell->network_button->Disable(&v228);
 
     v228.butID = 1211;
@@ -6126,7 +6147,7 @@ static void CoopLobbyNetPanel(NC_STACK_ypaworld *yw)
     GFX::Engine.HudFillRectPx(x0, y0 + H - t, k, t, 170, 236, 246, 255);  GFX::Engine.HudFillRectPx(x0, y0 + H - k, t, k, 170, 236, 246, 255);
     GFX::Engine.HudFillRectPx(x0 + W - k, y0 + H - t, k, t, 170, 236, 246, 255); GFX::Engine.HudFillRectPx(x0 + W - t, y0 + H - k, t, k, 170, 236, 246, 255);
 
-    const std::string port = in.port == 61234 ? std::string("") : fmt::sprintf(":%d", (int)in.port);
+    const std::string port = fmt::sprintf(":%d", (int)in.port); // always, also 61234: it is the one to open (07-12, issue #5)
     const float pad = W * 0.04f, x = x0 + pad, inW = W - 2 * pad;
     auto row = [&](float f) { return y0 + H * f; };
 

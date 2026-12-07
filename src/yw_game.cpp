@@ -1666,7 +1666,9 @@ void NC_STACK_ypaworld::yw_renderSky(baseRender_msg *rndr_params)
         float v6 = rndr_params->maxZ;
         uint32_t flags = rndr_params->flags;
 
-        _skyObject->SetPosition( _viewerBact->_position + vec3d::OY(_skyHeight) );
+        extern bool g_perfCamActive; // UA_PERF_CAMPATH: the dome goes with the path's camera, not the unit
+        TF::TForm3D *perfVp = g_perfCamActive ? TF::Engine.GetViewPoint() : NULL;
+        _skyObject->SetPosition( (perfVp ? perfVp->Pos : _viewerBact->_position) + vec3d::OY(_skyHeight) );
 
         rndr_params->maxZ = 32000.0;
         rndr_params->flags = GFX::RFLAGS_SKY | GFX::RFLAGS_COMPUTED_COLOR;
@@ -2031,12 +2033,198 @@ void NC_STACK_ypaworld::RenderMissilePip(base_64arg *bs64)
     GFX::Engine.HudFillRectPx(X + W, Y, t, H, 120, 205, 235, 230);
 }
 
+
+// UA_PERF_SHOTS=t1,t2,... (seconds of the camera path): a screenshot route_NN of the finished frame at each;
+// UA_PERF_END=s: quits at s. Comparison runs between builds (the same moments of the same path, whatever the fps)
+bool g_perfCamActive = false; // this frame's camera is the path's (yw_renderSky)
+static std::string g_perfShot;
+void PerfShotBeforeSwap()
+{
+    if ( !g_perfShot.empty() )
+    {
+        GFX::Engine.SaveScreenshot(g_perfShot);
+        g_perfShot.clear();
+    }
+}
+
+static void PerfShotsAt(double t)
+{
+    static std::vector<double> shots;
+    static size_t next = 0;
+    static double end = -1.0;
+    if ( end < 0.0 )
+    {
+        const char *e = SDL_getenv("UA_PERF_END");
+        end = e ? atof(e) : 0.0;
+        if ( const char *v = SDL_getenv("UA_PERF_SHOTS") )
+            for (const char *p = v; *p; )
+            {
+                shots.push_back(atof(p));
+                const char *c = strchr(p, ',');
+                if ( !c )
+                    break;
+                p = c + 1;
+            }
+    }
+    if ( next < shots.size() && t >= shots[next] )
+    {
+        g_perfShot = fmt::sprintf("env:snaps/route_%02d", (int)next);
+        next++;
+    }
+    if ( end > 0.0 && t >= end )
+    {
+        ypa_log_out("perf: path end at %.1f s\n", t);
+        exit(0);
+    }
+}
+
+// Tests (comparisons with UA Reforged): UA_PERF_CAMPATH flies the RENDER camera along a scripted path, so runs
+// of different builds are in motion and comparable. Ported from UA Reforged (Amelia Aura, GPLv2,
+// src/yw_game.cpp PerfCamPose), same presets and numbers so both engines fly the same path. Only what is drawn
+// moves (the view TForm and the sector window centre, restored after the 3D pass); the simulation, input and the
+// HUD are untouched. Time base: wall clock from the first rendered frame of the level. Inert unless set.
+//   tour  (default) every live host station in owner order, 10 s each: half an orbit at 1300, 500 above its cell
+//   orbit one orbit of the map centre per 60 s, radius 30 % of the map, 700 up
+//   cell:X,Y[,R,H,T]  orbit sector X,Y once per T s (24) at radius R (700), H above (420)
+//   still:dx,dz,dist,height,yaw  a fixed camera near the first live host station
+static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
+{
+    static int preset = -1; // 0 off, 1 tour, 2 orbit, 3 cell, 4 still
+    static double cellArg[5] = {0, 0, 700.0, 420.0, 24.0};
+    static double still[5] = {0, 0, 300, 120, 0};
+    if ( preset < 0 )
+    {
+        const char *v = SDL_getenv("UA_PERF_CAMPATH");
+        preset = (!v || !v[0] || !strcmp(v, "0")) ? 0 : (!strcmp(v, "orbit") ? 2 : 1);
+        if ( v && !strncmp(v, "cell:", 5) )
+        {
+            preset = 3;
+            sscanf(v + 5, "%lf,%lf,%lf,%lf,%lf", &cellArg[0], &cellArg[1], &cellArg[2], &cellArg[3], &cellArg[4]);
+        }
+        if ( v && !strncmp(v, "still:", 6) )
+        {
+            preset = 4;
+            sscanf(v + 6, "%lf,%lf,%lf,%lf,%lf", &still[0], &still[1], &still[2], &still[3], &still[4]);
+        }
+    }
+    if ( !preset || yw->_mapSize.x < 1 || yw->_mapSize.y < 1 )
+        return false;
+
+    static uint32_t t0 = 0;
+    static int lvl = -1;
+    if ( lvl != yw->GetLevelInfo().LevelID || !t0 )
+    {
+        lvl = yw->GetLevelInfo().LevelID;
+        t0 = SDL_GetTicks();
+    }
+    const double t = (SDL_GetTicks() - t0) / 1000.0;
+    PerfShotsAt(t);
+
+    auto groundY = [yw](double x, double z) -> double
+    {
+        Common::Point c = World::PositionToSectorID((float)x, (float)z);
+        c.x = std::max(0, std::min(yw->_mapSize.x - 1, c.x));
+        c.y = std::max(0, std::min(yw->_mapSize.y - 1, c.y));
+        return yw->_cells(c.x, c.y).averg_height; // UA world y is DOWN
+    };
+
+    vec3d target;
+    if ( preset == 4 )
+    {
+        NC_STACK_ypabact *r0 = NULL;
+        for (NC_STACK_ypabact *b : yw->_unitsList)
+            if ( b && b->_bact_type == BACT_TYPES_ROBO && b->_status != BACT_STATUS_DEAD && (!r0 || b->_owner < r0->_owner) )
+                r0 = b;
+        if ( !r0 )
+            return false;
+        static vec3d anchor;
+        static bool anchored = false;
+        if ( !anchored )
+        {
+            anchor = vec3d(r0->_position.x, 0.0, r0->_position.z);
+            anchored = true;
+        }
+        const double tx = anchor.x + still[0], tz = anchor.z + still[1];
+        const double gy = groundY(tx, tz);
+        target = vec3d(tx, gy, tz);
+        const double ang = still[4] * M_PI / 180.0;
+        const double ex = tx + still[2] * sin(ang), ez = tz + still[2] * cos(ang);
+        *eye = vec3d(ex, std::min(gy, groundY(ex, ez)) - still[3], ez);
+    }
+    else if ( preset == 1 )
+    {
+        std::vector<NC_STACK_ypabact *> robos;
+        for (NC_STACK_ypabact *b : yw->_unitsList)
+            if ( b && b->_bact_type == BACT_TYPES_ROBO && b->_status != BACT_STATUS_DEAD )
+                robos.push_back(b);
+        if ( robos.empty() )
+            return false;
+        std::stable_sort(robos.begin(), robos.end(),
+                         [](NC_STACK_ypabact *a, NC_STACK_ypabact *b) { return a->_owner < b->_owner; });
+        const int stop = (int)(t / 10.0);
+        const double ph = (t - stop * 10.0) / 10.0;
+        NC_STACK_ypabact *r = robos[stop % robos.size()];
+        const double gy = groundY(r->_position.x, r->_position.z);
+        target = vec3d(r->_position.x, gy - 100.0, r->_position.z);
+        const double ang = stop * 1.3 + ph * M_PI;
+        *eye = vec3d(target.x + 1300.0 * sin(ang), gy - 500.0, target.z + 1300.0 * cos(ang));
+    }
+    else if ( preset == 3 )
+    {
+        const double cx = (cellArg[0] + 0.5) * World::CVSectorLength;
+        const double cz = -(cellArg[1] + 0.5) * World::CVSectorLength;
+        const double gy = groundY(cx, cz);
+        const double ang = t / std::max(1.0, cellArg[4]) * 2.0 * M_PI;
+        target = vec3d(cx, gy - 60.0, cz);
+        *eye = vec3d(cx + cellArg[2] * sin(ang), gy - cellArg[3], cz + cellArg[2] * cos(ang));
+    }
+    else
+    {
+        const double cx = yw->_mapSize.x * World::CVSectorLength * 0.5;
+        const double cz = -yw->_mapSize.y * World::CVSectorLength * 0.5;
+        const double R = 0.30 * std::min(yw->_mapSize.x, yw->_mapSize.y) * World::CVSectorLength;
+        const double ang = t / 60.0 * 2.0 * M_PI;
+        const double gy = groundY(cx, cz);
+        target = vec3d(cx, gy, cz);
+        *eye = vec3d(cx + R * sin(ang), gy - 700.0, cz + R * cos(ang));
+    }
+
+    // Rows = camera right, down, forward (the bact _rotation convention: identity looks along +z with y down)
+    vec3d f = target - *eye;
+    f.normalise();
+    vec3d r = vec3d(0.0, 1.0, 0.0) * f;
+    r.normalise();
+    vec3d d = f * r;
+    *rot = mat3x3(r.x, r.y, r.z, d.x, d.y, d.z, f.x, f.y, f.z);
+    return true;
+}
+
 void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 {
     if ( !_viewerBact )
         return;
 
     TF::TForm3D *v5 = TF::Engine.GetViewPoint();
+
+    const Common::Point perfSavedCell = _viewerBact->_cellId;
+    const vec3d perfSavedViewerPos = _viewerPosition; // the wider view (Remastered) culls and fogs from it
+    {
+        vec3d perfEye;
+        mat3x3 perfRot;
+        g_perfCamActive = false;
+        if ( v5 && PerfCamPose(this, &perfEye, &perfRot) )
+        {
+            g_perfCamActive = true;
+            v5->Pos = perfEye;
+            v5->SclRot = perfRot;
+            GFX::Engine.matrixAspectCorrection(v5->SclRot, false);
+            Common::Point c = World::PositionToSectorID(perfEye);
+            c.x = std::max(0, std::min(_mapSize.x - 1, c.x));
+            c.y = std::max(0, std::min(_mapSize.y - 1, c.y));
+            _viewerBact->_cellId = c;
+            _viewerPosition = perfEye;
+        }
+    }
 
     if ( v5 )
         v5->CalcGlobal();
@@ -2176,6 +2364,8 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 
     GFX::Engine.EndScene();
     GFX::Engine.FogEnd = 0.0;
+    _viewerBact->_cellId = perfSavedCell; // UA_PERF_CAMPATH
+    _viewerPosition = perfSavedViewerPos;
 
     if ( a2 && !_pipPass )
         RenderMissilePip(bs64);

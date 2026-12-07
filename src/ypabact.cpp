@@ -3749,7 +3749,12 @@ void NC_STACK_ypabact::ApplyImpulse(bact_arg83 *arg)
     }
 }
 
+#ifdef _WIN32
 extern "C" const char __ImageBase; // (MinGW) start of the exe, for the logs of ModifyEnergy and SetStateInternal
+#define UA_IMAGEBASE (&__ImageBase)
+#else
+#define UA_IMAGEBASE ((const char *)0) // elsewhere: the plain address
+#endif
 void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
 {
     if (_world && (_oflags & BACT_OFLAG_VIEWER))
@@ -3767,7 +3772,7 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
     if ( testDmg && isNetGame && arg->energy < 0 && _bact_type != BACT_TYPES_ROBO && IsPlayerUnitForDamage() )
         ypa_log_out("TESTDMG: %x vehicle %d energy %d, hit %d by %x owner %d vehicle %d, from exe+0x%x, scope %d\n", _gid, _vehicleID, _energy, arg->energy,
                     arg->unit ? arg->unit->_gid : 0, arg->unit ? arg->unit->_owner : 0, arg->unit ? arg->unit->_vehicleID : 0,
-                    (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase), _world->_coopDriveScope);
+                    (unsigned)((const char *)__builtin_return_address(0) - UA_IMAGEBASE), _world->_coopDriveScope);
 
     // COOP: the copilot never applies energy; the station owner (or the enemy)
     // does. It only reports what the unit it drives does.
@@ -3797,7 +3802,7 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
             static int logged = 0;
             if ( logged++ < 40 )
                 ypa_log_out("COOP GUNS: station gun %x energy %d by %x, called from exe+0x%x\n", _gid, arg->energy,
-                            arg->unit ? arg->unit->_gid : 0, (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+                            arg->unit ? arg->unit->_gid : 0, (unsigned)((const char *)__builtin_return_address(0) - UA_IMAGEBASE));
         }
     }
 
@@ -3864,7 +3869,7 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
                 {
                     robokillLogs++;
                     ypa_log_out("COOP ROBOKILL: unit %x (type %d vhcl %d owner %d) killed by station %x with %d, called from exe+0x%x\n", _gid, _bact_type, _vehicleID, _owner,
-                                arg->unit->_gid, arg->energy, (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+                                arg->unit->_gid, arg->energy, (unsigned)((const char *)__builtin_return_address(0) - UA_IMAGEBASE));
                 }
             }
 
@@ -7276,7 +7281,7 @@ bool NC_STACK_ypabact::CoopNoFriendlyFire(const NC_STACK_ypabact *shooter) const
 {
     // Only what a player fires reaches its own side (as in the original), so the owner is enough. Not the station
     static const bool testOff = SDL_getenv("UA_TESTFFOFF") != NULL; // UA_TESTFFOFF=1: as before this rule (control of the tests)
-    if ( testOff )
+    if ( testOff || _world->CoopFFOn() ) // the host turned friendly fire on in the lobby (07-12)
         return false;
 
     return _world->_isCoop && _world->_isNetGame && shooter && shooter != this && shooter->_owner == _owner
@@ -7387,7 +7392,7 @@ size_t NC_STACK_ypabact::SetStateInternal(setState_msg *arg)
         static int logged = 0;
         if ( logged++ < 30 )
             ypa_log_out("COOP: dead unit %x (type %d owner %d) not set to state %d, called from exe+0x%x\n", _gid, _bact_type, _owner, arg->newStatus,
-                        (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+                        (unsigned)((const char *)__builtin_return_address(0) - UA_IMAGEBASE));
         return 0;
     }
 

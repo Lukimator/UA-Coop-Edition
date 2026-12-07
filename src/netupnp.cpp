@@ -10,6 +10,12 @@
 #include <SDL2/SDL_net.h>
 #include <miniupnpc/miniupnpc.h>
 #include <miniupnpc/upnpcommands.h>
+
+#if MINIUPNPC_API_VERSION < 18 // older miniupnpc: the states had no names
+#define UPNP_NO_IGD 0
+#define UPNP_CONNECTED_IGD 1
+#define UPNP_PRIVATEIP_IGD 1
+#endif
 #include <miniupnpc/upnperrors.h>
 
 #include "log.h"
@@ -119,7 +125,12 @@ namespace
             memset(&u, 0, sizeof(u));
             memset(&d, 0, sizeof(d));
 
+#if MINIUPNPC_API_VERSION >= 18
             int igdState = UPNP_GetValidIGD(devs, &u, &d, lan, sizeof(lan), wan, sizeof(wan));
+#else // miniupnpc 2.2 and older (Debian, Ubuntu, Mint): no WAN address, 1 = connected IGD
+            (void)wan;
+            int igdState = UPNP_GetValidIGD(devs, &u, &d, lan, sizeof(lan));
+#endif
             if ( igdState == UPNP_CONNECTED_IGD || igdState == UPNP_PRIVATEIP_IGD )
             {
                 foundIGD = true;
@@ -175,7 +186,7 @@ namespace
         log_netlog("UPNP: public ip %s\n", pubIP.empty() ? "(unknown)" : pubIP.c_str());
 
         // 3. What the host has to know
-        std::string portSuffix = (port == 61234) ? "" : std::string(":") + portStr;
+        std::string portSuffix = std::string(":") + portStr; // always (07-12): the port is what has to be opened
 
         if ( !pubIP.empty() )
         {

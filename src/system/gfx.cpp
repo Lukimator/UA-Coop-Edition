@@ -4087,7 +4087,7 @@ uint8_t *GFXEngine::MakeScreenCopy(int *ow, int *oh)
 
     uint8_t *buf = (uint8_t *)malloc(res.x * res.y * 3);
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1); // reading: PACK (UNPACK left rows padded to 4: overflow when 3 * width is not a multiple of 4, e.g. 1366)
     glReadBuffer(GL_FRONT);
     glReadPixels(0, 0, res.x, res.y, GL_RGB, GL_UNSIGNED_BYTE, buf);
 
@@ -4106,7 +4106,7 @@ uint8_t *GFXEngine::MakeDepthScreenCopy(int *ow, int *oh)
 
     uint8_t *buf = (uint8_t *)malloc(res.x * res.y);
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1); // reading: PACK (UNPACK left rows padded to 4: overflow when 3 * width is not a multiple of 4, e.g. 1366)
     glReadBuffer(GL_FRONT);
     glReadPixels(0, 0, res.x, res.y, GL_DEPTH_COMPONENT, GL_UNSIGNED_BYTE, buf);
 

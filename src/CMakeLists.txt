@@ -130,7 +130,15 @@ find_package(OpenAL REQUIRED)
 
 find_package(Lua REQUIRED)
 
-find_package(miniupnpc REQUIRED) # host: open the port on the router (UPnP)
+find_package(miniupnpc QUIET) # host: open the port on the router (UPnP)
+if (NOT TARGET miniupnpc::miniupnpc)
+	# Debian/Ubuntu/Mint ship no CMake config for it: the library and header by hand
+	find_path(MINIUPNPC_INCLUDE_DIR miniupnpc/miniupnpc.h REQUIRED)
+	find_library(MINIUPNPC_LIBRARY NAMES miniupnpc REQUIRED)
+	add_library(miniupnpc::miniupnpc UNKNOWN IMPORTED)
+	set_target_properties(miniupnpc::miniupnpc PROPERTIES IMPORTED_LOCATION "${MINIUPNPC_LIBRARY}"
+	                      INTERFACE_INCLUDE_DIRECTORIES "${MINIUPNPC_INCLUDE_DIR}")
+endif()
 find_package(CURL REQUIRED) # in-game updater (coopupdate.cpp)
 find_package(ZLIB REQUIRED) # the copilot's log goes packed to the host
 

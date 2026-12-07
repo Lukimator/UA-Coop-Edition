@@ -80,7 +80,8 @@ enum UAMSG
     UAMSG_COOPJIPDATA = UAMSG_BASE + 59, // coop campaign, join in progress: host -> copilot, the level state (pieces)
     UAMSG_COOPSYNC = UAMSG_BASE + 60,    // coop: host -> copilot every 60 s, what it has (units, buildings, sectors) to log differences
     UAMSG_COOPROSTER = UAMSG_BASE + 61,  // coop4: host -> copilots, the players by slot (names; the slot gives each one's colour)
-    UAMSG_COOPSECTORS = UAMSG_BASE + 62  // coop: host -> copilots every few seconds, the owner of every sector (the host decides)
+    UAMSG_COOPSECTORS = UAMSG_BASE + 62, // coop: host -> copilots every few seconds, the owner of every sector (the host decides)
+    UAMSG_COOPPING = UAMSG_BASE + 63     // coop: a player marks a place on the map for the others (middle click, 07-12)
 };
 
 struct uamessage_base
@@ -512,6 +513,7 @@ struct uamessage_coopMode : uamessage_base
     int32_t hostMap = 0; // join in progress: the host started it from the shared campaign map
     int32_t difficulty = 1; // coop campaign: UserData::COOPDIFF_*
     int32_t fly = 0;        // coop campaign: the station flies instead of teleporting
+    int32_t ff = 0;         // coop: friendly fire between the units the players drive
 };
 
 // Join in progress (coop campaign): the copilot asks for the running level
@@ -562,6 +564,15 @@ struct uamessage_coopSectors : uamessage_base
     uint16_t w = 0;
     uint16_t h = 0;
     uint8_t owners[COOPSECTORS_MAX];
+};
+
+// COOP 07-12 (GitHub issue #2): a ping on the map, to everybody
+struct uamessage_coopPing : uamessage_base
+{
+    float x = 0.0;
+    float z = 0.0;
+    int32_t slot = 0;   // the player's slot (its colour)
+    uint32_t level = 0; // the level it belongs to
 };
 
 struct uamessage_coopHistory : uamessage_base

@@ -1418,6 +1418,24 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
         }
     }
 
+    // COOP 07-12 (GitHub issue #2): pings, in the colour of the player who made them: a fixed diamond and a square
+    // that keeps opening out
+    for (const NC_STACK_ypaworld::TCoopPing &p : yw->_coopPings)
+    {
+        const uint32_t age = SDL_GetTicks() - p.at;
+        const SDL_Color c = NC_STACK_ypaworld::CoopPlayerColor(p.slot);
+        const float D = 350.0;
+        sub_4F68FC(p.x - D, p.z, p.x, p.z + D, c);
+        sub_4F68FC(p.x, p.z + D, p.x + D, p.z, c);
+        sub_4F68FC(p.x + D, p.z, p.x, p.z - D, c);
+        sub_4F68FC(p.x, p.z - D, p.x - D, p.z, c);
+        const float R = 250.0 + 900.0 * (float)(age % 1000) / 1000.0;
+        sub_4F68FC(p.x - R, p.z - R, p.x + R, p.z - R, c);
+        sub_4F68FC(p.x + R, p.z - R, p.x + R, p.z + R, c);
+        sub_4F68FC(p.x + R, p.z + R, p.x - R, p.z + R, c);
+        sub_4F68FC(p.x - R, p.z + R, p.x - R, p.z - R, c);
+    }
+
     if ( yw->_showDebugMode )
         sb_0x4f8f64__sub1__sub0(yw);
 }
@@ -12561,6 +12579,10 @@ void NC_STACK_ypaworld::yw_MAP_MouseSelect(TClickBoxInf *winp)
 {
     int v23 = winp->move.BtnPos.x + robo_map.field_1D8 / robo_map.field_1E0 - (robo_map.field_1F8 / 2);
     int v24 = winp->move.BtnPos.y - (robo_map.field_1DC / robo_map.field_1E4) - (robo_map.field_1FC / 2);
+
+    // COOP 07-12 (GitHub issue #2): middle click on the map = ping for the other players
+    if ( (winp->flag & TClickBoxInf::FLAG_MM_DOWN) && _isCoop && _isNetGame )
+        CoopPing((float)v23 * robo_map.field_1E0, -((float)v24 * robo_map.field_1E4));
 
     int v9 = robo_map.field_1EE + 2;
 

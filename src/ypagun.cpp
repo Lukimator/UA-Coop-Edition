@@ -548,7 +548,12 @@ void NC_STACK_ypagun::FightWithBact(bact_arg75 *arg)
     }
 }
 
+#ifdef _WIN32
 extern "C" const char __ImageBase; // (MinGW) start of the exe, for the log of Die
+#define UA_IMAGEBASE (&__ImageBase)
+#else
+#define UA_IMAGEBASE ((const char *)0) // elsewhere: the plain address
+#endif
 void NC_STACK_ypagun::Die()
 {
     if ( !(_status_flg & BACT_STFLAG_DEATH1) )
@@ -567,7 +572,7 @@ void NC_STACK_ypagun::Die()
             // (18-11) station guns have shield 100 and missiles skip them: who kills them? (long game at 4)
             ypa_log_out("COOP GUNS: station gun %x of %x dies (energy %d, killer %x, station status %d), called from exe+0x%x\n", _gid,
                         _host_station->_gid, _energy, _killer ? _killer->_gid : 0, _host_station->_status,
-                        (unsigned)((const char *)__builtin_return_address(0) - &__ImageBase));
+                        (unsigned)((const char *)__builtin_return_address(0) - UA_IMAGEBASE));
             for (World::TRoboGun &gun : _host_station->GetGuns())
             {
                 if ( this == gun.gun_obj )

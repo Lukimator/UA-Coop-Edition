@@ -37,10 +37,14 @@ What the mod does to your installation:
   slot and the unit they were driving.
 - **Metropolis Dawn:** when you win the last mission of a campaign you get *NEW CAMPAIGN UNLOCKED* and continue
   with the next one (Resistance → Ghorkov → Taerkasten) without leaving the session. One commander profile for
-  all three; you can go back to earlier campaigns from the map.
+  all three; you can go back to earlier campaigns from the map. Already played the game and want to skip
+  ahead? Press **Ctrl+Shift+U** on the campaign map: after asking, it opens Ghorkov and Taerkasten for your
+  profile right away, and the **Campaign: x** button (bottom left) switches between them.
 - **Player colours:** host cyan, 2nd orange, 3rd green, 4th magenta. Each player's unit gets a marker and name in
   3D, corners and name on the map, and a blinking mark in the Squadron Manager.
-- **No friendly fire** between units driven by players.
+- **Ping:** middle-click on the map to mark a place for the others: a mark in your colour on everyone's map for
+  a few seconds, with a sound.
+- **No friendly fire** between units driven by players, unless the host turns it on in the lobby.
 
 ### Lobby options (host)
 
@@ -48,6 +52,8 @@ What the mod does to your installation:
   (time between attacks, size of defence forces).
 - **Station: Teleports / Flies.** *Teleports* is the original behaviour. With *Flies* the station physically
   flies to the chosen sector, like the AI stations do, for free; the teleport energy stays as a reserve.
+- **Friendly fire: Off / On.** With *On*, shots from one player damage the units the other players drive.
+  The rest of your units never hurt each other, as in the original game.
 - Enemy forces scale with the number of players.
 
 ### Enemy AI (coop games only)
@@ -62,8 +68,10 @@ With two or more players the original AI was too easy, so in coop games it gets 
 
 ### Internet
 
-- The game tries to open the port on your router by itself (UPnP). The lobby shows the host's public IP
-  (click to copy) and port.
+- The host uses **UDP port 61234** (`net.port` in `NUCLEUS.INI`). The game tries to open it on your router
+  by itself (UPnP); if it can't, forward UDP 61234 to the host's PC by hand. Windows Firewall may ask the
+  first time: allow it.
+- The lobby shows the host's public IP and port (click to copy).
 - If others won't be able to reach you (CGNAT, no UPnP), the lobby warns you. A VPN such as Radmin VPN,
   Tailscale or ZeroTier works as a fallback: join using the host's VPN IP.
 

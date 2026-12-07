@@ -889,6 +889,11 @@ std::string NC_STACK_ypaworld::CampaignEnvOf(int idx)
     return CAMPAIGN_ENVS[idx];
 }
 
+int NC_STACK_ypaworld::CampaignCount()
+{
+    return (int)CAMPAIGN_ENVS.size();
+}
+
 std::string NC_STACK_ypaworld::CampaignTitle(int idx)
 {
     if ( idx < 0 || idx >= (int)CAMPAIGN_TITLES.size() )
@@ -1846,12 +1851,46 @@ void UserData::CoopFlySave()
     }
 }
 
+// COOP: friendly fire between players, kept in env/coop_friendlyfire.txt (0 = off, 1 = on)
+static const char *COOPFF_FILE = "coop_friendlyfire.txt"; // uaOpenMachineFile
+
+bool UserData::CoopFFLoad()
+{
+    static bool loaded = false;
+    if ( loaded )
+        return false;
+    loaded = true;
+    const bool before = coopFF;
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFF_FILE, "r") )
+    {
+        std::string line;
+        if ( f->ReadLine(&line) && !line.empty() )
+            coopFF = line[0] == '1';
+        delete f;
+    }
+    if ( const char *t = SDL_getenv("UA_TESTCOOPFF") ) // test: 0 / 1
+        coopFF = t[0] == '1';
+    if ( coopFF != before )
+        ypa_log_out("COOP: Friendly fire: %s (picked last time)\n", CoopFFName(coopFF));
+    return coopFF != before;
+}
+
+void UserData::CoopFFSave()
+{
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFF_FILE, "w") )
+    {
+        f->printf("%d\n", coopFF ? 1 : 0);
+        delete f;
+    }
+}
+
 void UserData::CoopSendMode()
 {
     if ( !isHost || !p_YW->_isNetGame )
         return;
 
     CoopFlyLoad();
+    CoopFFLoad();
 
     uamessage_coopMode m;
     m.msgID = UAMSG_COOPMODE;
@@ -1859,6 +1898,7 @@ void UserData::CoopSendMode()
     m.mode = netCoopMode;
     m.difficulty = coopDifficulty;
     m.fly = coopFly ? 1 : 0;
+    m.ff = coopFF ? 1 : 0;
     strncpy(m.campaign, p_YW->_campaignEnv.c_str(), sizeof(m.campaign) - 1);
     p_YW->NetBroadcastMessage(&m, sizeof(m), true);
     p_YW->_netDriver->FlushBroadcastBuffer();
@@ -2178,6 +2218,10 @@ void UserData::ShowToolTip(int id)
 
     case 1236: // COOP: teleport / flight of the Host Station
         p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_FLYOPT);
+        break;
+
+    case 1238: // COOP: friendly fire between players
+        p_YW->SetShowingTooltip(NC_STACK_ypaworld::TIP_COOP_FFOPT);
         break;
 
     case 1174: // COOP: the slider of Horizon Depth
@@ -2531,6 +2575,14 @@ void UserData::ShowLanguageMenu()
 void sub_4EDCD8(NC_STACK_ypaworld *yw)
 {
     yw->_briefScreen.Stage = TBriefengScreen::STAGE_CANCEL;
+}
+
+// COOP 07-12 (GitHub issue #3): Ctrl+Shift+U on the campaign map asks first
+void UserData::AskUnlockCampaigns()
+{
+    if ( !_menuMsgBox->IsEnabled() )
+        ShowMenuMsgBox(MSGBOX_UNLOCKCAMPAIGNS, "Unlock all campaigns for " + UserName + "?",
+                       "Ghorkov and Taerkasten without finishing the campaign before", false);
 }
 
 void UserData::ShowMenuMsgBox(int code, const std::string &txt1, const std::string &txt2, bool okOnly)
@@ -3528,7 +3580,7 @@ void UserData::GameShellUiHandleInput()
             const NetUpnp::Info in = NetUpnp::GetInfo();
             if ( !in.pubIP.empty() )
             {
-                const std::string ip = in.pubIP + (in.port == 61234 ? std::string("") : fmt::sprintf(":%d", (int)in.port));
+                const std::string ip = in.pubIP + fmt::sprintf(":%d", (int)in.port); // with the port, also the usual one (07-12)
                 SDL_SetClipboardText(ip.c_str());
                 coopNetPanelCopied = SDL_GetTicks();
                 log_netlog("COOP: host IP %s copied to the clipboard\n", ip.c_str());
@@ -3992,12 +4044,44 @@ void UserData::GameShellUiHandleInput()
     }
 
     // Metropolis Dawn: "Campaign: x" on the campaign map once a later campaign was reached
-    // (not for the coop copilot: it follows the host)
+    // (not for the coop copilot: it follows the host). Before that, Ctrl+Shift+U on the map asks to unlock
+    // them (07-12, GitHub issue #3: players who finished the game long ago go straight to Ghorkov or Taerkasten;
+    // hidden on purpose, explained in the README: most players start from the Resistance)
     {
-        bool show = EnvMode == ENVMODE_SINGLEPLAY && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU
+        const bool onMap = EnvMode == ENVMODE_SINGLEPLAY && p_YW->_levelInfo.State == TLevelInfo::STATE_MENU
                     && p_YW->_briefScreen.Stage == TBriefengScreen::STAGE_NONE
-                    && NC_STACK_ypaworld::CampaignMaxReached(UserName) > 0
                     && !(CoopMapActive() && !isHost) && p_YW->_campaignNext.empty();
+        const int mxReached = NC_STACK_ypaworld::CampaignMaxReached(UserName);
+        bool show = onMap && mxReached > 0;
+
+        if ( onMap && mxReached == 0 && Input->KbdLastHit == Input::KC_U
+             && Input::Engine.GetKeyState(Input::KC_CTRL) && Input::Engine.GetKeyState(Input::KC_SHIFT) )
+        {
+            Input->KbdLastHit = Input::KC_NONE;
+            AskUnlockCampaigns();
+        }
+
+        // the answer to "Unlock campaigns"
+        if ( _menuMsgBoxCode == MSGBOX_UNLOCKCAMPAIGNS && !_menuMsgBox->IsEnabled() )
+        {
+            _menuMsgBoxCode = 0;
+            if ( _menuMsgBox->GetMsgBox()->Result == 1 && !UserName.empty() )
+            {
+                NC_STACK_ypaworld::CampaignSetMaxReached(UserName, NC_STACK_ypaworld::CampaignCount() - 1);
+                ypa_log_out("CAMPAIGN: %s unlocked every campaign (button on the map)\n", UserName.c_str());
+            }
+        }
+
+        if ( show )
+        {
+            const int mx = NC_STACK_ypaworld::CampaignMaxReached(UserName);
+            const int key = mx * 16 + NC_STACK_ypaworld::CampaignIndex(p_YW->_campaignEnv);
+            if ( key != p_YW->_campaignBtnMax )
+            {
+                p_YW->_campaignBtnMax = key;
+                sub_bar_button->SetText(1027, "Campaign: " + NC_STACK_ypaworld::CampaignTitle(NC_STACK_ypaworld::CampaignIndex(p_YW->_campaignEnv)));
+            }
+        }
         if ( show != p_YW->_campaignBtnShown )
         {
             NC_STACK_button::button_66arg a;
@@ -5213,6 +5297,16 @@ void UserData::GameShellUiHandleInput()
             CoopSendMode();
         }
 
+        // COOP: the host turns friendly fire between players on or off
+        if ( r.code == 1238 && isHost && netCoopMode == NETMODE_COOPCAMPAIGN && netSelMode == NETSCREEN_INSESSION )
+        {
+            CoopFFLoad();
+            coopFF = !coopFF;
+            ypa_log_out("COOP: Friendly fire: %s\n", CoopFFName(coopFF));
+            CoopFFSave();
+            CoopSendMode();
+        }
+
         if ( r.code == 103 || r.code == 1202 )
         {
             ExitFromNetworkToMain();
@@ -5839,6 +5933,12 @@ void UserData::GameShellUiHandleInput()
     v410.butID = 1237;
     network_button->Disable(&v410);
 
+    v410.butID = 1238; // COOP: friendly fire, the same (and its text)
+    network_button->Disable(&v410);
+
+    v410.butID = 1239;
+    network_button->Disable(&v410);
+
     v410.butID = UIWidgets::NETWORK_MENU_WIDGET_IDS::BTN_CREATE_SESSTION;
     network_button->Disable(&v410);
 
@@ -6137,6 +6237,14 @@ void UserData::GameShellUiHandleInput()
             dif.butID = 1236;
             network_button->Enable(&dif); // (r.code 1236)
             dif.butID = 1237;
+            network_button->Enable(&dif);
+
+            if ( isHost && CoopFFLoad() )
+                CoopSendMode();
+            network_button->SetText(1238, CoopFFName(coopFF));
+            dif.butID = 1238;
+            network_button->Enable(&dif); // (r.code 1238)
+            dif.butID = 1239;
             network_button->Enable(&dif);
         }
         else

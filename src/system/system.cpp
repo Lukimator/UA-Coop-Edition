@@ -8,6 +8,7 @@
 #include "fsmgr.h"
 #include "../utils.h"
 #include "../log.h"
+void PerfShotBeforeSwap(); // UA_PERF_SHOTS (yw_game.cpp, comparison runs)
 
 
 namespace System
@@ -396,6 +397,7 @@ void Flip()
         }
         ypa_log_out("TESTDUMP frame %d at %d ms\n", n - 1, (int)SDL_GetTicks());
     }
+    PerfShotBeforeSwap(); // UA_PERF_SHOTS (yw_game.cpp)
     SDL_GL_SwapWindow(window);
 }
 

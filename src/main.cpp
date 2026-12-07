@@ -2,6 +2,13 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include <unistd.h> // chdir
+#include <dirent.h>
+#include <sys/stat.h>
+#include <strings.h>
+#include <cerrno>
+#include <cstdio>
 #endif
 #include "system/fsmgr.h"
 #include "system/system.h"
@@ -832,6 +839,23 @@ int ProcessMenuFrame()
         {
             GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", tm) );
             exit(0);
+        }
+
+        // UA_TESTMAPUNLOCK=<1 | 2>: Ctrl+Shift+U on the map at 1 s; 2: and answered yes at 2 s
+        if ( const char *tu = SDL_getenv("UA_TESTMAPUNLOCK") )
+        {
+            static int us = 0;
+            if ( stage == 1 && us == 0 && SDL_GetTicks() - t0 > 1000 )
+            {
+                userdata.AskUnlockCampaigns();
+                us = 1;
+            }
+            else if ( stage == 1 && us == 1 && tu[0] == '2' && SDL_GetTicks() - t0 > 2000 && userdata._menuMsgBox->IsEnabled() )
+            {
+                userdata._menuMsgBox->GetMsgBox()->Result = 1;
+                userdata._menuMsgBox->SetEnable(false);
+                us = 2;
+            }
         }
     }
 
@@ -1703,6 +1727,69 @@ static bool CopyDirTree(const std::wstring &from, const std::wstring &to)
     FindClose(h);
     return true;
 }
+#else
+// Linux and the rest: same copy with POSIX calls. Names are found ignoring case (a Linux copy of the CD may
+// have env/ or ENV/), and the mod's folders take the names the Windows version uses
+static bool CopyDirTree(const std::string &from, const std::string &to)
+{
+    if ( mkdir(to.c_str(), 0755) != 0 && errno != EEXIST )
+        return false;
+    DIR *dir = opendir(from.c_str());
+    if ( !dir )
+        return true;
+    while ( struct dirent *e = readdir(dir) )
+    {
+        std::string n = e->d_name;
+        if ( n == "." || n == ".." )
+            continue;
+        const std::string src = from + "/" + n, dst = to + "/" + n;
+        struct stat st;
+        if ( stat(src.c_str(), &st) != 0 )
+            continue;
+        if ( S_ISDIR(st.st_mode) )
+            CopyDirTree(src, dst);
+        else if ( access(dst.c_str(), F_OK) != 0 ) // never over an existing file
+        {
+            FILE *in = fopen(src.c_str(), "rb");
+            if ( !in )
+                continue;
+            if ( FILE *out = fopen(dst.c_str(), "wb") )
+            {
+                char buf[65536];
+                size_t k;
+                while ( (k = fread(buf, 1, sizeof(buf), in)) > 0 )
+                    fwrite(buf, 1, k, out);
+                fclose(out);
+            }
+            fclose(in);
+        }
+    }
+    closedir(dir);
+    return true;
+}
+
+// The entry of folder `in` named `name` ignoring case, or "" if there is none
+static std::string FindNoCase(const std::string &in, const std::string &name)
+{
+    std::string found;
+    if ( DIR *dir = opendir(in.c_str()) )
+    {
+        while ( struct dirent *e = readdir(dir) )
+            if ( !strcasecmp(e->d_name, name.c_str()) )
+            {
+                found = e->d_name;
+                break;
+            }
+        closedir(dir);
+    }
+    return found;
+}
+
+static bool IsDir(const std::string &path)
+{
+    struct stat st;
+    return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
 #endif
 
 static void SeedModFolders()
@@ -1731,6 +1818,32 @@ static void SeedModFolders()
         // The game's logs are not ours
         for (const wchar_t *log : {L"ypa_log.txt", L"d3dlog.txt", L"dinplog.txt", L"sdlInputLog.txt"})
             DeleteFileW((mod + L"\\" + d + L"\\" + log).c_str());
+    }
+#else
+    std::vector<std::string> &cmdl = System::GetCmdLineArray();
+    int32_t i = System::FindCmdLineArg("-mod");
+    if ( i < 0 || i + 1 >= (int32_t)cmdl.size() || cmdl[i + 1].empty() )
+        return;
+    const std::string mods = FindNoCase(".", "mods");
+    const std::string modName = mods.empty() ? "" : FindNoCase(mods, cmdl[i + 1]);
+    if ( modName.empty() || !IsDir(mods + "/" + modName) )
+        return;
+    const std::string mod = mods + "/" + modName;
+
+    for (const char *d : {"ENV", "SAVE", "Ghor_env", "Taer_env", "Ghorsave", "Taersave"})
+    {
+        const std::string src = FindNoCase(".", d);
+        if ( !IsDir(src) || !FindNoCase(mod, d).empty() )
+            continue;
+        const std::string dst = mod + "/" + d;
+        CopyDirTree(src, dst);
+        // The game's logs are not ours
+        for (const char *log : {"ypa_log.txt", "d3dlog.txt", "dinplog.txt", "sdlInputLog.txt"})
+        {
+            const std::string l = FindNoCase(dst, log);
+            if ( !l.empty() )
+                remove((dst + "/" + l).c_str());
+        }
     }
 #endif
 }
@@ -1876,6 +1989,24 @@ int main(int argc, char *argv[])
 
     while ( true )
     {
+        // UA_TEST_FPS_LOG=1: frames really run every two seconds, in the log (same line as UA Reforged's, for
+        // comparisons: "[FPS] n frames in t ms = x fps")
+        {
+            static const bool fpsLog = SDL_getenv("UA_TEST_FPS_LOG") != NULL;
+            static uint32_t fpsT0 = 0, fpsN = 0;
+            if ( fpsLog )
+            {
+                const uint32_t t = SDL_GetTicks();
+                if ( !fpsT0 )
+                    fpsT0 = t;
+                else if ( ++fpsN, t - fpsT0 >= 2000 )
+                {
+                    ypa_log_out("[FPS] %u frames in %u ms = %.1f fps\n", fpsN, t - fpsT0, fpsN * 1000.0 / (t - fpsT0));
+                    fpsT0 = t;
+                    fpsN = 0;
+                }
+            }
+        }
         // UA_TESTCRASHAFTER=s: a crash after s seconds; UA_TESTHANGAFTER=s: 25 s without events (the crash log
         // and the hang watcher, log.cpp)
         static const uint32_t testCrash = SDL_getenv("UA_TESTCRASHAFTER") ? atoi(SDL_getenv("UA_TESTCRASHAFTER")) * 1000 : 0;

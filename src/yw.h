@@ -553,6 +553,11 @@ public:
     static const char *CoopFlyName(bool on) { return on ? "Flies" : "Teleports"; }
     bool CoopFlyLoad(); // host: the one picked last time (env/coop_station.txt)
     void CoopFlySave();
+    // COOP: friendly fire between the units the players drive (the host picks it in the lobby, 07-12; off = the rule of 25-11)
+    bool coopFF = false;
+    static const char *CoopFFName(bool on) { return on ? "On" : "Off"; }
+    bool CoopFFLoad(); // host: the one picked last time (env/coop_friendlyfire.txt)
+    void CoopFFSave();
     bool CoopDifficultyLoad(); // host: the difficulty picked last time (env/coop_difficulty.txt)
     void CoopDifficultySave();
     bool coopMap = false; // COOP campaign: the campaign map belongs to the network session (the host picks)
@@ -766,6 +771,7 @@ public:
     
     uint8_t confirmMode;
     int _menuMsgBoxCode = 0;
+    enum { MSGBOX_UNLOCKCAMPAIGNS = 0x55AC }; // _menuMsgBoxCode: the yes/no of Ctrl+Shift+U (unlock campaigns) on the map
 
     EnvAction envAction;
 
@@ -884,6 +890,7 @@ void ConnectToServer(std::string connStr, bool wait = true);
     int ypaworld_func158__sub0__sub7();
     void ShowConfirmDialog(int a2, const std::string &txt1, const std::string &txt2, int a5);
     void ShowMenuMsgBox(int code, const std::string &txt1, const std::string &txt2, bool OkOnly);
+    void AskUnlockCampaigns();
     void sub_46D2B4();
     void InputConfCopyToBackup();
     void InputInvertSync(); // COOP
@@ -2420,7 +2427,8 @@ public:
     enum { TIP_COOP_CAMPAIGN = 0x7FFF0001, TIP_COOP_INVERTX = 0x7FFF0002, TIP_COOP_INVERTY = 0x7FFF0003,
            TIP_COOP_STYLE = 0x7FFF0004, TIP_COOP_UISCALE = 0x7FFF0005, TIP_COOP_BARSCALE = 0x7FFF0006,
            TIP_COOP_FPS = 0x7FFF0007, TIP_COOP_INTRO = 0x7FFF0008, TIP_COOP_VIEW = 0x7FFF0009,
-           TIP_COOP_RESERVE = 0x7FFF000A, TIP_COOP_FLYTO = 0x7FFF000B, TIP_COOP_FLYOPT = 0x7FFF000C };
+           TIP_COOP_RESERVE = 0x7FFF000A, TIP_COOP_FLYTO = 0x7FFF000B, TIP_COOP_FLYOPT = 0x7FFF000C,
+           TIP_COOP_FFOPT = 0x7FFF000D };
 
     std::string GetTooltipString() const
     {
@@ -2448,6 +2456,9 @@ public:
         if ( _toolTipId == TIP_COOP_FLYOPT )
             return "Teleport: the Host Station beams, as in the original game\n"
                    "Flies: no teleport, it flies there as the enemy Host Stations do";
+        if ( _toolTipId == TIP_COOP_FFOPT )
+            return "Off: the players' shots do not hurt the units the other players drive\n"
+                   "On: they do (the rest of your units never hurt each other, as in the original game)";
         if ( _toolTipId == TIP_COOP_INTRO )
             return "Play the intro video when the game starts";
         if ( _toolTipId == TIP_COOP_FPS )
@@ -2827,9 +2838,11 @@ public:
     static int CampaignIndex(const std::string &env);        // 0 Resistance, 1 Ghorkov, 2 Taerkasten
     static std::string CampaignEnvOf(int idx);               // "base" for 0 (for _campaignNext)
     static std::string CampaignTitle(int idx);
+    static int CampaignCount();
     static int CampaignMaxReached(const std::string &user);  // furthest campaign this commander reached
     static void CampaignSetMaxReached(const std::string &user, int idx);
     bool _campaignBtnShown = false;                          // map: "Campaign: x" button (back to earlier ones)
+    int _campaignBtnMax = -1;                                // caption made for: furthest campaign * 16 + current one (shown once furthest > 0)
     bool SwitchCampaign(const std::string &envArg);
     // COOP 15-11: one commander for the three campaigns: one profile list, each profile
     // remembers its campaign (save/<name>/coop_campaign.txt), its own stats and playing time go
@@ -2916,6 +2929,7 @@ public:
     int _coopGunAllyAt = -100000; // ... last hit one of ours (a player's bullets do)
     bool _isCoop = false;         // net.coop: everybody commands the Resistance station
     // COOP campaign with "Station: flies": the shared station does not teleport
+    bool CoopFFOn() const { return _isCoop && _GameShell && _GameShell->coopFF; }
     bool CoopFlyOn() const { return _isCoop && _GameShell && _GameShell->coopFly && _GameShell->netCoopMode == UserData::NETMODE_COOPCAMPAIGN; }
     int _coopStationOwner = 1;    // owner of the shared station: the level's first one (1 in the Resistance campaign, 6 or 4 in Metropolis Dawn)
     bool _coopCopilot = false;    // coop and this machine does not simulate the station
@@ -2951,6 +2965,13 @@ public:
     void CoopSendSectors();
     void CoopApplySectors(const struct uamessage_coopSectors *m);
     void CoopNetDiag();                      // NETSTAT line, and the host's sync summary
+    // COOP 07-12 (GitHub issue #2): pings on the map (middle click), drawn for a while in the player's colour
+    struct TCoopPing { float x = 0.0, z = 0.0; int slot = 0; uint32_t at = 0; };
+    std::vector<TCoopPing> _coopPings;
+    static constexpr uint32_t COOP_PING_MS = 6000;
+    void CoopPing(float x, float z);                       // mine: shown here and sent
+    void CoopPingAdd(float x, float z, int slot, bool mine); // shown (and the sound)
+    void CoopPingTick();
     std::vector<uint8_t> CoopSyncSummary();  // what this machine has, in the UAMSG_COOPSYNC format
     void CoopSyncCompare(const std::vector<uint8_t> &host); // copilot: log what differs
     std::vector<uint8_t> _coopHistoryIn;     // copilot: the station's level history being received

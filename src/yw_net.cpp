@@ -27,7 +27,11 @@ static std::string yw_coopLogArchiveName(int level, const char *who)
     FSMgr::iDir::createDir("env/logs");
     std::time_t t = std::time(NULL);
     std::tm tmv;
+#ifdef _WIN32
     localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
     std::string base = fmt::sprintf("env/logs/%04d%02d%02d_%02d%02d%02d_level%02d_%s", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, level, who);
     std::string name = base + ".txt";
@@ -3941,6 +3945,12 @@ size_t yw_handleNormMsg(NC_STACK_ypaworld *yw, windp_recvMsg *msg, std::string *
             log_netlog("COOP: Station: %s (from the host)\n", UserData::CoopFlyName(yw->_GameShell->coopFly));
         }
 
+        if ( !yw->_GameShell->isHost && yw->_GameShell->coopFF != (cmMsg->ff != 0) )
+        {
+            yw->_GameShell->coopFF = cmMsg->ff != 0;
+            log_netlog("COOP: Friendly fire: %s (from the host)\n", UserData::CoopFFName(yw->_GameShell->coopFF));
+        }
+
         // COOP join in progress: the host is playing a level, it sends it on request
         if ( !yw->_GameShell->isHost )
         {
@@ -4072,6 +4082,19 @@ size_t yw_handleNormMsg(NC_STACK_ypaworld *yw, windp_recvMsg *msg, std::string *
 
         if ( yw_coopPiece(yw->_coopSyncIn, yw->_coopSyncGot, syMsg) )
             yw->CoopSyncCompare(yw->_coopSyncIn);
+    }
+    break;
+
+    case UAMSG_COOPPING:
+    {
+        szmsg = sizeof(uamessage_coopPing);
+        uamessage_coopPing *pMsg = (uamessage_coopPing *)msg->data;
+
+        if ( !yw->_isCoop || pMsg->level != (uint32_t)yw->_levelInfo.LevelID || yw->_levelInfo.State != TLevelInfo::STATE_PLAYING )
+            break;
+
+        yw->CoopPingAdd(pMsg->x, pMsg->z, pMsg->slot, false);
+        log_netlog("COOP PING: %s at %.0f,%.0f\n", msg->senderName.c_str(), pMsg->x, pMsg->z);
     }
     break;
 
@@ -4946,8 +4969,72 @@ void NC_STACK_ypaworld::CoopApplySectors(const uamessage_coopSectors *m)
         log_netlog("COOP SECTORS: %d sector(s) to the host's owner:%s at %ds\n", nFixed, fixed.c_str(), _timeStamp / 1000);
 }
 
+void NC_STACK_ypaworld::CoopPing(float x, float z)
+{
+    if ( !_isCoop || !_isNetGame || !_netDriver || _levelInfo.State != TLevelInfo::STATE_PLAYING )
+        return;
+    static uint32_t last = 0;
+    const uint32_t now = SDL_GetTicks();
+    if ( now - last < 700 ) // no flood
+        return;
+    last = now;
+
+    const int slot = std::max(0, CoopMySlot());
+    CoopPingAdd(x, z, slot, true);
+
+    uamessage_coopPing m;
+    m.msgID = UAMSG_COOPPING;
+    m.owner = _userRobo ? _userRobo->_owner : 0;
+    m.x = x;
+    m.z = z;
+    m.slot = slot;
+    m.level = _levelInfo.LevelID;
+    NetBroadcastMessage(&m, sizeof(m), true);
+    log_netlog("COOP PING: mine at %.0f,%.0f (sector %d,%d)\n", x, z, (int)(x / World::CVSectorLength), (int)(-z / World::CVSectorLength));
+}
+
+void NC_STACK_ypaworld::CoopPingAdd(float x, float z, int slot, bool mine)
+{
+    if ( _coopPings.size() >= 8 )
+        _coopPings.erase(_coopPings.begin());
+    TCoopPing p;
+    p.x = x;
+    p.z = z;
+    p.slot = slot & 3;
+    p.at = SDL_GetTicks();
+    _coopPings.push_back(p);
+    SFXEngine::SFXe.startSound(&_GameShell->samples1_info, World::SOUND_ID_ATTEN);
+    (void)mine;
+}
+
+void NC_STACK_ypaworld::CoopPingTick()
+{
+    const uint32_t now = SDL_GetTicks();
+    if ( _levelInfo.State != TLevelInfo::STATE_PLAYING )
+        _coopPings.clear();
+    while ( !_coopPings.empty() && now - _coopPings.front().at > COOP_PING_MS )
+        _coopPings.erase(_coopPings.begin());
+
+    // UA_TESTPING=<ms>: a ping next to my station at that time of the level and every 4 s after (tests)
+    static const char *tp = SDL_getenv("UA_TESTPING");
+    if ( tp && _userRobo && _levelInfo.State == TLevelInfo::STATE_PLAYING )
+    {
+        static uint32_t next = 0;
+        const uint32_t t = _timeStamp;
+        if ( !next )
+            next = atoi(tp);
+        if ( t > next )
+        {
+            next = t + 4000;
+            CoopPing(_userRobo->_position.x + 1200.0, _userRobo->_position.z - 1200.0);
+        }
+    }
+}
+
 void NC_STACK_ypaworld::CoopNetDiag()
 {
+    CoopPingTick();
+
     const bool playing = _netDriver && _userRobo && _levelInfo.State == TLevelInfo::STATE_PLAYING && !_gamePaused;
     if ( !playing )
         NetDiag::VhclGapReset();
@@ -6781,6 +6868,7 @@ bool NC_STACK_ypaworld::CoopJipBegin(const std::string &name)
     cmMsg.mode = usr->netCoopMode;
     cmMsg.difficulty = usr->coopDifficulty;
     cmMsg.fly = usr->coopFly ? 1 : 0;
+    cmMsg.ff = usr->coopFF ? 1 : 0;
     strncpy(cmMsg.campaign, _campaignEnv.c_str(), sizeof(cmMsg.campaign) - 1);
     cmMsg.inGame = _levelInfo.LevelID;
     cmMsg.hostMap = usr->coopMap ? 1 : 0;
