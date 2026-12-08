@@ -5939,7 +5939,14 @@ void NC_STACK_ypaworld::CoopDriveFrame()
             if ( _timeStamp - lastLog >= 5000 || _timeStamp < lastLog )
             {
                 lastLog = _timeStamp;
-                log_netlog("COOP: station energy %d/%d at %ds\n", _userRobo->_energy, _userRobo->_energy_max, _timeStamp / 1000);
+            {
+                // (09-12) and its other two batteries: fly_energy (coop_station.txt) spends the reserve
+                NC_STACK_yparobo *sr = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
+                log_netlog("COOP: station energy %d/%d (build %d, reserve %d%s) sector owner %d at %ds\n", _userRobo->_energy,
+                           _userRobo->_energy_max, sr ? sr->_roboEnergyLife : -1, sr ? sr->_roboEnergyMove : -1,
+                           sr && sr->_coopFlying ? ", flying" : "", _userRobo->_pSector ? _userRobo->_pSector->owner : -1,
+                           _timeStamp / 1000);
+            }
             }
             // and any big rise in one second (not in one frame: the recharge of the sector, for example)
             {

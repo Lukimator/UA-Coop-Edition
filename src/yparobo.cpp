@@ -790,8 +790,25 @@ void NC_STACK_yparobo::doBeamUpdate(int a2)
 // COOP, lobby option "Station: flies": the order that teleports makes the station fly there, with the engine of
 // the enemy stations (the player's one has the same force, mass and drag in ROBOS.SCR, the original never uses
 // them). It turns to where it goes as they do (CoopFlyTurn). Free, as for the enemy ones.
+int NC_STACK_yparobo::CoopFlyEnergyCost() const
+{
+    if ( !_world || !_world->_GameShell || _world->_coopCopilot || !IsPlayerRobo() )
+        return 0;
+    return _world->_GameShell->coopFlyEnergy;
+}
+
 void NC_STACK_yparobo::CoopFlyTo(const vec3d &pos)
 {
+    // fly_energy (coop_station.txt): a flight that ran out of reserve ends at half speed; the next one takes off at
+    // full speed only if the reserve holds one sector's cost (no fast-slow-fast pulses within a flight)
+    if ( const int cost = CoopFlyEnergyCost() )
+    {
+        const bool slow = _roboEnergyMove < std::min(cost, std::max(1, _energy_max));
+        if ( slow != _coopFlyNoEnergy )
+            ypa_log_out("COOP FLY: reserve %d (fly_energy %d): %s speed\n", _roboEnergyMove, cost, slow ? "half" : "full");
+        _coopFlyNoEnergy = slow;
+        _coopFlyEnergyAcc = 0.0f;
+    }
     if ( _beam_time ) // going through the gate
         return;
 
@@ -1086,6 +1103,10 @@ void NC_STACK_yparobo::CoopFlyUpdate(update_msg *arg)
 
         // speed it should have: so that it can stop there with the same acceleration
         float want = std::min(sqrtf(2.0f * acc * 0.9f * dist), std::min(maxSpd, _coopFlyMaxSpd));
+        // fly_energy (coop_station.txt): with the reserve empty, half the speed it would have (as asked in issue #7;
+        // halving only the top speed did little: braking and climbing keep it well under it)
+        if ( CoopFlyEnergyCost() > 0 && _coopFlyNoEnergy )
+            want *= 0.5f;
         vec2d wantV = dir * want;
         vec2d dv = wantV - vel.XZ();
         // braking is stronger than speeding up, as for the enemy stations (drag x3 and more). Braking = taking
@@ -1125,6 +1146,17 @@ void NC_STACK_yparobo::CoopFlyUpdate(update_msg *arg)
         {
             _position.x += v.x * dt;
             _position.z += v.y * dt;
+        }
+
+        // fly_energy (coop_station.txt, 0 = free): energy per sector flown from the reserve (the teleport battery),
+        // owed here and charged by EnergyInteract at the batteries' own pace (4 times a second, with their refill and
+        // evening out: not a step every frame). Empty: half speed (want above) until it arrives, and nothing more is
+        // charged, so the reserve, and the life and building batteries that the station evens out with it, refill
+        // as usual instead of bleeding into the flight. The next order decides its speed again (CoopFlyTo)
+        if ( const int cost = CoopFlyEnergyCost() )
+        {
+            if ( !_coopFlyNoEnergy )
+                _coopFlyEnergyAcc += (_position.XZ() - _old_pos.XZ()).length() * cost / 1200.0f;
         }
 
         if ( _coopFlying && dist >= 100.0 )
@@ -5527,6 +5559,21 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
 
         int v61 = _roboEnergyLife;
         int v59 = _roboEnergyMove;
+
+        // COOP fly_energy: what the flight owes (CoopFlyUpdate), with the batteries' own tick (after v59: the HUD's
+        // up/down marks include it)
+        if ( _coopFlyEnergyAcc >= 1.0f )
+        {
+            const int take = (int)_coopFlyEnergyAcc;
+            _coopFlyEnergyAcc -= take;
+            _roboEnergyMove = std::max(0, _roboEnergyMove - take);
+            if ( _roboEnergyMove <= 0 && _coopFlying && !_coopFlyNoEnergy )
+            {
+                _coopFlyNoEnergy = true;
+                _coopFlyEnergyAcc = 0.0f;
+                ypa_log_out("COOP FLY: reserve empty (fly_energy %d): half speed until it arrives\n", CoopFlyEnergyCost());
+            }
+        }
 
         _energy_time = _clock;
 

@@ -1,4 +1,5 @@
 #include "hdfx.h"
+#include "hdtrails.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -3463,6 +3464,8 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
                 wobj->_position = wobj->_position - wobj->_rotation.AxisZ() * 30.0;
         }
 
+        HdTrails::Launch(wobj, this, wobj->_position); // COOP (Remastered): muzzle flash + trail head (only looks)
+
         /** Missiles will be stored in another list
          *  so kidref will be not attached to anything.
          *  Looks it's somehow related to mentioned problem with dead cache.
@@ -5795,6 +5798,8 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                     v55 = 0;
                 }
             }
+
+            HdTrails::MgunShot(this, v55 ? v80 : _position + arg->field_0 * 1000.0); // COOP (Remastered): flash + tracers
 
             if ( v55 )
             {

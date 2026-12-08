@@ -525,6 +525,44 @@ rsrc * NC_STACK_ilbm::READ_ILBM(IDVList &stak, IFFile *mfil, int transp)
 
 
 // Create ilbm resource node and fill rsrc field data
+// style Reforged: the sets' building facade atlases (berud = ruins + the panel-block towers), as UA Reforged
+static bool FacadeAtlasName(std::string n)
+{
+    size_t z = n.find(char(0)); // embedded names (EMRS) come padded with zeros
+    if ( z != std::string::npos )
+        n.resize(z);
+    size_t sl = n.find_last_of("/\:");
+    if ( sl != std::string::npos )
+        n = n.substr(sl + 1);
+    for ( char &c : n )
+        c = tolower((unsigned char)c);
+    return n == "city1.ilbm" || n == "hype.ilbm" || n == "macht.ilbm" || n == "fcity1.ilbm" || n == "fhype.ilbm" ||
+           n == "fmacht.ilbm" || n == "berud.ilbm" || n == "fberud.ilbm";
+}
+
+static rsrc *TagFacade(rsrc *res, const std::string &name)
+{
+    if ( res && res->data )
+    {
+        // the floor atlases of the set being loaded (gfx_ground.cpp)
+        std::string n = name.substr(0, name.find(char(0)));
+        size_t sl = n.find_last_of("/\:");
+        if ( sl != std::string::npos )
+            n = n.substr(sl + 1);
+        if ( n.size() == 11 && !StriCmp(n.substr(0, 5), "boden") && !StriCmp(n.substr(6), ".ilbm") && n[5] >= '1' && n[5] <= '5' )
+        {
+            ((ResBitmap *)res->data)->groundAtlas = n[5] - '0';
+            ((ResBitmap *)res->data)->groundSet = GFX::GFXEngine::RfGroundSet;
+        }
+    }
+    if ( res && res->data && FacadeAtlasName(name) )
+    {
+        ((ResBitmap *)res->data)->facadeAtlas = true;
+        ypa_log_out("COOP RFATMOS: facade atlas %s\n", name.c_str());
+    }
+    return res;
+}
+
 rsrc * NC_STACK_ilbm::rsrc_func64(IDVList &stak)
 {
     const std::string resName = stak.Get<std::string>(RSRC_ATT_NAME, "");
@@ -629,7 +667,7 @@ rsrc * NC_STACK_ilbm::rsrc_func64(IDVList &stak)
                 bitm->height = hd->h;
                 bitm->swTex = hd;
                 res->data = bitm;
-                return res;
+                return TagFacade(res, resName);
             }
         }
 
@@ -652,7 +690,7 @@ rsrc * NC_STACK_ilbm::rsrc_func64(IDVList &stak)
     if ( selfOpened )
         delete mfile;
 
-    return res;
+    return TagFacade(res, resName);
 }
 
 void ILBM__WRITE_TO_FILE_BMHD(IFFile *mfile, ResBitmap *bitm)

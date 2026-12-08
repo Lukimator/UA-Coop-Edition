@@ -27,9 +27,10 @@ protected:
         vec3d Vec;
         
         int32_t Age = 0;
+        uint32_t Seed = 0; // COOP (Remastered, hdsprites.cpp): per-particle spin and variant
         
-        Frak(NC_STACK_particle *base, const vec3d& pos, const vec3d& vec, int32_t age = 0)
-        : pParticleGen(base), Pos(pos), Vec(vec), Age(age) 
+        Frak(NC_STACK_particle *base, const vec3d& pos, const vec3d& vec, int32_t age = 0, uint32_t seed = 0)
+        : pParticleGen(base), Pos(pos), Vec(vec), Age(age), Seed(seed)
         {};
     };
     

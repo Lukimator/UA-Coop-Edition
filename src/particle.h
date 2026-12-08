@@ -123,6 +123,10 @@ public:
     size_t _onVerticeID = 0;
     int _lifePerAde = 1;
     std::vector<NC_STACK_ade *> _lifeStagesAdes;
+    // COOP (Remastered) trails (hdtrails.cpp HideParticle): cached "1998 trail sprite our smoke replaces"
+    bool _trailsHide = false;
+    size_t _trailsHideStages = 0;
+    uint32_t _trailsHideEpoch = 0;
     std::vector<GFX::TMesh> _meshCache;
     vec3d _accelStart;
     vec3d _accelEnd;

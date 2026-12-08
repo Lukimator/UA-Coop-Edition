@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "rfmodels.h"
 #include "includes.h"
 #include "system/movie.h"
 #include "yw.h"
@@ -13,6 +14,7 @@
 #include "env.h"
 #include "loaders.h"
 #include "system/inivals.h"
+#include "coopupdate.h"
 
 extern GuiList stru_5C91D0;
 
@@ -643,6 +645,10 @@ NC_STACK_base *load_set_base()
             base->AddKid(slurp);
         }
     }
+    // style Reforged: UA Reforged's HD unit models (rfmodels.cpp)
+    if ( base && !base->GetKidList().empty() )
+        RfModels::ApplySet(base->GetKidList().front());
+
     return base;
 }
 
@@ -1040,6 +1046,7 @@ int NC_STACK_ypaworld::yw_LoadSet(int setID)
             _setId = 0;
         }
 
+        GFX::GFXEngine::RfGroundSet = setID; // style Reforged: tags this set's floor atlases (ilbm.cpp)
         _setData = load_set_base();
         if ( !_setData )
         {
@@ -2274,10 +2281,10 @@ void ypaworld_func158__d3d_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
     usr->d3d_listvw.ItemsPreLayout(yw, &usr->d3d_listvw.itemBlock, 0, "uvw");
 
     // COOP: the list is the style now (Classic / Remastered)
-    static const char *styles[2] = {"Classic", "Remastered"};
+    static const char *styles[3] = {"Classic", "Remastered", "Reforged"}; // Reforged: only with its pack
 
-    usr->d3d_listvw.numEntries = 2;
-    usr->d3d_listvw.shownEntries = 2;
+    usr->d3d_listvw.numEntries = (GFX::GFXEngine::ReforgedPack() || CoopUpdate::PackOffered()) ? 3 : 2;
+    usr->d3d_listvw.shownEntries = usr->d3d_listvw.numEntries;
     int j = MMIN(usr->d3d_listvw.firstShownEntries + usr->d3d_listvw.shownEntries, usr->d3d_listvw.numEntries);
 
     for (int i = usr->d3d_listvw.firstShownEntries; i < j; i++)

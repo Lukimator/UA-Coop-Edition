@@ -4111,9 +4111,305 @@ void sb_0x4d7c08__sub0__sub1()
 }
 
 
+// COOP (Remastered, 08-12): the big map (~21000 HD pieces a frame at 3440x1440, it halved the frame rate) is drawn
+// into a texture and reused until something in it changes, and redrawn at least every 33 ms so the units move at
+// 30 a second (the idea of UA Reforged, Amelia Aura: its map is only drawn again when something changes and its
+// moving units up to 30 times a second). Changes: the window (place, size, zoom, scroll, layers, dragging), what
+// its window commands draw, the mouse over it or a button down there. UA_MAPCACHE=0: drawn every frame as before
+struct MapCacheKey
+{
+    int x = 0, y = 0, w = 0, h = 0, zoom = 0, layers = 0, flags = 0, sw = 0, sh = 0, mx = -1, my = -1, buttons = 0;
+    float sx = 0, sy = 0;
+    uint64_t body = 0;
+    bool skin = false;
+    int faction = 0;
+    bool operator==(const MapCacheKey &k) const
+    {
+        return x == k.x && y == k.y && w == k.w && h == k.h && zoom == k.zoom && layers == k.layers && flags == k.flags &&
+               sw == k.sw && sh == k.sh && mx == k.mx && my == k.my && buttons == k.buttons && sx == k.sx && sy == k.sy &&
+               body == k.body && skin == k.skin && faction == k.faction;
+    }
+};
+static MapCacheKey s_mapCacheKey;
+// the key as it was before the map was drawn this frame: its unit layer (postDraw) rewrites one of the included
+// streams, so a key taken after drawing never matched the next frame's (08-12: not one replay in 600 frames)
+static MapCacheKey s_mapCacheKeyBefore, s_mapCacheKeyPrev;
+static bool s_mapCacheStable = false; // the key is the same as the last frame's: worth capturing
+static uint32_t s_mapCacheTime = 0;
+static int s_mapCacheFails = 0;
+
+static MapCacheKey MapCacheKeyNow(NC_STACK_ypaworld *yw)
+{
+    MapCacheKey k;
+    k.x = robo_map.x; k.y = robo_map.y; k.w = robo_map.w; k.h = robo_map.h;
+    k.zoom = robo_map.field_1EE; k.layers = robo_map.field_1EC; k.flags = robo_map.field_1E8;
+    k.sx = robo_map.field_1D8; k.sy = robo_map.field_1DC;
+    k.sw = yw->_screenSize.x; k.sh = yw->_screenSize.y;
+    k.skin = GFX::Engine.HdSkin; k.faction = GFX::Engine.HudFaction;
+    // what the window commands draw (frame, buttons, the terrain tiles)
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const CmdStream &c){ for (uint8_t b : c) { h ^= b; h *= 1099511628211ULL; } h ^= c.size(); h *= 1099511628211ULL; };
+    mix(robo_map.cmdCommands);
+    for (const CmdStream *c : robo_map.cmdInclude)
+        if ( c )
+            mix(*c);
+    k.body = h;
+    // UA_MAPCACHEDIFF (tests): which stream of the map changes between two calls, and the first bytes that differ
+    static const bool diff = SDL_getenv("UA_MAPCACHEDIFF") != NULL;
+    if ( diff )
+    {
+        static std::vector<CmdStream> prev;
+        static int calls = 0;
+        std::vector<CmdStream> now;
+        now.push_back(robo_map.cmdCommands);
+        for (const CmdStream *c : robo_map.cmdInclude)
+            now.push_back(c ? *c : CmdStream());
+        if ( ++calls % 300 == 0 && prev.size() == now.size() )
+            for (size_t i = 0; i < now.size(); i++)
+                if ( now[i] != prev[i] )
+                {
+                    size_t j = 0;
+                    while ( j < now[i].size() && j < prev[i].size() && now[i][j] == prev[i][j] ) j++;
+                    std::string a, b;
+                    for (size_t q = j > 8 ? j - 8 : 0; q < j + 24; q++)
+                    {
+                        a += q < prev[i].size() ? fmt::sprintf("%02x", prev[i][q]) : "--";
+                        b += q < now[i].size() ? fmt::sprintf("%02x", now[i][q]) : "--";
+                        if ( q + 1 == j ) { a += "|"; b += "|"; }
+                    }
+                    ypa_log_out("COOP MAP DIFF stream %d/%d size %d->%d at %d: %s / %s\n", (int)i, (int)now.size(), (int)prev[i].size(), (int)now[i].size(), (int)j, a.c_str(), b.c_str());
+                }
+        prev = now;
+    }
+    // the mouse over the map (in interface px), or a button down anywhere
+    int mx = 0, my = 0;
+    const uint32_t bt = SDL_GetMouseState(&mx, &my);
+    const Common::Point p = GFX::Engine.ConvertPosTo2DStuff(Common::Point(mx, my));
+    if ( bt || (p.x >= robo_map.x && p.x < robo_map.x + robo_map.w && p.y >= robo_map.y && p.y < robo_map.y + robo_map.h) )
+    {
+        k.mx = p.x; k.my = p.y; k.buttons = bt;
+    }
+    // UA_TESTMAPWIGGLE (tests): as if the mouse moved over the map every frame (for the cost of the cache misses)
+    static const bool wiggle = SDL_getenv("UA_TESTMAPWIGGLE") != NULL;
+    if ( wiggle )
+    {
+        static int n = 0;
+        k.mx = n++; // MapCacheKeyNow runs once a frame (MapCacheFresh)
+    }
+    return k;
+}
+
+static bool MapCacheWanted()
+{
+    // UA_MAPCACHE=0: drawn every frame as before (level 15 at 3440x1440, map open, mouse still: 256 fps without
+    // the cache, 497 with it; the mouse moving over the map: the same as without)
+    static const bool off = SDL_getenv("UA_MAPCACHE") && !atoi(SDL_getenv("UA_MAPCACHE"));
+    return !off && s_mapCacheFails <= 3;
+}
+
+// UA_HUDPARTS (tests): every 600 map frames, how many were replayed and why the others were drawn
+static void MapCacheStat(int why)
+{
+    static const bool on = SDL_getenv("UA_HUDPARTS") != NULL;
+    static int n[8], frames;
+    if ( !on ) return;
+    n[why]++;
+    if ( ++frames < 600 ) return;
+    ypa_log_out("COOP MAP CACHE stats: replay %d, no cache %d, time %d, window %d, body %d, mouse %d, other %d\n", n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+    memset(n, 0, sizeof(n)); frames = 0;
+}
+
+static bool MapCacheFresh(NC_STACK_ypaworld *yw)
+{
+    s_mapCacheKeyPrev = s_mapCacheKeyBefore;
+    s_mapCacheKeyBefore = MapCacheKeyNow(yw);
+    // while it changes every frame (the mouse moving over the map, scrolling) it is drawn straight: a capture
+    // that is not replayed costs more than drawing it
+    s_mapCacheStable = s_mapCacheKeyBefore == s_mapCacheKeyPrev;
+    if ( !GFX::Engine.HudCacheOk() )
+        return MapCacheStat(1), false;
+    if ( SDL_GetTicks() - s_mapCacheTime >= 33 )
+        return MapCacheStat(2), false;
+    const MapCacheKey &k = s_mapCacheKeyBefore, &o = s_mapCacheKey;
+    if ( k == o )
+        return MapCacheStat(0), true;
+    if ( k.x != o.x || k.y != o.y || k.w != o.w || k.h != o.h || k.zoom != o.zoom || k.layers != o.layers || k.flags != o.flags || k.sx != o.sx || k.sy != o.sy )
+        MapCacheStat(3);
+    else if ( k.body != o.body )
+        MapCacheStat(4);
+    else if ( k.mx != o.mx || k.my != o.my || k.buttons != o.buttons )
+        MapCacheStat(5);
+    else
+        MapCacheStat(6);
+    return false;
+}
+
+static void MapCacheMade(NC_STACK_ypaworld *yw, bool ok)
+{
+    s_mapCacheKey = s_mapCacheKeyBefore;
+    s_mapCacheTime = SDL_GetTicks();
+    if ( !ok && s_mapCacheFails <= 3 && ++s_mapCacheFails > 3 )
+        ypa_log_out("COOP MAP CACHE: the map draws outside the GPU pieces, drawn every frame from now on\n");
+    if ( ok )
+        s_mapCacheFails = 0;
+}
+
+// Tests: UA_TESTSWTILES=1 (Remastered): from 4 s of game, instead of the interface, every tileset drawn whole on a
+// grey 2D layer, for each HUD faction and with the HD skin off and on, once the old way (tiles without HD picture
+// on the 2D layer) and once as GPU pieces (SwTileGpu); the two shots compared pixel by pixel ("COOP SWTILES" in the
+// log; pages that differ saved to env:snaps/swtiles_<set>_<faction>_<skin>_{a,b}.ppm). Exits at the end.
+static void TestSaveRgb(const std::string &name, const uint8_t *buf, int w, int h)
+{
+    FSMgr::FileHandle *fil = uaOpenFileAlloc(fmt::sprintf("env:snaps/%s.ppm", name.c_str()), "wb");
+    if ( !fil )
+        return;
+    fil->printf("P6\n#swtiles\n%d %d\n255\n", w, h);
+    for (int j = 0; j < h; j++)
+        fil->write(buf + 3 * w * (h - 1 - j), 3 * w);
+    delete fil;
+}
+
+static bool TestSwTilesPage(NC_STACK_ypaworld *yw)
+{
+    static const bool on = SDL_getenv("UA_TESTSWTILES") != NULL;
+    if ( !on || !GFX::Engine.Remaster() )
+        return false;
+    static int t0 = -1;
+    if ( t0 < 0 ) t0 = yw->_timeStamp;
+    if ( yw->_timeStamp - t0 < 4000 )
+        return false;
+
+    static std::vector<int> sets;
+    static size_t combo = 0;
+    static int frame = 0, gpuTiles = 0, bad = 0;
+    static uint8_t *shotA = NULL;
+    if ( sets.empty() )
+    {
+        for (size_t i = 0; i < yw->_guiTiles.size(); i++)
+        {
+            TileMap *t = yw->_guiTiles[i];
+            if ( !t ) continue;
+            bool any = false;
+            for (int c = 1; c < 256; c++)
+                any |= t->map[c].w > 0 && t->map[c].h > 0;
+            if ( any ) sets.push_back(i);
+        }
+        ypa_log_out("COOP SWTILES: %d tilesets, %d pages\n", (int)sets.size(), (int)sets.size() * 8);
+    }
+    const size_t combos = sets.size() * 8;
+    if ( combo >= combos )
+    {
+        std::string l;
+        for (const auto &p : GFX::Engine.SwTileSeen)
+            l += fmt::sprintf(" %d:%d", p.first, p.second);
+        ypa_log_out("COOP SWTILES END: %d pages differ; tiles drawn as GPU pieces (set:code, %d):%s\n", bad, (int)GFX::Engine.SwTileSeen.size(), l.c_str());
+        exit(0);
+    }
+    const int set = sets[combo / 8], faction = (combo / 2) % 4, skin = combo % 2;
+    const bool old = frame < 4;
+    GFX::Engine.SwTileOld = old;
+    GFX::Engine.HudFaction = faction;
+    GFX::Engine.HdSkin = skin;
+    if ( frame == 0 )
+        GFX::Engine.SwTileCount = 0;
+    if ( frame == 4 || frame == 8 )
+    {
+        int w = 0, h = 0;
+        uint8_t *b = GFX::Engine.MakeScreenCopy(&w, &h);
+        if ( frame == 4 )
+        {
+            free(shotA);
+            shotA = b;
+        }
+        else
+        {
+            int diff = 0, x0 = w, y0 = h, x1 = -1, y1 = -1;
+            for (int j = 0; j < h; j++)
+                for (int i = 0; i < w; i++)
+                {
+                    const uint8_t *pa = shotA + 3 * (j * w + i), *pb = b + 3 * (j * w + i);
+                    int d = std::max(abs(pa[0] - pb[0]), std::max(abs(pa[1] - pb[1]), abs(pa[2] - pb[2])));
+                    if ( d > 24 )
+                    {
+                        diff++;
+                        x0 = std::min(x0, i); x1 = std::max(x1, i);
+                        y0 = std::min(y0, h - 1 - j); y1 = std::max(y1, h - 1 - j);
+                    }
+                }
+            ypa_log_out("COOP SWTILES set %d faction %d skin %d: gpu tiles %d, pixels different %d%s\n", set, faction, skin, gpuTiles, diff,
+                        diff ? fmt::sprintf(" (box %d,%d-%d,%d)", x0, y0, x1, y1).c_str() : "");
+            if ( diff )
+            {
+                bad++;
+                TestSaveRgb(fmt::sprintf("swtiles_%d_%d_%d_a", set, faction, skin), shotA, w, h);
+                TestSaveRgb(fmt::sprintf("swtiles_%d_%d_%d_b", set, faction, skin), b, w, h);
+            }
+            free(b);
+            combo++;
+            frame = -1;
+        }
+    }
+    if ( frame == 7 )
+        gpuTiles = GFX::Engine.SwTileCount;
+    frame++;
+
+    // the page: the whole tileset, row after row, on grey
+    GFX::Engine.TestFill2D(96, 96, 96);
+    TileMap *t = yw->_guiTiles[set];
+    CmdStream buf;
+    buf.reserve(4096);
+    FontUA::select_tileset(&buf, set);
+    int x = 8, y = 8, rowH = 0;
+    for (int c = 1; c < 256; c++)
+    {
+        const int tw = t->map[c].w, th = t->map[c].h;
+        if ( tw <= 0 || th <= 0 ) continue;
+        if ( x + tw + 8 > yw->_screenSize.x ) { x = 8; y += rowH + 6; rowH = 0; }
+        if ( y + th > yw->_screenSize.y ) break;
+        FontUA::set_xpos(&buf, x);
+        FontUA::set_ypos(&buf, y);
+        FontUA::store_u8(&buf, c);
+        x += tw + 6;
+        rowH = std::max(rowH, th);
+    }
+    FontUA::set_end(&buf);
+    GFX::Engine.ProcessDrawSeq(buf);
+    return true;
+}
+
+// Tests: UA_HUDPARTS=1 logs where sb_0x4d7c08__sub0 (the 2D game interface) spends its CPU, every 600 frames
+namespace HudParts
+{
+    static const bool on = SDL_getenv("UA_HUDPARTS") != NULL;
+    enum { PRE, S4HUD, S4LIFE, S4CURS, S4PICK, S4MARKS, SUB4, MAP, SQUAD, OTHERWIN, SUB02, TIP, BAR, TOPBAR, SUB1, REST, N };
+    static const char *names[N] = {"pre", "s4hud", "s4life", "s4curs", "s4pick", "s4marks", "s4draw", "map", "squad", "otherwin", "sub0+2", "tooltip", "bar", "topbar", "sub1", "rest"};
+    static double acc[N];
+    static uint64_t last;
+    static int frames;
+    static void Start() { if ( on ) last = SDL_GetPerformanceCounter(); }
+    static void Mark(int i)
+    {
+        if ( !on ) return;
+        uint64_t now = SDL_GetPerformanceCounter();
+        acc[i] += (now - last) * 1000.0 / SDL_GetPerformanceFrequency();
+        last = now;
+    }
+    static void Frame()
+    {
+        if ( !on || ++frames < 600 ) return;
+        std::string l;
+        for (int i = 0; i < N; i++) { l += fmt::sprintf(" %s %.3f", names[i], acc[i] / frames); acc[i] = 0; }
+        ypa_log_out("COOP HUDPARTS ms/frame:%s\n", l.c_str());
+        frames = 0;
+    }
+}
+
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
 {
-    // COOP: for the blink detector of the HUD (HudWatch, gfx.cpp)
+    HudParts::Start();
+    // COOP: for the blink detector of the HUD (HudWatch, gfx.cpp) and UA_TESTPIX, only when one of them is on
+    static const bool flickerTests = SDL_getenv("UA_FLICKERWATCH") || SDL_getenv("UA_TESTPIX");
+    if ( flickerTests )
     {
         static const NC_STACK_ypabact *lastUnit = NULL;
         static int unitSince = 0;
@@ -4169,7 +4465,14 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
             }
             last = now;
         }
+        if ( TestSwTilesPage(yw) )
+        {
+            GFX::Engine.HdSkin = false;
+            return;
+        }
+        HudParts::Mark(HudParts::PRE);
         sb_0x4d7c08__sub0__sub4(yw);
+        HudParts::Mark(HudParts::SUB4);
 
         for(GuiBaseList::iterator it = yw->_guiActive.begin(); it != yw->_guiActive.end(); it++)
         {
@@ -4186,12 +4489,28 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
                     if ( GFX::Engine.Remaster() )
                         GFX::Engine.HudClearRect(lstnode->x, lstnode->y, lstnode->w, lstnode->h);
 
+                    // COOP (Remastered, 08-12): the big map is drawn into a texture and reused (MapCacheFresh)
+                    const bool mapCache = lstnode == &robo_map && GFX::Engine.Remaster() && MapCacheWanted();
+                    if ( mapCache && MapCacheFresh(yw) )
+                    {
+                        GFX::Engine.HudCacheReplay();
+                        HudParts::Mark(HudParts::MAP);
+                        continue;
+                    }
+                    const bool mapCapture = mapCache && s_mapCacheStable;
+                    if ( mapCapture )
+                        GFX::Engine.HudCaptureBegin();
+
                     GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
 
                     if ( lstnode->postDraw )
                         lstnode->postDraw(yw);
+
+                    if ( mapCapture )
+                        MapCacheMade(yw, GFX::Engine.HudCaptureEnd(lstnode->x, lstnode->y, lstnode->w, lstnode->h));
                 }
             }
+            HudParts::Mark(lstnode == &robo_map ? HudParts::MAP : (lstnode == &squadron_manager ? HudParts::SQUAD : HudParts::OTHERWIN));
         }
 
         if ( yw->_userUnit->_status != BACT_STATUS_DEAD )
@@ -4199,13 +4518,18 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
             sb_0x4d7c08__sub0__sub0(yw);
             sb_0x4d7c08__sub0__sub2(yw);
         }
+        HudParts::Mark(HudParts::SUB02);
         draw_tooltip(yw);
+        HudParts::Mark(HudParts::TIP);
         if ( s_barScale > 1.0 )
             GFX::Engine.ProcessDrawSeqBar(up_panel.cmdCommands, s_barW, up_panel.field_1CC);
         else
             GFX::Engine.ProcessDrawSeq(up_panel.cmdCommands, &up_panel.cmdInclude);
+        HudParts::Mark(HudParts::BAR);
         yw_DrawTopBarHd(yw);
+        HudParts::Mark(HudParts::TOPBAR);
         sb_0x4d7c08__sub0__sub1();
+        HudParts::Mark(HudParts::SUB1);
         if ( yw_TopHdOn() && bzda.IsOpen() && gui_lstvw.IsOpen() )
         {
             yw_DrawCreateListHd(yw);
@@ -4213,6 +4537,8 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
         }
         GFX::Engine.HdSkin = false;
     }
+    HudParts::Mark(HudParts::REST);
+    HudParts::Frame();
 }
 
 
@@ -11236,6 +11562,7 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
 
         yw_RenderHUDVectorGFX(yw, &buf);
     }
+    HudParts::Mark(HudParts::S4HUD);
 
     if ( yw->_guiActFlags & 0x20 )
     {
@@ -11246,11 +11573,15 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
     if ( yw->_guiVisor.field_18 )
         yw_RenderUnitLifeBar(yw, &buf, yw->_guiVisor.field_18);
 
+    HudParts::Mark(HudParts::S4LIFE);
     s_cursorsDrawn.clear();
     yw_RenderOverlayCursors(yw, &buf);
+    HudParts::Mark(HudParts::S4CURS);
     yw_TestPick(yw);
+    HudParts::Mark(HudParts::S4PICK);
 
     yw_RenderCoopPlayerMarks(yw, &buf);
+    HudParts::Mark(HudParts::S4MARKS);
 
     FontUA::set_end(&buf);
 
@@ -13110,6 +13441,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                 ypa_log_out("TESTYAW: %d yaw %.1f view %.1f userview %.1f len %.4f guns%s\n", _timeStamp, atan2(r->_rotation.m20, r->_rotation.m22) * 57.29578,
                             atan2(r->_viewer_rotation.m20, r->_viewer_rotation.m22) * 57.29578, atan2(_viewerBact->_viewer_rotation.m20, _viewerBact->_viewer_rotation.m22) * 57.29578, r->_rotation.AxisZ().length(), dirs.c_str());
             }
+            // UA_TESTFILLMODE=<n>: the station's fill mode (1 life, 4 build, 8 reserve; 8 = life and build locked)
+            if ( r && SDL_getenv("UA_TESTFILLMODE") && r->getROBO_fillMode() != atoi(SDL_getenv("UA_TESTFILLMODE")) )
+                r->setROBO_fillMode(atoi(SDL_getenv("UA_TESTFILLMODE")));
             if ( r && sweep )
             {
                 if ( lastEnergy > r->_energy )

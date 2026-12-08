@@ -1,8 +1,11 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "rfmodels.h"
 #include "includes.h"
 #include "yw.h"
+#include "rfsky.h"
+#include "rfatmos.h"
 #include "yw_internal.h"
 #include "font.h"
 #include "button.h"
@@ -37,6 +40,7 @@ void sb_0x4eb94c__sub0(NC_STACK_ypaworld *yw, bool clockwise, int a3, vec3d *pos
 {
     //brf_obj *brobj = &yw->brief.brf_objs + obj_id; // Only one object
 
+    RfModels::Ensure(yw, yw->_vhclProtos[ yw->_briefScreen.ViewingObject.ID ].vp_normal );
     NC_STACK_base *model_base = yw->_vhclModels.at( yw->_vhclProtos[ yw->_briefScreen.ViewingObject.ID ].vp_normal );
     
     model_base->SetVizLimit(16000);
@@ -483,6 +487,8 @@ int yw_loadSky(NC_STACK_ypaworld *yw, const std::string &skyname)
     Common::Env.SetPrefix("rsrc", tmprsrc);
     
     sky->SetStatic(true); // Don't rotate sky
+    // style Reforged: UA Reforged's panorama (rfsky.cpp) and the atmosphere of that sky (rfatmos.cpp)
+    RfAtmos::OnLevelLoad(skyname, RfSky::Apply(sky, skyname, yw->_skyHeight));
     sky->SetVizLimit(yw->_skyVizLimit);
     sky->SetFadeLength(yw->_skyFadeLength);
     sky->ComputeStaticFog();
@@ -1654,10 +1660,13 @@ void UserData::sb_0x46aa8c()
         forceChange = true;
     }
 
-    if ( (_settingsChangeOptions & 0x4000) && (confRemaster != 0) != GFX::Engine.Remaster() ) // COOP: Classic / Remastered
+    if ( (_settingsChangeOptions & 0x4000) && confRemaster == 2 && !GFX::GFXEngine::ReforgedPack() )
+        CoopUpdate::AskPack(this); // COOP 08-12: Reforged without its pack: download it (the style stays as it was)
+    else if ( (_settingsChangeOptions & 0x4000) && confRemaster != GFX::Engine.Style() ) // COOP: Classic / Remastered / Reforged
     {
-        GFX::Engine.SetRemaster(confRemaster != 0);
-        forceChange = true; // the shell and its fonts/tiles are loaded again
+        if ( (confRemaster != 0) != GFX::Engine.Remaster() )
+            forceChange = true; // the shell and its fonts/tiles are loaded again (Remastered <-> Reforged: only effects)
+        GFX::Engine.SetStyle(confRemaster);
     }
 
     if ( _settingsChangeOptions & 0x8000 ) // COOP: VSync / Max FPS (no reload needed)
@@ -1833,8 +1842,25 @@ bool UserData::CoopFlyLoad()
         std::string line;
         if ( f->ReadLine(&line) && !line.empty() )
             coopFly = line[0] == '1';
+        // second line: fly_energy = <energy per sector flown> (hand-edited; 0 = free)
+        bool hasFlyEnergy = false;
+        while ( f->ReadLine(&line) )
+        {
+            int v = 0;
+            if ( sscanf(line.c_str(), " fly_energy = %d", &v) == 1 )
+            {
+                coopFlyEnergy = std::max(0, v);
+                hasFlyEnergy = true;
+            }
+        }
         delete f;
+        if ( !hasFlyEnergy ) // files from before 470: the line is added (as 0) so that it can be found and edited
+            CoopFlySave();
     }
+    else
+        CoopFlySave(); // never picked: the file with its default values, fly_energy line included
+    if ( coopFlyEnergy > 0 )
+        ypa_log_out("COOP: flying costs %d reserve energy per sector (coop_station.txt)\n", coopFlyEnergy);
     if ( const char *t = SDL_getenv("UA_TESTCOOPFLY") ) // test: 0 / 1
         coopFly = t[0] == '1';
     if ( coopFly != before )
@@ -1842,11 +1868,35 @@ bool UserData::CoopFlyLoad()
     return coopFly != before;
 }
 
+void UserData::CoopFlyFileEnsure()
+{
+    std::string first = "0", line;
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "r") )
+    {
+        bool has = false;
+        if ( f->ReadLine(&line) && !line.empty() )
+            first = line[0] == '1' ? "1" : "0";
+        while ( f->ReadLine(&line) )
+            if ( line.find("fly_energy") != std::string::npos )
+                has = true;
+        delete f;
+        if ( has )
+            return;
+    }
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "w") )
+    {
+        f->printf("%s\nfly_energy = 0\n", first.c_str());
+        delete f;
+    }
+}
+
 void UserData::CoopFlySave()
 {
     if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "w") )
     {
         f->printf("%d\n", coopFly ? 1 : 0);
+        // kept as it was (only edited by hand): reserve energy per sector the station spends flying, 0 = free
+        f->printf("fly_energy = %d\n", coopFlyEnergy);
         delete f;
     }
 }
@@ -2787,9 +2837,9 @@ void UserData::sub_46A3C0()
     CoopFpsSettingsToScreen();
 
     // COOP: style back to what is in use
-    confRemaster = GFX::Engine.Remaster() ? 1 : 0;
+    confRemaster = GFX::Engine.Style();
     d3d_listvw.selectedEntry = confRemaster;
-    video_button->SetText(1172, confRemaster ? "Remastered" : "Classic");
+    video_button->SetText(1172, GFX::GFXEngine::StyleName(confRemaster));
 
     conf3DGuid = win3d_guid;
     conf3DName = win3d_name;
@@ -2895,8 +2945,8 @@ void UserData::CoopFpsSettingsToScreen()
 void  UserData::UpdateSelected3DDevFromList()
 {
     // COOP: the 3D device list is the style list now (Classic / Remastered)
-    confRemaster = d3d_listvw.selectedEntry ? 1 : 0;
-    video_button->SetText(1172, confRemaster ? "Remastered" : "Classic");
+    confRemaster = std::min(std::max(0, (int)d3d_listvw.selectedEntry), (GFX::GFXEngine::ReforgedPack() || CoopUpdate::PackOffered()) ? 2 : 1);
+    video_button->SetText(1172, GFX::GFXEngine::StyleName(confRemaster));
 }
 
 void UserData::sub_46C914()

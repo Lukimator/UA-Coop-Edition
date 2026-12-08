@@ -3,8 +3,11 @@
 #include <math.h>
 #include <string>
 #include <functional>
+#include "rfmodels.h"
 #include "includes.h"
 #include "yw.h"
+#include "rfsky.h"
+#include "rfatmos.h"
 
 #include "yw_internal.h"
 #include "loaders.h"
@@ -20,6 +23,8 @@
 #include "env.h"
 #include "system/inivals.h"
 #include "locale/locale.h"
+#include "perfparts.h"
+#include "coopupdate.h"
 
 void yw_testTakeGems(NC_STACK_ypaworld *yw); // tests (yw_game.cpp)
 
@@ -517,6 +522,8 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
 
             if ( !_doNotRender )
             {
+                PerfParts::Begin(PerfParts::FRAME);
+                PerfParts::Begin(PerfParts::PREREND);
                 GFX::Engine.BeginFrame();
                 /*_win3d->setRSTR_BGpen(0);
                 _win3d->raster_func192(NULL);*/
@@ -684,6 +691,7 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
 
             if ( !_doNotRender )
             {
+                PerfParts::End(PerfParts::PREREND);
                 uint32_t v62 = profiler_begin();
 
                 if ( _userUnit->_cellId ) // if cell is not 0,0
@@ -697,6 +705,8 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                 debug_info_draw(arg->field_8);
 
                 GFX::Engine.EndFrame();
+                PerfParts::End(PerfParts::FRAME);
+                PerfParts::FrameEnd();
 
                 _profileVals[PFID_RENDERTIME] = profiler_end(v62);
             }
@@ -1508,6 +1518,8 @@ NC_STACK_ypabact * NC_STACK_ypaworld::ypaworld_func146(ypaworld_arg146 *vhcl_id)
         bacto->_gun_angle_user = vhcl.gun_angle;
         bacto->_num_weapons = vhcl.num_weapons;
         bacto->_kill_after_shot = vhcl.kill_after_shot;
+        for (int vpi : {vhcl.vp_normal, vhcl.vp_fire, vhcl.vp_dead, vhcl.vp_wait, vhcl.vp_megadeth, vhcl.vp_genesis})
+            RfModels::Ensure(this, vpi); // style Reforged HD models: nothing to do when the preload had it
         bacto->_vp_normal = _vhclModels.at( vhcl.vp_normal );
         bacto->_vp_fire = _vhclModels.at( vhcl.vp_fire );
         bacto->_vp_dead = _vhclModels.at( vhcl.vp_dead );
@@ -1532,6 +1544,7 @@ NC_STACK_ypabact * NC_STACK_ypaworld::ypaworld_func146(ypaworld_arg146 *vhcl_id)
 
         for (int i = 0; vhcl.scale_fx_pXX[ i ]; i++ )
         {
+            RfModels::Ensure(this, vhcl.scale_fx_pXX[ i ]);
             bacto->_vp_fx_models[i] = _vhclModels.at( vhcl.scale_fx_pXX[ i ] );
 
             bacto->_status_flg |= BACT_STFLAG_SEFFECT;
@@ -1642,6 +1655,8 @@ NC_STACK_ypamissile * NC_STACK_ypaworld::ypaworld_func147(ypaworld_arg146 *arg)
     wobj->_vehicleID = arg->vehicle_id;
     wobj->_weapon = 0;
 
+    for (int vpi : {wproto.vp_normal, wproto.vp_fire, wproto.vp_dead, wproto.vp_wait, wproto.vp_megadeth, wproto.vp_genesis})
+        RfModels::Ensure(this, vpi);
     wobj->_vp_normal =   _vhclModels.at(wproto.vp_normal);
     wobj->_vp_fire =     _vhclModels.at(wproto.vp_fire);
     wobj->_vp_dead =     _vhclModels.at(wproto.vp_dead);
@@ -2204,6 +2219,8 @@ void NC_STACK_ypaworld::DeleteLevel()
     {
         _skyObject->Delete();
         _skyObject = NULL;
+        RfSky::Release();
+        RfAtmos::Clear();
     }
 
     int plowner;
@@ -3630,11 +3647,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
     args = GuiList::tInit();
     args.resizeable = false;
-    args.numEntries = 2; // COOP: this list is now the style (Classic / Remastered); there is only OpenGL
-    args.shownEntries = 2;
+    // COOP: this list is now the style (Classic / Remastered / Reforged, this one only with its pack); only OpenGL
+    args.numEntries = (GFX::GFXEngine::ReforgedPack() || CoopUpdate::PackOffered()) ? 3 : 2;
+    args.shownEntries = args.numEntries;
     args.firstShownEntry = 0;
-    args.selectedEntry = GFX::Engine.Remaster() ? 1 : 0;
-    args.maxShownEntries = 2;
+    args.selectedEntry = GFX::Engine.Style();
+    args.maxShownEntries = args.numEntries;
     args.withIcon = false;
     args.entryHeight = _fontH;
     args.entryWidth = v94;
@@ -3800,7 +3818,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                 btn_64arg.pressedCode = 0;
                                 btn_64arg.xpos = buttonsSpace + v294 * 0.4;
                                 btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
-                                btn_64arg.caption = GFX::Engine.Remaster() ? "Remastered" : "Classic";
+                                btn_64arg.caption = GFX::GFXEngine::StyleName(GFX::Engine.Style());
                                 btn_64arg.button_id = 1172;
                                 btn_64arg.txt_r = _iniColors[68].r;
                                 btn_64arg.txt_g = _iniColors[68].g;
@@ -6801,9 +6819,9 @@ void NC_STACK_ypaworld::UpdateGameShell()
     _GameShell->CoopFpsSettingsToScreen();
 
     // COOP: Classic / Remastered
-    _GameShell->confRemaster = GFX::Engine.Remaster() ? 1 : 0;
+    _GameShell->confRemaster = GFX::Engine.Style();
     _GameShell->d3d_listvw.selectedEntry = _GameShell->confRemaster;
-    _GameShell->video_button->SetText(1172, _GameShell->confRemaster ? "Remastered" : "Classic");
+    _GameShell->video_button->SetText(1172, GFX::GFXEngine::StyleName(_GameShell->confRemaster));
 
     NC_STACK_button::button_66arg v9;
     v9.butID = 1050;

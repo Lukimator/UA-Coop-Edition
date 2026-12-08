@@ -240,6 +240,9 @@ public:
     float _coopFlyMaxSpd = 0.0;                 // limit for what it has ahead
     int _coopFlyProbe = 0;                      // ms to the next look at the ground
     int _coopFlyMs = 0;                         // ms in the air (log)
+    int CoopFlyEnergyCost() const;               // fly_energy of this machine if it runs the station, else 0
+    float _coopFlyEnergyAcc = 0.0f;             // fly_energy (coop_station.txt): energy owed, under 1
+    bool _coopFlyNoEnergy = false;              // fly_energy: the reserve ran out on this flight (it brakes)
     int _coopTurnSide = 0;                      // which way it is turning (-1, 0, 1) and for how long (ms)
     int _coopTurnMs = 0;
     float _coopYaw = 0.0;                       // copilot: the heading of the station in the last frame

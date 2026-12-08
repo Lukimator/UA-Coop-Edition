@@ -1,4 +1,5 @@
 #include <string.h>
+#include <algorithm>
 #include <stdarg.h>
 #include <inttypes.h>
 
@@ -846,9 +847,16 @@ FileHandle::~FileHandle()
 {
 }
 
+FileHandle FileHandle::FromMemory(std::vector<uint8_t> &&bytes)
+{
+    FileHandle f;
+    f._mem = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+    return f;
+}
+
 bool FileHandle::OK() const
 {
-    if (hndl)
+    if (hndl || _mem)
         return true;
     else
         return false;
@@ -856,6 +864,8 @@ bool FileHandle::OK() const
 
 bool FileHandle::eof() const
 {
+    if (_mem)
+        return _memEof;
     if (!hndl)
         return true;
 
@@ -866,6 +876,19 @@ bool FileHandle::eof() const
 
 size_t FileHandle::read(void *buf, size_t num)
 {
+    if (_mem)
+    {
+        size_t sz = std::min(num, _mem->size() - _memPos);
+        if (sz)
+            memcpy(buf, _mem->data() + _memPos, sz);
+        _memPos += sz;
+        if (sz != num)
+        {
+            _ReadERR = true;
+            _memEof = true;
+        }
+        return sz;
+    }
     if (!hndl)
         return 0;
 
@@ -891,6 +914,8 @@ size_t FileHandle::write(const void *buf, size_t num)
 
 size_t FileHandle::tell() const
 {
+    if (_mem)
+        return _memPos;
     if (!hndl)
         return 0;
 
@@ -899,6 +924,16 @@ size_t FileHandle::tell() const
 
 int FileHandle::seek(long int offset, int origin)
 {
+    if (_mem)
+    {
+        long base = origin == SEEK_CUR ? (long)_memPos : (origin == SEEK_END ? (long)_mem->size() : 0);
+        long p = base + offset;
+        if (p < 0 || p > (long)_mem->size())
+            return -1;
+        _memPos = p;
+        _memEof = false;
+        return 0;
+    }
     if (!hndl)
         return -100;
 
@@ -907,11 +942,30 @@ int FileHandle::seek(long int offset, int origin)
 
 void FileHandle::close()
 {
+    _mem.reset();
     hndl.reset();
 }
 
 char *FileHandle::gets(char *str, int num)
 {
+    if (_mem)
+    {
+        if (num <= 0 || _memPos >= _mem->size())
+        {
+            _memEof = true;
+            return NULL;
+        }
+        int n = 0;
+        while (n < num - 1 && _memPos < _mem->size())
+        {
+            char ch = (char)(*_mem)[_memPos++];
+            str[n++] = ch;
+            if (ch == '\n')
+                break;
+        }
+        str[n] = 0;
+        return str;
+    }
     if (!hndl)
         return NULL;
 
@@ -953,6 +1007,23 @@ int FileHandle::vprintf(const std::string &format, va_list args)
 
 bool FileHandle::ReadLine(std::string *out)
 {
+	if (_mem)
+	{
+		out->clear();
+		if (_memPos >= _mem->size())
+		{
+			_memEof = true;
+			return false;
+		}
+		while (_memPos < _mem->size())
+		{
+			char ch = (char)(*_mem)[_memPos++];
+			(*out) += ch;
+			if (ch == '\n' || ch == '\r')
+				break;
+		}
+		return true;
+	}
 	if (!hndl)
         return false;
 

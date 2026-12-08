@@ -30,6 +30,15 @@ namespace
     const char *ZIP_FILE  = "update.zip";
     const char *TMP_DIR   = "update_tmp";
     const char *ZIP_NAME  = "UA_coop_update.zip";
+    // 08-12: updates come from the GitHub Releases (the public zip carries update_url.txt with this address;
+    // Ivan's own server is only for test channels now)
+    const char *GITHUB_URL = "https://github.com/Lukimator/UA-Coop-Edition/releases/latest/download/";
+    // UA Reforged's pack (CC BY-NC 4.0) is not in the mod: a file of its own in the Release, downloaded when
+    // the player picks Options -> Style -> Reforged. REFORGED.txt = "<md5> <bytes>" of the one on the server
+    const char *PACK_NAME = "REFORGED.pak";
+    const char *PACK_TXT  = "REFORGED.txt";
+    const char *PACK_DISK = "DATA\\REFORGED.pak";
+    const char *PACK_DISK_TXT = "DATA\\REFORGED.txt";
 
     // COOP 27-11: as an OpenUA mod the updater works inside mods\<name>\ (the game folder is the
     // Standalone Package's and is never touched); "" = the classic layout, everything in the game folder
@@ -49,6 +58,9 @@ namespace
     std::string       workError;
     bool              relaunch = false;
     bool              asked = false;
+    bool              askedPack = false;
+    int               job = 0;         // what ST_ASK / ST_DOWNLOAD are about: 0 the game, 1 the Reforged pack
+    std::string       packServer;      // REFORGED.txt on the server ("" = none / not reached)
     int               musicClosed = 0; // menu track closed for the install (put back if it fails)
 
     std::string Trim(const std::string &s)
@@ -105,35 +117,68 @@ namespace
         return c;
     }
 
-    void CheckWork()
+    CURLcode GetSmall(const std::string &name, std::string *body)
     {
-        std::string body;
-        CURL *c = NewCurl(baseUrl + "version.txt");
+        CURL *c = NewCurl(baseUrl + name);
         CURLcode r = CURLE_FAILED_INIT;
         if ( c )
         {
             curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
             curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, ToString);
-            curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, body);
             r = curl_easy_perform(c);
             curl_easy_cleanup(c);
         }
+        return r;
+    }
+
+    void CheckWork()
+    {
+        std::string body, pack;
+        CURLcode r = GetSmall("version.txt", &body);
+        CURLcode rp = (r == CURLE_OK) ? GetSmall(PACK_TXT, &pack) : r;
 
         std::lock_guard<std::mutex> g(lock);
         if ( r == CURLE_OK )
             serverVer = Trim(body);
-        log_netlog("UPDATE: server version '%s' (%s), mine '%s'\n", serverVer.c_str(),
-                   r == CURLE_OK ? "ok" : curl_easy_strerror(r), UA_COOP_VERSION);
+        if ( rp == CURLE_OK && Trim(pack).find(' ') != std::string::npos )
+            packServer = Trim(pack);
+        log_netlog("UPDATE: server version '%s' (%s), mine '%s'; Reforged pack '%s'\n", serverVer.c_str(),
+                   r == CURLE_OK ? "ok" : curl_easy_strerror(r), UA_COOP_VERSION, packServer.c_str());
         workDone = true;
     }
 
+    std::string ReadLine(const std::string &path)
+    {
+        FILE *f = fopen(path.c_str(), "r");
+        char line[1024] = "";
+        if ( f )
+        {
+            if ( !fgets(line, sizeof(line), f) )
+                line[0] = 0;
+            fclose(f);
+        }
+        return Trim(line);
+    }
+
+    // "<md5> <bytes>" -> "2.1 MB"
+    std::string PackSize()
+    {
+        double mb = atof(packServer.substr(packServer.find(' ') + 1).c_str()) / 1048576.0;
+        return fmt::sprintf("%.1f MB", mb);
+    }
+
+    // the game's zip, or the Reforged pack (to DATA\REFORGED.pak.tmp: put in place by the main thread)
+    std::string DownloadTarget() { return job == 1 ? At(PACK_DISK) + ".tmp" : At(ZIP_FILE); }
+
     void DownloadWork()
     {
-        FILE *f = fopen(At(ZIP_FILE).c_str(), "wb");
+        const std::string target = DownloadTarget();
+        FILE *f = fopen(target.c_str(), "wb");
         CURLcode r = CURLE_FAILED_INIT;
         if ( f )
         {
-            CURL *c = NewCurl(baseUrl + ZIP_NAME);
+            CURL *c = NewCurl(baseUrl + (job == 1 ? PACK_NAME : ZIP_NAME));
             if ( c )
             {
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, ToFile);
@@ -150,10 +195,10 @@ namespace
         workOk = (r == CURLE_OK);
         if ( !workOk )
         {
-            workError = f ? curl_easy_strerror(r) : "can't write update.zip";
-            DeleteFileA(At(ZIP_FILE).c_str());
+            workError = f ? curl_easy_strerror(r) : "can't write " + target;
+            DeleteFileA(target.c_str());
         }
-        log_netlog("UPDATE: download %s\n", workOk ? "ok" : workError.c_str());
+        log_netlog("UPDATE: download of %s %s\n", job == 1 ? PACK_NAME : ZIP_NAME, workOk ? "ok" : workError.c_str());
         workDone = true;
     }
 
@@ -211,6 +256,7 @@ namespace
                 if ( _strnicmp(rel.c_str(), d, strlen(d)) == 0 )
                     return true;
         return _stricmp(rel.c_str(), "NUCLEUS.INI") == 0 || _stricmp(rel.c_str(), URL_FILE) == 0
+            || _stricmp(rel.c_str(), PACK_DISK) == 0 || _stricmp(rel.c_str(), PACK_DISK_TXT) == 0
             || _strnicmp(rel.c_str(), "SAVE\\", 5) == 0 || _strnicmp(rel.c_str(), "ENV\\", 4) == 0;
     }
 
@@ -408,8 +454,48 @@ namespace
     void Ask(UserData *usr, const std::string &l1)
     {
         asked = true;
+        job = 0;
         state = ST_ASK;
         ShowBox(usr, l1, fmt::sprintf("Update to version %s now? The game restarts.", ShortVersion(serverVer)), false, false, -1.0);
+    }
+
+    void AskPackBox(UserData *usr, const std::string &l1)
+    {
+        askedPack = true;
+        job = 1;
+        state = ST_ASK;
+        ShowBox(usr, l1, fmt::sprintf("Download it now (%s)? The game restarts.", PackSize()), false, false, -1.0);
+    }
+
+    // a pack downloaded by the game whose REFORGED.txt differs from the server's
+    bool PackOutdated()
+    {
+        if ( packServer.empty() || GetFileAttributesA(At(PACK_DISK).c_str()) == INVALID_FILE_ATTRIBUTES )
+            return false;
+        std::string mine = ReadLine(At(PACK_DISK_TXT));
+        return !mine.empty() && mine != packServer; // no REFORGED.txt: put there by hand or by deploy.sh
+    }
+
+    // the downloaded pack in place (it is only opened while reading a picture), then Reforged and restart
+    bool PackInstall(std::string *err)
+    {
+        const std::string dst = At(PACK_DISK);
+        CreateDirectoryA(At("DATA").c_str(), NULL);
+        if ( !MoveFileExA((dst + ".tmp").c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) )
+        {
+            DeleteFileA((dst + ".tmp").c_str());
+            *err = "can't write " + std::string(PACK_DISK);
+            return false;
+        }
+        FILE *f = fopen(At(PACK_DISK_TXT).c_str(), "w");
+        if ( f )
+        {
+            fprintf(f, "%s\n", packServer.c_str());
+            fclose(f);
+        }
+        GFX::Engine.SetStyle(2);
+        log_netlog("UPDATE: Reforged pack %s installed\n", packServer.c_str());
+        return true;
     }
 
     void Fail(UserData *usr, const std::string &why)
@@ -508,17 +594,24 @@ void Init()
         }
     }
 
-    f = fopen(At(URL_FILE).c_str(), "r");
-    if ( !f )
+    if ( GetFileAttributesA(At(URL_FILE).c_str()) == INVALID_FILE_ATTRIBUTES )
         return; // dev folders: no updater
-    char line[1024] = "";
-    if ( !fgets(line, sizeof(line), f) )
-        line[0] = 0;
-    fclose(f);
-
-    baseUrl = Trim(line);
+    baseUrl = ReadLine(At(URL_FILE));
     if ( baseUrl.empty() )
         return;
+    // 08-12: our copies' channel on Ivan's server (".../mod/") is retired: from now on the GitHub Releases, like
+    // everybody else's (his test channels, ".../pruebas/" and the like, stay)
+    if ( !base.empty() && baseUrl.size() > 5 && baseUrl.compare(baseUrl.size() - 5, 5, "/mod/") == 0
+         && baseUrl.find("github.com") == std::string::npos )
+    {
+        log_netlog("UPDATE: channel %s retired, now the GitHub Releases\n", baseUrl.c_str());
+        baseUrl = GITHUB_URL;
+        if ( (f = fopen(At(URL_FILE).c_str(), "w")) )
+        {
+            fprintf(f, "%s\n", baseUrl.c_str());
+            fclose(f);
+        }
+    }
     // The file may hold the folder or the zip's own address
     if ( baseUrl.size() > 4 && _stricmp(baseUrl.c_str() + baseUrl.size() - 4, ".zip") == 0 )
         baseUrl.resize(baseUrl.rfind('/') + 1);
@@ -529,6 +622,19 @@ void Init()
     state = ST_CHECKING;
     workDone = false;
     worker = std::thread(CheckWork);
+}
+
+bool PackOffered()
+{
+    return state != ST_OFF && state != ST_CHECKING && !packServer.empty() && !base.empty();
+}
+
+bool AskPack(UserData *usr)
+{
+    if ( !PackOffered() || state != ST_IDLE || !Box(usr) )
+        return false;
+    AskPackBox(usr, "Style Reforged needs the UA Reforged pack");
+    return true;
 }
 
 bool Busy()
@@ -565,17 +671,23 @@ void Frame(UserData *usr)
         if ( !asked && !serverVer.empty() && !SameVersion(serverVer, UA_COOP_VERSION) && usr->EnvMode == ENVMODE_TITLE
              && !usr->_menuMsgBox->IsEnabled() )
             Ask(usr, fmt::sprintf("New version %s available (you have %s)", ShortVersion(serverVer), ShortVersion(UA_COOP_VERSION)));
+        else if ( !askedPack && usr->EnvMode == ENVMODE_TITLE && !usr->_menuMsgBox->IsEnabled() && PackOutdated() )
+            AskPackBox(usr, "A new UA Reforged pack is available");
+        // UA_TESTUPDATE=pack: as if Style -> Reforged had been chosen without the pack (and says yes by itself)
+        else if ( !askedPack && usr->EnvMode == ENVMODE_TITLE && !usr->_menuMsgBox->IsEnabled() && getenv("UA_TESTUPDATE")
+                  && !strcmp(getenv("UA_TESTUPDATE"), "pack") && !GFX::GFXEngine::ReforgedPack() && PackOffered() )
+            AskPackBox(usr, "Style Reforged needs the UA Reforged pack");
         break;
 
     case ST_ASK:
         // UA_TESTUPDATE=auto: says yes by itself (test of the install without clicks)
-        if ( bx->Result == 1 || (getenv("UA_TESTUPDATE") && !strcmp(getenv("UA_TESTUPDATE"), "auto")) )
+        if ( bx->Result == 1 || (getenv("UA_TESTUPDATE") && (!strcmp(getenv("UA_TESTUPDATE"), "auto") || !strcmp(getenv("UA_TESTUPDATE"), "pack"))) )
         {
             state = ST_DOWNLOAD;
             workDone = false;
             dlNow = 0;
             dlTotal = 0;
-            ShowBox(usr, "Downloading the update...", "", true, true, 0.0);
+            ShowBox(usr, job == 1 ? "Downloading the UA Reforged pack..." : "Downloading the update...", "", true, true, 0.0);
             worker = std::thread(DownloadWork);
         }
         else if ( bx->Result != 0 )
@@ -586,7 +698,20 @@ void Frame(UserData *usr)
         if ( workDone )
         {
             Join();
-            if ( workOk )
+            std::string err;
+            if ( workOk && job == 1 )
+            {
+                if ( PackInstall(&err) )
+                {
+                    state = ST_DONE;
+                    relaunch = true;
+                    bx->SetTexts("UA Reforged pack installed. Restarting...", "");
+                    usr->envAction.action = EnvAction::ACTION_QUIT;
+                }
+                else
+                    Fail(usr, err);
+            }
+            else if ( workOk )
             {
                 state = ST_INSTALL;
                 workDone = false;
@@ -602,7 +727,7 @@ void Frame(UserData *usr)
         {
             int64_t now = dlNow, total = dlTotal;
             bx->Progress = total > 0 ? (float)now / (float)total : 0.0;
-            bx->SetTexts("Downloading the update...",
+            bx->SetTexts(job == 1 ? "Downloading the UA Reforged pack..." : "Downloading the update...",
                          total > 0 ? fmt::sprintf("%.1f / %.1f MB", now / 1048576.0, total / 1048576.0)
                                    : fmt::sprintf("%.1f MB", now / 1048576.0));
         }
@@ -668,6 +793,8 @@ namespace CoopUpdate
 void Init() {}
 void Frame(UserData *) {}
 bool Offer(UserData *, const std::string &) { return false; }
+bool PackOffered() { return false; }
+bool AskPack(UserData *) { return false; }
 bool Busy() { return false; }
 void RelaunchIfPending() {}
 std::string ShortVersion(const std::string &v) { return v; }

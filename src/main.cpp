@@ -738,6 +738,8 @@ int ProcessMenuFrame()
             else if ( menu == "input" ) userdata.ShowInputSettings();
             else if ( menu == "msg" ) userdata.ShowMenuMsgBox(0, "Test message box", "Second line of the test", false);
             else userdata.ShowOptionsMenu();
+            if ( SDL_getenv("UA_TESTSTYLELIST") ) // and the Style list open (Classic / Remastered / Reforged)
+                userdata.p_YW->GuiWinOpen( &userdata.d3d_listvw );
             stage = 2; t0 = SDL_GetTicks(); GFX::Engine.TileDump = new std::map<uint32_t, std::string>; }
         else if ( stage == 2 && SDL_GetTicks() - t0 > 2000 )
         {
@@ -1914,6 +1916,7 @@ int main(int argc, char *argv[])
     FSMgr::iDir::setBaseDir("");
     
     HandleMods();
+    UserData::CoopFlyFileEnsure();
     
     System::IniConf::ReadFromNucleusIni();
     bool gfxVbo = System::IniConf::GfxVBO.Get<bool>();

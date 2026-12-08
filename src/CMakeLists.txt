@@ -52,6 +52,7 @@ set(SOURCES
 	netlib/zndNet.cpp
 	nucleas.cpp
 	obj3d.cpp
+	rfmodels.cpp
 	particle.cpp
 	rsrc.cpp
 	sample.cpp
@@ -59,6 +60,10 @@ set(SOURCES
 	sklt.cpp
 	system/fsmgr.cpp
 	system/gfx.cpp
+	system/gfx_glow.cpp
+	system/gfx_atmos.cpp
+	system/gfx_ground.cpp
+	system/gfx_pbr.cpp
 	system/glfuncs.cpp
 	system/inivals.cpp
 	system/inpt.cpp
@@ -69,6 +74,7 @@ set(SOURCES
 	system/system.cpp
 	system/tform.cpp
 	utils.cpp
+	perfparts.cpp
 	wav.cpp
 	windp.cpp
 	netdiag.cpp
@@ -90,6 +96,10 @@ set(SOURCES
 	yw_func2.cpp
 	yw_game.cpp
 	hdfx.cpp
+	hdtrails.cpp
+	hdsprites.cpp
+	rfsky.cpp
+	rfatmos.cpp
 	yw_game_ui.cpp
 	yw_net.cpp
 	yw_save.cpp

@@ -10,6 +10,7 @@
 #include "log.h"
 
 #include <math.h>
+#include "hdtrails.h"
 
 size_t NC_STACK_ypamissile::Init(IDVList &stak)
 {
@@ -728,6 +729,8 @@ void NC_STACK_ypamissile::Move(move_msg *arg)
     _position += _fly_dir * (_fly_dir_length * arg->field_0 * 6.0);
 
     CorrectPositionInLevelBox(NULL);
+
+    HdTrails::MissileMoved(this); // COOP (Remastered): exhaust and smoke trail (only looks)
 }
 
 void NC_STACK_ypamissile::SetState(setState_msg *arg)

@@ -1,6 +1,8 @@
 #ifndef ENGINE_GFX_H_INCLUDED
 #define ENGINE_GFX_H_INCLUDED
 
+#include <set>
+#include <map>
 #include <climits>
 #include <array>
 #include <deque>
@@ -31,6 +33,11 @@ struct ResBitmap
     UA_PALETTE *palette = NULL;
     SDL_Surface *swTex = NULL;
     GLuint hwTex = 0;
+    int8_t groundAtlas = 0;   // style Reforged: bodenN.ilbm (1-5) of the set groundSet: the floor (gfx_ground.cpp)
+    int8_t groundSet = 0;
+    bool facadeAtlas = false; // style Reforged: a 1998 building facade atlas (lit windows at night, gfx_atmos.cpp)
+    bool hwTexSrgb = false;   // style Reforged HD models (gfx_pbr.cpp): GL sRGB texture (V2 albedo)
+    bool hwTexRG = false;     // style Reforged HD models: two-channel BC5 normal map (z rebuilt in the shader)
 };
 
 typedef std::vector<uint8_t> CmdStream;
@@ -121,6 +128,8 @@ enum RFLAGS
     RFLAGS_IGNORE_FALLOFF = (1 << 8),
     RFLAGS_COMPUTED_COLOR = (1 << 9),
     RFLAGS_DISABLE_ZWRITE = (1 << 10),
+    RFLAGS_FX_ALPHA  =      (1 << 11), // COOP (Remastered, hdsprites.cpp): a translucent sprite, always alpha-blended
+    RFLAGS_NO_GLOW   =      (1 << 12), // style Reforged HD models: an additive card kept out of the glow (rotor blur)
 };    
 
 struct __attribute__((packed)) TGLColor
@@ -168,10 +177,25 @@ struct TBoundBox
     }
 };
 
+// Style Reforged HD models (gfx_pbr.cpp, port of UA Reforged's V2 renderer, Amelia Aura, GPLv2): material maps of
+// the OBJ models. Owned by NC_STACK_Obj3D::Mtl; meshes and render nodes only borrow the pointer. NULL on every
+// 1998 mesh, so the old programs never see it.
+struct TPbrMaterial
+{
+    ResBitmap *Normal = NULL;   // tangent-space, OpenGL +Y (green up), linear
+    ResBitmap *Orm = NULL;      // R=AO G=roughness B=metallic, linear
+    ResBitmap *Emissive = NULL; // sRGB
+    float Roughness = 1.0;      // multiplies ORM.g (or used alone)
+    float Metallic = 0.0;       // multiplies ORM.b (or used alone)
+    float Emission[3] = {0.0, 0.0, 0.0}; // Ke, multiplies map_Ke
+    float NormalScale = 1.0;    // `norm -bm s`
+};
+
 struct TRenderParams
 {
     NC_STACK_bitmap *TexSource = NULL;
     ResBitmap *Tex = NULL;
+    const TPbrMaterial *Pbr = NULL;
     
     uint32_t Flags = 0;
     TGLColor Color;
@@ -212,6 +236,9 @@ struct TVertex
     TGLColor Color;
     TGLColor ComputedColor;
     uint32_t TexCoordId = 0;
+    // style Reforged HD models: shading frame (obj3d.cpp); zero on the 1998 meshes
+    vec3f Normal;
+    float Tangent[4] = {0.0, 0.0, 0.0, 0.0}; // xyz + handedness (w = +-1)
     
     TVertex() = default;
     TVertex(const vec3f &p): Pos(p) {};
@@ -268,6 +295,7 @@ struct TRenderNode
     int32_t coordsID = -1;
     
     ResBitmap *Tex = NULL;
+    const TPbrMaterial *Pbr = NULL;
     
     uint32_t Flags = 0;
     TGLColor Color;
@@ -309,6 +337,8 @@ struct TShaderProg
     int32_t PosLoc = -1;
     int32_t ColorLoc = -1;
     int32_t UVLoc = -1;
+    int32_t NormalLoc = -1;  // V2 program only
+    int32_t TangentLoc = -1; // V2 program only
 
     TShaderProg() = default;
     TShaderProg(uint32_t id);
@@ -573,7 +603,7 @@ public:
         int hpos = 0;
         GLuint ring[RING] = {0, 0, 0};
         bool ringFull[RING] = {true, true, true};
-        int ringW = 0, ringH = 0, slot = 0;
+        int ringW = 0, ringH = 0, slot = 0, logFrame = 0;
         void Reset(size_t n, int w)
         {
             x0.assign(n, INT_MAX); x1.assign(n, -1); px0.assign(n, 0); px1.assign(n, w - 1);
@@ -593,6 +623,7 @@ public:
     void MarkScreenRows(int y0, int y1, int x0 = 0, int x1 = INT_MAX / 2)
     {
         if ( ScreenSurface != _screenMain ) return;
+        _markScrCount++;
         MarkBands(_scrDirty, _scrX, y0, y1, x0, x1);
     }
     void MarkScreenRect(const SDL_Rect &r) { if ( r.w > 0 && r.h > 0 ) MarkScreenRows(r.y, r.y + r.h - 1, r.x, r.x + r.w - 1); }
@@ -821,8 +852,27 @@ public:
     // frame 0..15 of the 4 x 4 atlas, a = opacity 0..1, rot = turn in radians, r/g/b = tint
     struct HdFxQuad { vec3f c; float s = 1; float rot = 0; uint8_t atlas = 0; uint8_t frame = 0; float a = 1; float r = 1, g = 1, b = 1; };
     void HdFxAdd(const HdFxQuad &q) { _hdFx.push_back(q); }
-    void DrawHdFx();
+    GLuint FxTexture(SDL_Surface *img) { return HudTexture(img); } // COOP (hdsprites.cpp): a GL texture kept for good
+    void DrawHdFx(bool glowMask = false);
     std::vector<HdFxQuad> _hdFx;
+    // COOP (Remastered): trails (hdtrails.cpp), any quad in camera space; tex 0 = hot (added), 1 = smoke (alpha)
+    struct HdTrailQuad { vec3f p[4]; float u[4], v[4]; uint8_t tex = 0; float r = 1, g = 1, b = 1, a = 1; float z = 0; };
+    void HdTrailAdd(const HdTrailQuad &q) { _hdTrails.push_back(q); }
+    void DrawVtxBatch(const std::vector<TVertex> &vtx); // quads (4 vertices each) with the current states, one draw
+    GLuint _fxVbo = 0;
+    std::vector<HdTrailQuad> _hdTrails;
+    // COOP (Remastered): GLOW (gfx_glow.cpp, port of UA Reforged's), bloom on the frame's lights
+    bool _glowReplay = false;
+    float _glowW = 1.0f, _glowPremul = 0.0f;
+    std::vector<TRenderNode *> _glowNodes;
+    int GlowLevel();
+    bool GlowBuild();
+    bool GlowEnsure(int w, int h);
+    uint32_t GlowLink(const char *fs);
+    void GlowReplayStates(const TRenderNode *node);
+    void GlowSetUniforms();
+    void GlowCollect(TRenderNode *node);
+    void GlowApply();
 
 private:
     std::vector<GfxMode> graphicsModes;
@@ -851,7 +901,7 @@ private:
     void ClearBands(SDL_Surface *s, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx);
     void UploadBands(SDL_Surface *s, std::vector<uint8_t> &dirty, std::vector<uint8_t> &prev, BandX &bx);
     void ClearScreenSurface();
-    void MarkLineRows(int y0, int y1, int x0 = 0, int x1 = INT_MAX / 2) { MarkBands(_lineDirty, _lineX, y0, y1, x0, x1); }
+    void MarkLineRows(int y0, int y1, int x0 = 0, int x1 = INT_MAX / 2) { _markLineCount++; MarkBands(_lineDirty, _lineX, y0, y1, x0, x1); }
     void ClearLineSurface();
     void UploadLineSurface();
     void UiLine(const Common::Line &line, uint8_t r, uint8_t g, uint8_t b);
@@ -872,6 +922,10 @@ public:
     HdTileRef HdTileAt(int tileset, int code);
     // Any HD picture by file name (cached, RGBA) or NULL, e.g. "data:hdui/TOP_r_pan_l.png"
     SDL_Surface *HdImage(const std::string &name);
+    SDL_Surface *HdImageUncached(const std::string &name); // the caller frees it
+    bool HdBytes(const std::string &name, std::vector<uint8_t> *out);
+    bool HdInPak(const std::string &name); // data:hdui/<name> is in a pack (no file system lookup)
+    bool PanoramaTexture(SDL_Surface *img, ResBitmap *out); // repeats left-right (rfsky.cpp)
     SDL_Surface *HdTopChar(int N, uint8_t c);
     bool HdMayExist(const std::string &name);
     void PreloadHdTiles();
@@ -879,6 +933,12 @@ public:
     // COOP (Remastered): window skin tiles (fonts 0, 6, 9, 11-13, 24, 25) in HD only while the in-game
     // interface is drawn (the shell menus use the same fonts with their own look)
     bool HdSkin = false;
+    // Tests (UA_TESTSWTILES): tiles without HD picture drawn the old way (2D layer) instead of as GPU pieces,
+    // how many went the GPU way, and which (tileset, code)
+    bool SwTileOld = false;
+    int SwTileCount = 0;
+    std::set<std::pair<int, int>> SwTileSeen;
+    void TestFill2D(uint8_t r, uint8_t g, uint8_t b);
     int HudFaction = 0; // COOP: colour of the game interface: 0 Resistance, 1 Taerkasten, 2 Ghorkov, 3 Mykonier
     // COOP (Remastered): shell menus at native resolution. HdText = TTF text rasterized at native size
     // on the native layer (without the HD skin tiles). ShellBkg = picture drawn on the GPU under the
@@ -924,6 +984,16 @@ public:
     // Clip of the native layer drawing (interface px, absolute); ClearHudClip = whole screen
     void SetHudClip(float x0, float y0, float x1, float y1);
     void ClearHudClip() { _hudClipOn = false; }
+    // COOP (Remastered, 08-12): a window drawn once into a texture and reused while nothing in it changes (the big
+    // map: ~21000 pieces a frame, it halved the frame rate). HudCaptureBegin before drawing it, HudCaptureEnd after:
+    // what it queued (pictures and fills) is drawn into the cache texture and replaced by one piece; its smooth lines
+    // are kept to replay. false = not cached (it drew on the 2D or line layers, or a window inside it hid things):
+    // drawn as always. HudCacheReplay puts the last one back (rect in interface px, the same as when it was made).
+    void HudCaptureBegin();
+    bool HudCaptureEnd(float x, float y, float w, float h);
+    void HudCacheReplay();
+    void HudCacheDrop() { _hudCacheOk = false; }
+    bool HudCacheOk() const { return _hudCacheOk; }
     bool HudClipOn() const { return _hudClipOn; }
     void SetHudClipFromRaster(); // = the clip of the 2D drawing (raster_func211)
     // Erase the native layer in a rectangle (interface px): a window drawn on top hides what is below
@@ -955,6 +1025,13 @@ public:
     bool Remaster() const;
     static int RemasterForced(); // COOP tests: UA_HD=0/1 force Classic/Remastered (not saved); -1 = the setting
     void SetRemaster(bool on);
+    // COOP 08-12: style Reforged = Remastered + UA Reforged's effects (trails, glow, fire/smoke sprites; later its
+    // skies, ground, buildings...). Only with data:reforged.pak; saved as "style = reforged"; UA_REFORGED=0/1 forces
+    bool Reforged() const;
+    static bool ReforgedPack(); // data:reforged.pak is there
+    int Style() const { return !Remaster() ? 0 : (Reforged() ? 2 : 1); } // 0 Classic, 1 Remastered, 2 Reforged
+    static const char *StyleName(int st) { return st == 0 ? "Classic" : (st == 2 ? "Reforged" : "Remastered"); }
+    void SetStyle(int st);
     // COOP: fps counter on screen (F11 in a game), saved in env/coop_display.txt
     bool ShowFps() const;
     void SetShowFps(bool on);
@@ -967,6 +1044,7 @@ private:
     void LoadScalePcts() const;
     void SaveScalePcts() const;
     mutable int _remaster = -1;
+    mutable int _reforged = -1;
     mutable int _uiScalePct = -1;
     mutable int _barScalePct = -1;
     mutable int _vsyncSet = -1;
@@ -1008,7 +1086,7 @@ private:
     void HudQueue(GLuint tex, float u0, float v0, float u1, float v1, float X0, float Y0, float X1, float Y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
     void HudFlush();
     void HudReset() { _hudOps.clear(); _hudCuts.clear(); _hudLevel = 0; }
-    void HudDrawBatch(GLuint tex, const std::vector<TVertex> &vtx);
+    void HudDrawBatch(GLuint tex, const std::vector<TVertex> &vtx, bool bake = false);
     GLuint _hudVbo = 0, _hudIbo = 0;
     size_t _hudIboQuads = 0;
     // COOP (05-11): the smooth HUD lines (HudSeg) on the GPU, in their own layer (an FBO the size of the
@@ -1030,6 +1108,17 @@ private:
     bool _segGpu = false;
     void DrawSegLayer();
     void SegDrawBatch(const std::vector<TVertex> &vtx);
+    // the cache of HudCaptureBegin/End
+    size_t _capOps0 = 0, _capSegs0 = 0, _capCuts0 = 0;
+    uint32_t _capScr0 = 0, _capLine0 = 0;
+    uint32_t _markScrCount = 0, _markLineCount = 0; // MarkScreenRows / MarkLineRows calls (does a window draw there?)
+    bool _hudCacheOk = false;
+    GLuint _hudCacheFbo = 0, _hudCacheTex = 0;
+    int _hudCacheW = 0, _hudCacheH = 0;
+    float _hudCacheRect[4] = {0, 0, 0, 0}; // native px
+    std::vector<SegOp> _hudCacheSegs;
+    void HudCachePushOp();
+    bool SwTileGpu(SDL_Surface *src, const Common::Rect &sRect, int x, int y);
     float _hudClip[4] = {0, 0, 0, 0}; // native px
     void HudBounds(int &bx0, int &by0, int &bx1, int &by1) const;
     SDL_Surface *BarSurface = NULL;
@@ -1102,7 +1191,40 @@ protected:
     uint32_t _stdPsShader = 0;
     uint32_t _stdVsShader = 0;
     TShaderProg _stdShaderProg;
-    
+
+    // style Reforged: the atmosphere on the 1998 meshes (gfx_atmos.cpp, ../rfatmos.h)
+    TShaderProg _atmStdProg;
+    bool _atmTried = false;
+    int _atmGen = -1;
+    int32_t _atmLocCamRot = -1, _atmLocWin = -1;
+    float _atmLastInv[9] = {};
+    float _atmLastWin = 0.0f;
+    bool AtmosUse(uint32_t flags);
+    void AtmosSetup(TRenderNode *nod);
+    float AtmosWindows(TRenderNode *nod);
+    // style Reforged: the floor (gfx_ground.cpp)
+    TShaderProg _gndProg;
+    bool GroundLoad();
+    bool GroundUse(TRenderNode *nod, uint32_t flags);
+    void GroundSetup(TRenderNode *nod);
+    // style Reforged: HD models with their PBR materials (gfx_pbr.cpp, port of UA Reforged's V2 program)
+    TShaderProg _v2Prog;
+    bool _v2Tried = false;
+    int _v2Gen = -1;
+    uint32_t _v2DefaultTex[3] = {0, 0, 0};
+    std::map<std::string, int32_t> _v2Loc;
+    int32_t V2Loc(const char *name);
+    bool V2Use(TRenderNode *nod, uint32_t flags);
+    void V2Setup(TRenderNode *nod);
+public:
+    bool V2AlbedoSrgb() const { return true; }
+    ResBitmap *LoadDdsTexture(const std::string &path, bool srgb);
+    ResBitmap *LoadDdsTextureMem(const uint8_t *data, size_t size, const std::string &name, bool srgb);
+    ResBitmap *LoadRawTexture(SDL_Surface *surf, std::vector<SDL_Surface *> *mips, bool srgb);
+public:
+    static int RfGroundSet; // the set being loaded (yw_LoadSet): tags its floor atlases (ilbm.cpp)
+protected:
+
     uint32_t _vboParams = 0;
     
     static constexpr int32_t _vboMProjOff = 0;   // 4 * 4 * 4 = 64

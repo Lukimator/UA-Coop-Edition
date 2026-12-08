@@ -64,6 +64,12 @@ and display libraries are used. Linux and Windows players can play together.
   (time between attacks, size of defence forces).
 - **Station: Teleports / Flies.** *Teleports* is the original behaviour. With *Flies* the station physically
   flies to the chosen sector, like the AI stations do, for free; the teleport energy stays as a reserve.
+  If you want flying to cost energy, the host can edit `mods\coop\ENV\coop_station.txt` and set
+  `fly_energy = <n>` (second line, there from the first start; 0 = free, the default): the station spends *n* reserve energy per sector
+  flown. With the reserve empty it flies on at half speed without spending more until it gets there; a
+  flight starts at full speed only if the reserve holds the cost of one sector. For reference, teleporting
+  one sector away costs about 6250 (it grows with the square of the distance): 1000-2000 is a small toll,
+  6000 makes a sector flown cost like a one-sector teleport.
 - **Friendly fire: Off / On.** With *On*, shots from one player damage the units the other players drive.
   The rest of your units never hurt each other, as in the original game.
 - Enemy forces scale with the number of players.
@@ -92,11 +98,23 @@ With two or more players the original AI was too easy, so in coop games it gets 
 Everyone must run the **same version of the mod**, and, as in the original game, the scripts
 (`DATA\SCRIPTS\*.scr`) are checked: if anyone's files differ, the game tells you.
 
-## Style: Classic or Remastered (Options → Style)
+## Style: Classic, Remastered or Reforged (Options → Style)
 
 - **Classic** keeps the original look.
 - **Remastered**: HD textures (×4) and skies, a redrawn HUD, map, radar and Squadron Manager at native
-  resolution, HD menus, briefing, a new debriefing, new explosions and effects, scalable interface.
+  resolution, HD menus, briefing, a new debriefing, new explosions, scalable interface.
+- **Reforged**: Remastered plus the look of **UA Reforged** (see Credits): its HD unit models (PBR), sky
+  panoramas, atmosphere (haze and fog to the sky's colour, colour grade, lit windows at night), detailed
+  ground, and its effects (muzzle flashes, tracers, missile smoke trails, glow and new fire / smoke / debris /
+  flash / energy sprites). Its art comes in its own file, `DATA/REFORGED.pak` (CC BY-NC 4.0, about 720 MB),
+  not in the zip: choosing Reforged downloads it from the GitHub Release and restarts the game. A newer pack is
+  offered on the main menu.
+
+## Updates
+
+From version 460 on, the game looks for a new version on the GitHub Releases when it starts and offers it on
+the main menu; it downloads and installs it by itself (your profiles and settings are kept). Without internet
+nothing happens.
 
 It is purely visual: it doesn't affect the network, and each player can pick their own.
 
@@ -148,8 +166,15 @@ ninja
 
 ## Credits and licence
 
-- Based on **OpenUA / UA_source** by Marisa-Chan and contributors: https://github.com/Marisa-Chan/UA_source (its original README is in `README_OpenUA.md`)
+- Based on **OpenUA / UA_source** by Marisa-Chan and contributors: https://github.com/Marisa-Chan/UA_source
 - This mod is licensed under the **GNU GPL v2**, like OpenUA.
+- The Reforged style (HD unit models and their PBR renderer, sky panoramas, atmosphere, ground, lit windows,
+  muzzle flashes, tracers, missile trails, glow and the fire / smoke / debris / flash / energy sprites) is ported
+  from **UA Reforged** by Amelia Aura (https://github.com/ameliaaura/uareforged, GPL v2). Its art in
+  `DATA/REFORGED.pak` (models, maps, textures, skies, ground) comes from the UA Reforged pack, licensed
+  **CC BY-NC 4.0** (https://creativecommons.org/licenses/by-nc/4.0/): models and their maps as they are; the
+  effect textures renamed; the skies converted to WebP; the ground detail converted to lossless WebP with
+  class masks made from the 1998 ground art. Not for sale.
 - Urban Assault © Terratools / Microsoft. **No original game files are included**; you need the OpenUA
   Standalone Package.
 - The code of this mod was written with an AI assistant, directed and tested by

@@ -47,7 +47,7 @@ static bool IsBaseOnlyData(std::string path)
     for (char &c : path)
         c = (c == '\\' || c == ':') ? '/' : tolower((unsigned char)c); // rsrc can be data:set1:
 
-    if ( path == "hdui" || path.compare(0, 5, "hdui/") == 0 || path == "hdui.pak" )
+    if ( path == "hdui" || path.compare(0, 5, "hdui/") == 0 || path == "hdui.pak" || path == "reforged.pak" )
         return true;
 
     // HD textures and skies: same pictures in both campaigns (compared, every SET.BAS and sky)

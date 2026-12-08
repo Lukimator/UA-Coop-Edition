@@ -552,7 +552,12 @@ public:
     bool coopFly = false;
     static const char *CoopFlyName(bool on) { return on ? "Flies" : "Teleports"; }
     bool CoopFlyLoad(); // host: the one picked last time (env/coop_station.txt)
+    // COOP 08-12 (issue #7, for whoever wants it): energy per sector flown, taken from the station's reserve (the
+    // teleport battery) while it flies. Second line of env/coop_station.txt, "fly_energy = <n>"; 0 = free (default).
+    // Only the host's counts (it runs the station)
+    int coopFlyEnergy = 0;
     void CoopFlySave();
+    static void CoopFlyFileEnsure(); // at start: env/coop_station.txt exists with its fly_energy line (to find and edit)
     // COOP: friendly fire between the units the players drive (the host picks it in the lobby, 07-12; off = the rule of 25-11)
     bool coopFF = false;
     static const char *CoopFFName(bool on) { return on ? "On" : "Off"; }
@@ -864,7 +869,7 @@ void ConnectToServer(std::string connStr, bool wait = true);
     // COOP: Settings, interface / energy bar size in % (0 = automatic)
     int confUiScale = 0;
     int confBarScale = 0;
-    int confRemaster = 1; // COOP: Classic (0) / Remastered (1)
+    int confRemaster = 1; // COOP: style, Classic (0) / Remastered (1) / Reforged (2, Remastered + UA Reforged pack)
     int confVsync = 1;    // COOP: VSync / Max FPS (index in GFXEngine::MaxFpsSteps)
     int confMaxFpsIdx = 0;
     int confViewStep = 0; // COOP: slider of Horizon Depth, x1 to x2 (GFXEngine::ViewStep)
@@ -2438,8 +2443,8 @@ public:
             return "Invert up-down steering (mouse and joystick) of aircraft, turrets and the Host Station";
         // a '\n' makes the tooltip two lines
         if ( _toolTipId == TIP_COOP_STYLE )
-            return "Remastered: new menus, fonts, HD textures, holographic map and new HUD\n"
-                   "Classic: the original look";
+            return "Remastered: new menus, fonts, HD textures, holographic map and new HUD. Classic: the original look\n"
+                   "Reforged: Remastered + UA Reforged's effects (needs its pack, DATA/REFORGED.pak)";
         if ( _toolTipId == TIP_COOP_UISCALE )
             return "Size of menus, windows, map and text (not the 3D view). 100% = no enlargement\n"
                    "Auto = as if the screen were about 900 lines high. Applied on OK";

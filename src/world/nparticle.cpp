@@ -4,6 +4,8 @@
 #include "../ade.h"
 #include "../particle.h"
 #include "../base.h"
+#include "../hdtrails.h"
+#include "../hdsprites.h"
 
 namespace World
 {
@@ -15,7 +17,11 @@ ParticleSystem::ParticleSystem()
 void ParticleSystem::AddParticle(NC_STACK_particle *base, const vec3d& pos, const vec3d& vec, int32_t age)
 {
     if (!_disableAdd && (int32_t)_particles.size() < System::IniConf::ParticlesLimit.Get<int32_t>())
-        _particles.emplace_back( base, pos, vec, age );
+    {
+        static uint32_t seed = 0x2545f491; // not the game's random numbers
+        seed = seed * 1664525u + 1013904223u;
+        _particles.emplace_back( base, pos, vec, age, seed );
+    }
 }
 
 void ParticleSystem::UpdateRender(area_arg_65 *rndrParams, int32_t delta)
@@ -88,6 +94,15 @@ void ParticleSystem::Render(Frak *p, float scale, area_arg_65 *rndrParams)
 
         if (id == p->pParticleGen->_meshCache.size()) // fix little overlap
             id = p->pParticleGen->_meshCache.size() - 1;
+
+        // COOP (Remastered) trails level >= 2: a 1998 trail our smoke replaces is not drawn
+        if ( HdTrails::HideParticle(p->pParticleGen) )
+            return;
+
+        // COOP (Remastered): Reforged's flipbook for a mapped sprite (same particle, only the picture changes)
+        if ( id < p->pParticleGen->_meshCache.size() &&
+             HdSprites::RenderParticle(p->pParticleGen, id, p->Age, p->Seed, p->Pos, scale, rndrParams) )
+            return;
 
         if ( id < p->pParticleGen->_meshCache.size() )
         {

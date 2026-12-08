@@ -9,6 +9,7 @@
 #include <string>
 #include <list>
 #include <memory>
+#include <vector>
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -191,6 +192,9 @@ public:
     FileHandle& operator=(FileHandle &&b) = default;
     
     FileHandle(FileHandle *b, bool del = true);
+
+    // COOP (08-12): a read-only file over bytes in memory (style Reforged HD models read from data:reforged.pak)
+    static FileHandle FromMemory(std::vector<uint8_t> &&bytes);
     
     FileHandle(const FileHandle&) = delete;
     FileHandle& operator=(const FileHandle &) = delete;
@@ -227,6 +231,9 @@ protected:
     
     __FPtr hndl = {nullptr, nullptr};
     bool _writeMode = false;
+    std::shared_ptr<std::vector<uint8_t>> _mem; // FromMemory: the bytes (hndl stays null)
+    size_t _memPos = 0;
+    bool _memEof = false;
     
 };
 

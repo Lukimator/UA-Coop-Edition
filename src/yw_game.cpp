@@ -1,10 +1,12 @@
 #include <inttypes.h>
 #include <string.h>
 #include <math.h>
+#include "rfmodels.h"
 #include "env.h"
 #include "includes.h"
 #include "yw_internal.h"
 #include "yw.h"
+#include "rfsky.h"
 #include "yw_net.h"
 #include "windp.h"
 #include "loaders.h"
@@ -14,7 +16,10 @@
 #include "gui/uacommon.h"
 #include "system/inivals.h"
 #include "hdfx.h"
+#include "hdtrails.h"
+#include "hdsprites.h"
 #include "ypamissile.h"
+#include "perfparts.h"
 static void yw_testDebriefHistory(NC_STACK_ypaworld *yw);
 void yw_testTakeGems(NC_STACK_ypaworld *yw);
 
@@ -366,6 +371,7 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
 
         if ( yw_LoadSet(mapp->SetID) )
         {
+            RfModels::PreloadLevel(this, mapp); // style Reforged: the HD models this level can show
             if ( yw_loadSky(this, mapp->SkyStr) )
                 ok = 1;
         }
@@ -1669,6 +1675,7 @@ void NC_STACK_ypaworld::yw_renderSky(baseRender_msg *rndr_params)
         extern bool g_perfCamActive; // UA_PERF_CAMPATH: the dome goes with the path's camera, not the unit
         TF::TForm3D *perfVp = g_perfCamActive ? TF::Engine.GetViewPoint() : NULL;
         _skyObject->SetPosition( (perfVp ? perfVp->Pos : _viewerBact->_position) + vec3d::OY(_skyHeight) );
+        RfSky::Tick(_skyObject, _timeStamp); // style Reforged: the panorama's drift
 
         rndr_params->maxZ = 32000.0;
         rndr_params->flags = GFX::RFLAGS_SKY | GFX::RFLAGS_COMPUTED_COLOR;
@@ -2074,6 +2081,7 @@ static void PerfShotsAt(double t)
     if ( end > 0.0 && t >= end )
     {
         ypa_log_out("perf: path end at %.1f s\n", t);
+        PerfParts::Report("end");
         exit(0);
     }
 }
@@ -2092,6 +2100,20 @@ static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
     static int preset = -1; // 0 off, 1 tour, 2 orbit, 3 cell, 4 still
     static double cellArg[5] = {0, 0, 700.0, 420.0, 24.0};
     static double still[5] = {0, 0, 300, 120, 0};
+    {
+        vec3d st; // UA_TRAILS_STAGE: the firing range frames itself (shots by stage time)
+        if ( HdTrails::StageCamera(eye, &st) )
+        {
+            PerfShotsAt(HdTrails::StageTimeSec());
+            vec3d f = st - *eye;
+            f.normalise();
+            vec3d r = vec3d(0.0, 1.0, 0.0) * f;
+            r.normalise();
+            vec3d d = f * r;
+            *rot = mat3x3(r.x, r.y, r.z, d.x, d.y, d.z, f.x, f.y, f.z);
+            return true;
+        }
+    }
     if ( preset < 0 )
     {
         const char *v = SDL_getenv("UA_PERF_CAMPATH");
@@ -2100,6 +2122,11 @@ static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
         {
             preset = 3;
             sscanf(v + 5, "%lf,%lf,%lf,%lf,%lf", &cellArg[0], &cellArg[1], &cellArg[2], &cellArg[3], &cellArg[4]);
+        }
+        if ( v && !strncmp(v, "fight", 5) ) // the UA_TESTSPAWN battle: half way between the first two stations
+        {
+            preset = 5;
+            sscanf(v + 5, ":%lf,%lf,%lf", &still[0], &still[2], &still[3]);
         }
         if ( v && !strncmp(v, "still:", 6) )
         {
@@ -2129,7 +2156,28 @@ static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
     };
 
     vec3d target;
-    if ( preset == 4 )
+    if ( preset == 5 ) // fight[:frac,dist,height]: frac of the way from the player's station to the first enemy one
+    {
+        NC_STACK_ypabact *a = yw->_userRobo, *b = NULL;
+        for (NC_STACK_ypabact *u : yw->_unitsList)
+            if ( u && a && u->_bact_type == BACT_TYPES_ROBO && u->_owner != a->_owner && u->_status != BACT_STATUS_DEAD )
+            { b = u; break; }
+        if ( !a || !b )
+            return false;
+        const double f = still[0] > 0 ? still[0] : 0.5, dist = still[2] > 0 ? still[2] : 900.0, h = still[3] > 0 ? still[3] : 350.0;
+        static vec3d mid;
+        static bool fixed = false;
+        if ( !fixed ) // fixed once: the stations move
+        {
+            mid = a->_position + (b->_position - a->_position) * f;
+            fixed = true;
+        }
+        const double gy = groundY(mid.x, mid.z);
+        target = vec3d(mid.x, gy - 80.0, mid.z);
+        const double ang = t * 2.0 * M_PI / 90.0;
+        *eye = vec3d(target.x + dist * sin(ang), gy - h, target.z + dist * cos(ang));
+    }
+    else if ( preset == 4 )
     {
         NC_STACK_ypabact *r0 = NULL;
         for (NC_STACK_ypabact *b : yw->_unitsList)
@@ -2206,6 +2254,8 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 
     TF::TForm3D *v5 = TF::Engine.GetViewPoint();
 
+    HdTrails::StageFrame(this, bs64->TimeStamp); // UA_TRAILS_STAGE (tests), inert unless set
+
     const Common::Point perfSavedCell = _viewerBact->_cellId;
     const vec3d perfSavedViewerPos = _viewerPosition; // the wider view (Remastered) culls and fogs from it
     {
@@ -2253,6 +2303,7 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     else
         rndrs.maxZ = 3500.0;
 
+    PerfParts::Begin(PerfParts::COLLECT);
     for (auto &col : rendering_sectors)
     {
         for (TRenderingSector &sct : col)
@@ -2334,6 +2385,7 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     RenderSuperItems(&rndrs);
 
     RenderFillers(&rndrs);
+    PerfParts::End(PerfParts::COLLECT);
 
     bs64->field_C = rndrs.adeCount;
 
@@ -2351,30 +2403,42 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     rrg.flags = 0;
 
 
+    PerfParts::Begin(PerfParts::FXCOLLECT);
+    HdSprites::SetWorld(this); // COOP (Remastered): ground light of the flashes
     ParticleSystem().UpdateRender(&rrg, bs64->DTime);
 
     HdFx::Collect(_timeStamp, TF::Engine.GetViewPoint()); // COOP (Remastered): animated explosions
+    HdTrails::Collect(_timeStamp, TF::Engine.GetViewPoint()); // COOP (Remastered): trails (UA Reforged port)
+    PerfParts::End(PerfParts::FXCOLLECT);
 
+    PerfParts::Begin(PerfParts::SCENE);
     GFX::Engine.BeginScene();
-    
+
     if ( _skyRender )
         yw_renderSky(&rndrs);
 
     GFX::Engine.Rasterize();
 
     GFX::Engine.EndScene();
+    PerfParts::End(PerfParts::SCENE);
     GFX::Engine.FogEnd = 0.0;
     _viewerBact->_cellId = perfSavedCell; // UA_PERF_CAMPATH
     _viewerPosition = perfSavedViewerPos;
 
     if ( a2 && !_pipPass )
+    {
+        PerfParts::Begin(PerfParts::PIP);
         RenderMissilePip(bs64);
+        PerfParts::End(PerfParts::PIP);
+    }
 
     if ( a2 )
     {
+        PerfParts::Begin(PerfParts::HUD);
         uint32_t tpm = profiler_begin();
         sb_0x4d7c08__sub0(this);
         _profileVals[PFID_NEWGUITIME] = profiler_end(tpm);
+        PerfParts::End(PerfParts::HUD);
     }
 }
 
@@ -4206,8 +4270,85 @@ static void TestSpawn(NC_STACK_ypaworld *yw, int sinceMs)
         }
 }
 
+// Tests: opens the map (big, 2/3 of the screen) and the Squadron Manager, as UA_TESTUI / UA_PERF_UI
+static void TestOpenUi(NC_STACK_ypaworld *yw)
+{
+    extern tehMap robo_map;
+    extern squadMan squadron_manager;
+    extern void sub_4C1970(NC_STACK_ypaworld *yw, int a2);
+    extern void MapRoboUpdateMapInt(NC_STACK_ypaworld *yw);
+    yw->GuiWinOpen(&robo_map);
+    yw->GuiWinToFront(&robo_map);
+    yw->GuiWinOpen(&squadron_manager);
+    yw->GuiWinToFront(&squadron_manager);
+    // UA_TESTZOOM=1..4: map zoom (4 = the closest); the window, big
+    if ( const char *z = SDL_getenv("UA_TESTZOOM") )
+    {
+        robo_map.field_1EE = atoi(z) - 1;
+        sub_4C1970(yw, 1);
+    }
+    if ( SDL_getenv("UA_TESTMAPNOOWN") ) // the owners layer off (second button of the map)
+        robo_map.field_1EC &= ~2;
+    // UA_TESTMSG=<n>: n station messages on screen, as in a game (where they fall over the windows)
+    if ( const char *m = SDL_getenv("UA_TESTMSG") )
+    {
+        for ( int i = 0; i < atoi(m); i++ )
+        {
+            yw_arg159 msg;
+            msg.unit = yw->_userRobo;
+            msg.Priority = 10;
+            msg.MsgID = 0;
+            msg.txt = fmt::sprintf("Test message %d: enemy units sighted in sector 12,7", i + 1);
+            yw->ypaworld_func159(&msg);
+        }
+    }
+    robo_map.w = yw->_screenSize.x * 2 / 3;
+    robo_map.h = yw->_screenSize.y - yw->_upScreenBorder - yw->_downScreenBorder - 40;
+    if ( yw->_userRobo )
+    {
+        robo_map.field_1D8 = yw->_userRobo->_position.x;
+        robo_map.field_1DC = yw->_userRobo->_position.z;
+    }
+    MapRoboUpdateMapInt(yw);
+    sub_4C1970(yw, 0); // rebuild the window for the new size
+    // UA_TESTSMBIG=1: Squadron Manager enlarged (03-11: red tones when enlarged)
+    if ( SDL_getenv("UA_TESTSMBIG") )
+    {
+        squadron_manager.x = yw->_screenSize.x * 2 / 3 + 20;
+        squadron_manager.y = yw->_upScreenBorder + 20;
+        squadron_manager.entryWidth = yw->_screenSize.x / 3 - 80;
+        squadron_manager.shownEntries = 30;
+        squadron_manager.SetRect(yw, -2, -2);
+    }
+    // UA_TESTESC=1: also the Esc menu (exit_menu), on top
+    if ( SDL_getenv("UA_TESTESC") )
+    {
+        extern void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw);
+        ypaworld_func64__sub7__sub2__sub8(yw);
+        extern GuiList exit_menu;
+        yw->GuiWinToFront(&exit_menu);
+    }
+}
+
 void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
 {
+    // Tests (measuring the frame with the interface open): UA_PERF_UI=<s> opens the map and the Squadron Manager at s
+    // seconds of the level (UA_TESTZOOM, UA_TESTSMBIG, UA_TESTMSG as with UA_TESTUI)
+    {
+        static const double perfUiAt = SDL_getenv("UA_PERF_UI") ? atof(SDL_getenv("UA_PERF_UI")) : -1.0;
+        static int perfUiT0 = -1;
+        if ( perfUiAt >= 0.0 && yw->_userRobo )
+        {
+            if ( perfUiT0 < 0 )
+                perfUiT0 = yw->_timeStamp;
+            if ( yw->_timeStamp - perfUiT0 >= perfUiAt * 1000.0 )
+            {
+                TestOpenUi(yw);
+                ypa_log_out("perf: map and Squadron Manager opened\n");
+                perfUiT0 = 0x7fffffff / 2; // once
+            }
+        }
+    }
     // UA_TESTSPAWN without the bench: 2 s after the level starts
     if ( !SDL_getenv("UA_TESTBENCH") && SDL_getenv("UA_TESTSPAWN") )
     {
@@ -4994,62 +5135,8 @@ void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
         else if ( tNow >= 17000 && fpsN ) { ypa_log_out("TESTFPS %d (%d frames)\n", fpsSum / fpsN, fpsN); fpsN = 0; }
         if ( !uiOpened && SDL_getenv("UA_TESTUI") && yw->_userRobo && tNow > 12000 )
         {
-            extern tehMap robo_map;
-            extern squadMan squadron_manager;
-            extern void sub_4C1970(NC_STACK_ypaworld *yw, int a2);
-            extern void MapRoboUpdateMapInt(NC_STACK_ypaworld *yw);
             uiOpened = true;
-            yw->GuiWinOpen(&robo_map);
-            yw->GuiWinToFront(&robo_map);
-            yw->GuiWinOpen(&squadron_manager);
-            yw->GuiWinToFront(&squadron_manager);
-            // UA_TESTZOOM=1..4: map zoom (4 = the closest); the window, big
-            if ( const char *z = SDL_getenv("UA_TESTZOOM") )
-            {
-                robo_map.field_1EE = atoi(z) - 1;
-                sub_4C1970(yw, 1);
-            }
-            if ( SDL_getenv("UA_TESTMAPNOOWN") ) // the owners layer off (second button of the map)
-                robo_map.field_1EC &= ~2;
-            // UA_TESTMSG=<n>: n station messages on screen, as in a game (where they fall over the windows)
-            if ( const char *m = SDL_getenv("UA_TESTMSG") )
-            {
-                for ( int i = 0; i < atoi(m); i++ )
-                {
-                    yw_arg159 msg;
-                    msg.unit = yw->_userRobo;
-                    msg.Priority = 10;
-                    msg.MsgID = 0;
-                    msg.txt = fmt::sprintf("Test message %d: enemy units sighted in sector 12,7", i + 1);
-                    yw->ypaworld_func159(&msg);
-                }
-            }
-            robo_map.w = yw->_screenSize.x * 2 / 3;
-            robo_map.h = yw->_screenSize.y - yw->_upScreenBorder - yw->_downScreenBorder - 40;
-            if ( yw->_userRobo )
-            {
-                robo_map.field_1D8 = yw->_userRobo->_position.x;
-                robo_map.field_1DC = yw->_userRobo->_position.z;
-            }
-            MapRoboUpdateMapInt(yw);
-            sub_4C1970(yw, 0); // rebuild the window for the new size
-            // UA_TESTSMBIG=1: Squadron Manager enlarged (03-11: red tones when enlarged)
-            if ( SDL_getenv("UA_TESTSMBIG") )
-            {
-                squadron_manager.x = yw->_screenSize.x * 2 / 3 + 20;
-                squadron_manager.y = yw->_upScreenBorder + 20;
-                squadron_manager.entryWidth = yw->_screenSize.x / 3 - 80;
-                squadron_manager.shownEntries = 30;
-                squadron_manager.SetRect(yw, -2, -2);
-            }
-            // UA_TESTESC=1: also the Esc menu (exit_menu), on top
-            if ( SDL_getenv("UA_TESTESC") )
-            {
-                extern void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw);
-                ypaworld_func64__sub7__sub2__sub8(yw);
-                extern GuiList exit_menu;
-                yw->GuiWinToFront(&exit_menu);
-            }
+            TestOpenUi(yw);
         }
         // UA_TESTSWAP=1: at 10 s it gets into the first own unit and at 12 s back into the station
         // (04-11: with VSync the HUD blinks when going back from a vehicle to the station); with UA_TESTBURST

@@ -1,9 +1,12 @@
+#include <stdlib.h>
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
 #include <random>
 #include <math.h>
 #include "hdfx.h"
+#include "hdsprites.h"
+#include "log.h"
 #include "system/gfx.h"
 #include "system/tform.h"
 
@@ -29,6 +32,24 @@ static float rnd01() { return (s_rnd() % 10000) / 10000.0f; }
 void Spawn(const vec3d &pos, float radius, int kind, int now)
 {
     if ( !GFX::Engine.Remaster() )
+        return;
+    // 08-12 (Iván): off while UA Reforged's flipbooks draw the 1998 particles (HdSprites): next to its fireball
+    // this layer only added a few sparks; with style Remastered (no Reforged) it is on.
+    // Env UA_HDFX=1 / 0 forces it on / off (comparisons)
+    static int forced = -2;
+    if ( forced == -2 )
+    {
+        const char *e = getenv("UA_HDFX");
+        forced = (e && e[0]) ? (e[0] != '0') : -1;
+    }
+    const bool on = forced >= 0 ? forced == 1 : !HdSprites::On();
+    static int said = -1;
+    if ( said != (int)on )
+    {
+        said = on;
+        ypa_log_out("COOP HDFX: %s\n", on ? "on" : "off (UA Reforged's flipbooks)");
+    }
+    if ( !on )
         return;
     if ( s_fx.size() >= MAX_FX )
         s_fx.erase(s_fx.begin());
