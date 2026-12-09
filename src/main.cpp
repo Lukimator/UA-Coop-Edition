@@ -737,6 +737,7 @@ int ProcessMenuFrame()
             if ( menu == "save" ) userdata.ShowSaveLoadMenu();
             else if ( menu == "input" ) userdata.ShowInputSettings();
             else if ( menu == "msg" ) userdata.ShowMenuMsgBox(0, "Test message box", "Second line of the test", false);
+            else if ( menu == "title" ) {} // the main menu itself (its version corner)
             else userdata.ShowOptionsMenu();
             if ( SDL_getenv("UA_TESTSTYLELIST") ) // and the Style list open (Classic / Remastered / Reforged)
                 userdata.p_YW->GuiWinOpen( &userdata.d3d_listvw );

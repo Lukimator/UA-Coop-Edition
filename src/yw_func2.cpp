@@ -4498,6 +4498,14 @@ void UserData::GameShellUiHandleInput()
 
         if ( r.code == 1100 )
         {
+            // COOP (09-12): one drop-down at a time (they overlapped): the Style one closes
+            if ( d3d_listvw.IsOpen() )
+            {
+                p_YW->GuiWinClose( &d3d_listvw );
+                v408.field_4 = 2;
+                v408.butID = 1172;
+                video_button->SetState(&v408);
+            }
             p_YW->GuiWinOpen( &video_listvw );
             SFXEngine::SFXe.startSound(&samples1_info, 7);
 
@@ -4630,6 +4638,14 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == 1134 )
         {
+            // COOP (09-12): one drop-down at a time (they overlapped): the resolution one closes
+            if ( video_listvw.IsOpen() )
+            {
+                p_YW->GuiWinClose( &video_listvw );
+                v408.field_4 = 2;
+                v408.butID = 1156;
+                video_button->SetState(&v408);
+            }
             p_YW->GuiWinOpen( &d3d_listvw );
             SFXEngine::SFXe.startSound(&samples1_info, 7);
 

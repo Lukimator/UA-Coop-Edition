@@ -15,6 +15,7 @@
 #include "loaders.h"
 #include "system/inivals.h"
 #include "coopupdate.h"
+#include "coop_version.h"
 
 extern GuiList stru_5C91D0;
 
@@ -2276,15 +2277,19 @@ void ypaworld_func158__d3d_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 {
     usr->d3d_listvw.itemBlock.clear();
 
+    // COOP: the list is the style now (Classic / Remastered / Reforged). Reforged only with its pack, or once the
+    // update server said it has one: that answer can come after the menu was built (09-12: the list kept room for
+    // two, with a scroll bar and Reforged out of reach), so its size follows the number of entries, before SetRect
+    static const char *styles[3] = {"Classic", "Remastered", "Reforged"};
+
+    usr->d3d_listvw.numEntries = (GFX::GFXEngine::ReforgedPack() || CoopUpdate::PackOffered()) ? 3 : 2;
+    usr->d3d_listvw.maxShownEntries = usr->d3d_listvw.numEntries;
+    usr->d3d_listvw.shownEntries = usr->d3d_listvw.numEntries;
+    usr->d3d_listvw.firstShownEntries = 0;
+
     usr->d3d_listvw.SetRect(yw, -2, -2);
 
     usr->d3d_listvw.ItemsPreLayout(yw, &usr->d3d_listvw.itemBlock, 0, "uvw");
-
-    // COOP: the list is the style now (Classic / Remastered)
-    static const char *styles[3] = {"Classic", "Remastered", "Reforged"}; // Reforged: only with its pack
-
-    usr->d3d_listvw.numEntries = (GFX::GFXEngine::ReforgedPack() || CoopUpdate::PackOffered()) ? 3 : 2;
-    usr->d3d_listvw.shownEntries = usr->d3d_listvw.numEntries;
     int j = MMIN(usr->d3d_listvw.firstShownEntries + usr->d3d_listvw.shownEntries, usr->d3d_listvw.numEntries);
 
     for (int i = usr->d3d_listvw.firstShownEntries; i < j; i++)
@@ -2907,12 +2912,47 @@ void ypaworld_func158__confirm_draw(UserData *usr)
     }
 }
 
+// COOP (09-12): the version in the bottom right corner of the main menu ("Coop Edition 472"), as any game has
+static void yw_DrawMenuVersion(NC_STACK_ypaworld *yw)
+{
+    const std::string v = UA_COOP_VERSION; // playable-<date>-<n>-g<commit>[-<branch>]
+    std::string n = v;
+    const size_t g = v.rfind("-g");
+    if ( g != std::string::npos && g > 0 )
+    {
+        const size_t d = v.rfind('-', g - 1);
+        if ( d != std::string::npos && d + 1 < g )
+            n = v.substr(d + 1, g - d - 1);
+    }
+    const std::string txt = "Coop Edition " + n;
+    if ( GFX::Engine.Remaster() )
+    {
+        float kx = 1, ky = 1;
+        if ( SDL_Surface *img = GFX::Engine.HudTextImage(txt, 150, 170, 170, &kx, &ky) )
+        {
+            const float w = img->w / kx, h = img->h / ky;
+            GFX::Engine.HudImagePx(img, yw->_screenSize.x - w - 8, yw->_screenSize.y - h - 4, w, h);
+            return;
+        }
+    }
+    CmdStream cmd;
+    cmd.reserve(256);
+    FontUA::select_tileset(&cmd, 15);
+    FontUA::set_xpos(&cmd, (int16_t)(yw->_screenSize.x - 8 - (int)txt.size() * 8));
+    FontUA::set_ypos(&cmd, (int16_t)(yw->_screenSize.y - yw->_fontH - 4));
+    FontUA::copy_position(&cmd);
+    FontUA::add_txt(&cmd, yw->_screenSize.x, 1, txt);
+    FontUA::set_end(&cmd);
+    GFX::Engine.ProcessDrawSeq(cmd);
+}
+
 void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
 {
     switch ( usr->EnvMode )
     {
     case ENVMODE_TITLE:
         usr->titel_button->Draw();
+        yw_DrawMenuVersion(yw);
         break;
 
     case ENVMODE_INPUT:
