@@ -3,6 +3,7 @@
 
 #include "rfmodels.h"
 #include "includes.h"
+#include "ilbm.h"
 #include "system/movie.h"
 #include "yw.h"
 #include "yw_internal.h"
@@ -1048,7 +1049,9 @@ int NC_STACK_ypaworld::yw_LoadSet(int setID)
         }
 
         GFX::GFXEngine::RfGroundSet = setID; // style Reforged: tags this set's floor atlases (ilbm.cpp)
+        ILBM_PrefetchHD();
         _setData = load_set_base();
+        ILBM_PrefetchEnd();
         if ( !_setData )
         {
             _setId = 0;
@@ -2915,16 +2918,9 @@ void ypaworld_func158__confirm_draw(UserData *usr)
 // COOP (09-12): the version in the bottom right corner of the main menu ("Coop Edition 472"), as any game has
 static void yw_DrawMenuVersion(NC_STACK_ypaworld *yw)
 {
-    const std::string v = UA_COOP_VERSION; // playable-<date>-<n>-g<commit>[-<branch>]
-    std::string n = v;
-    const size_t g = v.rfind("-g");
-    if ( g != std::string::npos && g > 0 )
-    {
-        const size_t d = v.rfind('-', g - 1);
-        if ( d != std::string::npos && d + 1 < g )
-            n = v.substr(d + 1, g - d - 1);
-    }
-    const std::string txt = "Coop Edition " + n;
+    if ( SDL_getenv("UA_TESTNOVERSION") ) // screenshots for the README: no number that goes out of date
+        return;
+    const std::string txt = "Coop Edition " + CoopUpdate::ShortVersion(UA_COOP_VERSION); // "1.0.486" (src/COOP_RELEASE)
     if ( GFX::Engine.Remaster() )
     {
         float kx = 1, ky = 1;

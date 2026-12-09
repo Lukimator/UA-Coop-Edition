@@ -1868,35 +1868,81 @@ bool UserData::CoopFlyLoad()
     return coopFly != before;
 }
 
+// the hand-edited lines of env/coop_station.txt as they are now (absent: 0)
+static void CoopStationExtras(int *flyEnergy, int *turnStation, bool *hasFly, bool *hasTurn)
+{
+    *flyEnergy = *turnStation = 0;
+    *hasFly = *hasTurn = false;
+    if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "r") )
+    {
+        std::string line;
+        f->ReadLine(&line);
+        while ( f->ReadLine(&line) )
+        {
+            int v = 0;
+            if ( sscanf(line.c_str(), " fly_energy = %d", &v) == 1 )
+            {
+                *flyEnergy = std::max(0, v);
+                *hasFly = true;
+            }
+            else if ( sscanf(line.c_str(), " turn_station = %d", &v) == 1 )
+            {
+                *turnStation = v ? 1 : 0;
+                *hasTurn = true;
+            }
+        }
+        delete f;
+    }
+}
+
+bool UserData::CoopTurnStation()
+{
+    static int on = -1;
+    if ( on < 0 )
+    {
+        int fe, ts;
+        bool hf, ht;
+        CoopStationExtras(&fe, &ts, &hf, &ht);
+        on = ts;
+        if ( on )
+            ypa_log_out("COOP: turn_station = 1 (coop_station.txt): left/right turn the Host Station\n");
+    }
+    return on == 1;
+}
+
 void UserData::CoopFlyFileEnsure()
 {
     std::string first = "0", line;
+    int fe, ts;
+    bool hf, ht;
+    CoopStationExtras(&fe, &ts, &hf, &ht);
     if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "r") )
     {
-        bool has = false;
         if ( f->ReadLine(&line) && !line.empty() )
             first = line[0] == '1' ? "1" : "0";
-        while ( f->ReadLine(&line) )
-            if ( line.find("fly_energy") != std::string::npos )
-                has = true;
         delete f;
-        if ( has )
+        if ( hf && ht )
             return;
     }
+    // the lines that are missing are added (as 0) so that they can be found and edited
     if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "w") )
     {
-        f->printf("%s\nfly_energy = 0\n", first.c_str());
+        f->printf("%s\nfly_energy = %d\nturn_station = %d\n", first.c_str(), fe, ts);
         delete f;
     }
 }
 
 void UserData::CoopFlySave()
 {
+    int fe, ts;
+    bool hf, ht;
+    CoopStationExtras(&fe, &ts, &hf, &ht);
     if ( FSMgr::FileHandle *f = uaOpenMachineFile(COOPFLY_FILE, "w") )
     {
         f->printf("%d\n", coopFly ? 1 : 0);
         // kept as it was (only edited by hand): reserve energy per sector the station spends flying, 0 = free
         f->printf("fly_energy = %d\n", coopFlyEnergy);
+        f->printf("turn_station = %d\n", ts); // kept as it is in the file (hand-edited)
         delete f;
     }
 }
@@ -3999,8 +4045,8 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_QUIT_UP )
         {
-            titel_button->HideScreen();
-
+            // COOP (09-12): the menu is not hidden first: in Remastered the buttons' HD frames stayed on screen
+            // without their texts until the window closed (~0.8 s); the game quits on the next frame anyway
             envAction.action = EnvAction::ACTION_QUIT;
             SFXEngine::SFXe.startSound(&samples1_info, 4);
         }

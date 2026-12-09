@@ -1015,13 +1015,15 @@ bool FileHandle::ReadLine(std::string *out)
 			_memEof = true;
 			return false;
 		}
-		while (_memPos < _mem->size())
-		{
-			char ch = (char)(*_mem)[_memPos++];
-			(*out) += ch;
-			if (ch == '\n' || ch == '\r')
-				break;
-		}
+		// the line and its end character ('\n' or '\r'), in one copy
+		const uint8_t *b = _mem->data() + _memPos;
+		const size_t left = _mem->size() - _memPos;
+		size_t i = 0;
+		while (i < left && b[i] != '\n' && b[i] != '\r')
+			i++;
+		const size_t take = i < left ? i + 1 : i;
+		out->assign((const char *)b, take);
+		_memPos += take;
 		return true;
 	}
 	if (!hndl)

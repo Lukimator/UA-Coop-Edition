@@ -367,6 +367,10 @@ void sub_445230(NC_STACK_ypaworld *yw)
     {
         vec3d sum(0.0, 0.0, 0.0);
         int n = 0;
+        // (09-12) the nearest one in a unit (not the station) if there is any: the average of all of them, with the
+        // station far behind, looked at nothing in a battle
+        NC_STACK_ypabact *nearest = NULL;
+        double nearD = 1e30;
         auto check = [&](NC_STACK_ypabact *b)
         {
             if ( (b->_status_flg & BACT_STFLAG_ISVIEW) && b != yw->_userUnit && b->_status != BACT_STATUS_DEAD
@@ -374,6 +378,12 @@ void sub_445230(NC_STACK_ypaworld *yw)
             {
                 sum += b->_position;
                 n++;
+                const double d = (b->_position - yw->_viewerPosition).length();
+                if ( b->_bact_type != BACT_TYPES_ROBO && d < nearD )
+                {
+                    nearD = d;
+                    nearest = b;
+                }
             }
         };
         for ( NC_STACK_ypabact *station : yw->_unitsList )
@@ -385,6 +395,11 @@ void sub_445230(NC_STACK_ypaworld *yw)
                 for ( NC_STACK_ypabact *unit : comm->_kidList )
                     check(unit);
             }
+        }
+        if ( nearest )
+        {
+            sum = nearest->_position;
+            n = 1;
         }
         if ( n )
         {

@@ -28,7 +28,9 @@ namespace HdTrails
 namespace
 {
 
-enum Style { ST_NONE = 0, ST_MISSILE, ST_MISSILE_LITE, ST_SHELL, ST_ENERGY };
+enum Style { ST_NONE = 0, ST_MISSILE, ST_MISSILE_LITE, ST_SHELL, ST_ENERGY,
+             ST_MISSILE_SMALL, ST_MISSILE_TINY }; // COOP (09-12): the small rockets (Firefly; Weasel, even less):
+                                                  // the full smoke did not fit them
 const int kFade = 4;
 const int kSmokeFrames = 16;
 
@@ -52,13 +54,15 @@ const Tune kTune[4] = {
 };
 
 // Reforged pack trails.txt: weapon id (DATA/SCRIPTS) -> style. -1 = by missile type
+// COOP (09-12): 33 (Hetzel) and 34 (Bronsteijn) without effects: their shot is drawn as beams at its sides and the
+// energy wake (and launch flash) at the projectile itself, in the middle, read as a tracer between them
 struct WStyle { int id; int st; };
 const WStyle kWeapons[] = {
-    {1, ST_MISSILE}, {2, ST_SHELL}, {3, ST_SHELL}, {4, ST_MISSILE_LITE}, {5, ST_NONE}, {6, ST_MISSILE},
-    {7, ST_MISSILE}, {8, ST_MISSILE}, {10, ST_MISSILE}, {12, ST_MISSILE_LITE}, {13, ST_SHELL}, {14, ST_MISSILE},
+    {1, ST_MISSILE_TINY}, {2, ST_SHELL}, {3, ST_SHELL}, {4, ST_MISSILE_LITE}, {5, ST_NONE}, {6, ST_MISSILE},
+    {7, ST_MISSILE}, {8, ST_MISSILE}, {10, ST_MISSILE_SMALL}, {12, ST_MISSILE_LITE}, {13, ST_SHELL}, {14, ST_MISSILE},
     {15, ST_MISSILE_LITE}, {16, ST_MISSILE_LITE}, {17, ST_NONE}, {18, ST_NONE}, {19, ST_MISSILE}, {20, ST_ENERGY},
     {22, ST_ENERGY}, {23, ST_ENERGY}, {24, ST_MISSILE_LITE}, {25, ST_NONE}, {26, ST_SHELL}, {27, ST_ENERGY},
-    {28, ST_MISSILE_LITE}, {31, ST_MISSILE}, {32, ST_SHELL}, {33, ST_ENERGY}, {34, ST_ENERGY}, {36, ST_MISSILE_LITE},
+    {28, ST_MISSILE_LITE}, {31, ST_MISSILE}, {32, ST_SHELL}, {33, ST_NONE}, {34, ST_NONE}, /* COOP (09-12): Hetzel, Bronsteijn */ {36, ST_MISSILE_LITE},
     {37, ST_SHELL}, {38, ST_NONE}, {49, ST_NONE}, {63, ST_ENERGY}, {64, ST_ENERGY}, {65, ST_ENERGY}, {66, ST_ENERGY},
     {68, ST_ENERGY}, {69, ST_ENERGY}, {70, ST_NONE}, {71, ST_ENERGY}, {72, ST_ENERGY}, {73, ST_NONE}, {80, ST_ENERGY},
     {81, ST_SHELL}, {82, ST_ENERGY}, {83, ST_ENERGY}, {84, ST_MISSILE}, {90, ST_MISSILE}, {91, ST_MISSILE},
@@ -342,6 +346,12 @@ void Launch(NC_STACK_ypamissile *m, NC_STACK_ypabact *launcher, const vec3d &pos
     case ST_ENERGY:
         AddFlash(pos, dir, 50.0, 70.0, pal);
         break;
+    case ST_MISSILE_SMALL:
+    case ST_MISSILE_TINY:
+        AddFlash(pos, dir, 40.0, 60.0, pal);
+        if ( gLevel >= 2 )
+            AddPuff(pos - dir * 6.0, dir * -30.0, tu.puffLife * 0.5f, 12.0, tu.puffS1 * 0.4f, 1.0, h->tint);
+        break;
     default:
         AddFlash(pos, dir, 60.0, 80.0, pal);
         if ( gLevel >= 2 )
@@ -379,10 +389,10 @@ void MissileMoved(NC_STACK_ypamissile *m)
         h->dir = seg / sl;
     h->seen = gFrame;
     const Tune &tu = kTune[gLevel];
-    if ( gLevel >= 2 && (h->style == ST_MISSILE || h->style == ST_MISSILE_LITE) && sl > 1e-3 )
+    if ( gLevel >= 2 && (h->style == ST_MISSILE || h->style == ST_MISSILE_LITE || h->style == ST_MISSILE_SMALL || h->style == ST_MISSILE_TINY) && sl > 1e-3 )
     {
-        const float sp = tu.puffSpacing * (h->style == ST_MISSILE_LITE ? 2.0f : 1.0f);
-        const float sc = h->style == ST_MISSILE_LITE ? 0.8f : 1.0f;
+        const float sp = tu.puffSpacing * (h->style == ST_MISSILE_LITE ? 2.0f : h->style == ST_MISSILE_SMALL ? 3.0f : h->style == ST_MISSILE_TINY ? 5.0f : 1.0f);
+        const float sc = h->style == ST_MISSILE_LITE ? 0.8f : h->style == ST_MISSILE_SMALL ? 0.5f : h->style == ST_MISSILE_TINY ? 0.35f : 1.0f;
         float at = sp - h->carry;
         while ( at <= sl )
         {
@@ -397,24 +407,53 @@ void MissileMoved(NC_STACK_ypamissile *m)
     h->pos = cur;
 }
 
-void MgunShot(NC_STACK_ypabact *s, const vec3d &to)
+// the tracers of the unit I see from are thinner: their near end, just ahead of the camera, was a soft blot
+// (UA_MGOWNWIDTH=<width> to try others; the others' are 6.5)
+float OwnWidth()
+{
+    static float w = -1.0f;
+    if ( w < 0.0f )
+        w = SDL_getenv("UA_MGOWNWIDTH") ? (float)atof(SDL_getenv("UA_MGOWNWIDTH")) : 2.5f;
+    return w;
+}
+
+void MgunShot(NC_STACK_ypabact *s, const vec3d &to, bool own)
 {
     if ( !Level() || !s )
         return;
-    const vec3d muz = s->_position + s->_rotation.Transpose().Transform(s->_fire_pos);
+    vec3d muz = s->_position + s->_rotation.Transpose().Transform(s->_fire_pos);
     vec3d d = to - muz;
-    const float dl = d.length();
+    float dl = d.length();
     if ( dl < 1.0 )
         return;
     d /= dl;
     const Tune &tu = kTune[gLevel];
     const int pal = PalForOwner(s->_owner);
-    AddFlash(muz, d, 40.0, 60.0, pal);
+    // COOP (09-12): the unit I see from: the muzzle is at the camera and its flash flashed the screen (Jaguar,
+    // Tiger, Weasel...): no flash; the tracers start a little ahead (UA_MGOWNSTART=<distance> to try others)
+    if ( own )
+    {
+        static float start = -1.0f;
+        if ( start < 0.0f )
+            start = SDL_getenv("UA_MGOWNSTART") ? (float)atof(SDL_getenv("UA_MGOWNSTART")) : 0.0f;
+        if ( dl < start + 40.0f )
+            return;
+        muz += d * start;
+        dl -= start;
+        // UA_MGOWNFLASH=1 brings back the muzzle flash of my own unit, to compare
+        static int flash = -1;
+        if ( flash < 0 )
+            flash = (SDL_getenv("UA_MGOWNFLASH") && atoi(SDL_getenv("UA_MGOWNFLASH"))) ? 1 : 0;
+        if ( flash )
+            AddFlash(muz - d * start, d, 40.0, 60.0, pal);
+    }
+    else
+        AddFlash(muz, d, 40.0, 60.0, pal);
     const int n = (int)tu.mgBurst;
     for (int i = 0; i < n; ++i)
     {
         vec3d j(Rnd() - 0.5, Rnd() - 0.5, Rnd() - 0.5);
-        AddTracer(muz, to + j * (dl * 0.025), tu.mgLen, 6.5, 2600.0, i * 75.0, pal);
+        AddTracer(muz, to + j * (dl * 0.025), tu.mgLen, own ? OwnWidth() : 6.5f, 2600.0, i * 75.0, pal);
     }
 }
 
@@ -506,6 +545,14 @@ void Collect(int now, TF::TForm3D *view)
         case ST_ENERGY:
             HotClr(clr, kFade - 1);
             Ribbon(StreakR(h.pal), clr, h.pos - h.dir * tu.wakeLen, h.pos, 7.0);
+            break;
+        case ST_MISSILE_SMALL:
+        case ST_MISSILE_TINY:
+            HotClr(clr, kFade - 1 - (int)(fl & 1));
+            Billboard(GlowR(h.pal), 0, clr, h.pos - h.dir * 4.0, 26.0f + 8.0f * ((fl >> 8 & 255) / 255.0f),
+                      (fl >> 16 & 1023) / 1023.0f * 6.283f);
+            HotClr(clr, kFade - 2);
+            Ribbon(ConeR(h.pal, fl >> 3 & 1), clr, h.pos - h.dir * 3.0, h.pos - h.dir * 35.0, 10.0);
             break;
         default:
             HotClr(clr, kFade - 1 - (int)(fl & 1));

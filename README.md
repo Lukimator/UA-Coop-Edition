@@ -6,6 +6,20 @@ Metropolis Dawn unreleased maps (Ghorkov and Taerkasten).
 
 It installs as a mod on top of the **OpenUA Standalone Package** and does not change any of the package's files.
 
+![Three players in a battle, a copilot's tank with its name](https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/01_battle_copilots.jpg)
+
+<img src="https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/02_main_menu.jpg" width="49%"> <img src="https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/03_lobby_4_players.jpg" width="49%">
+
+<img src="https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/04_map_4_players_ping.jpg" width="49%"> <img src="https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/06_reforged_night_city.jpg" width="49%">
+
+Classic, Remastered and Reforged (Options → Style), the same view:
+
+![Classic, Remastered and Reforged by day](https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/05_styles_day.jpg)
+
+HD unit models of the Reforged style (from UA Reforged by Amelia Aura), next to the 1998 ones:
+
+![Ghargoil: 1998 and HD](https://github.com/Lukimator/UA-Coop-Edition/releases/download/screenshots/07_hd_model_ghargoil.jpg)
+
 ---
 
 ## Installation
@@ -70,6 +84,10 @@ and display libraries are used. Linux and Windows players can play together.
   it flies. If the reserve runs out it keeps going at half speed until it arrives, and a new flight only
   starts at full speed when the reserve can pay for one sector. A one-sector teleport costs about 6250, so
   1000 or 2000 is a small toll and 6000 makes flying cost about the same as teleporting.
+- **Turning the station with the arrows.** In the same file, the third line `turn_station = 0` changed to
+  `turn_station = 1` makes left/right inside your Host Station turn the station itself instead of only the view,
+  also while it flies with *Flies* (it keeps flying to where you sent it, facing where you turned it). Only the host turns it, or you when playing alone: a copilot inside the station keeps
+  turning just their own view, so two players never fight over it. It is read when the game starts.
 - **Friendly fire: Off / On.** With *On*, shots from one player damage the units the other players drive.
   The rest of your units never hurt each other, as in the original game.
 - Enemy forces scale with the number of players.
@@ -116,7 +134,8 @@ The style is only visual. It doesn't affect the network, and each player can pic
 
 From version 460 on, the game looks for a new version on the GitHub Releases when it starts and offers it on
 the main menu. It downloads and installs it by itself (your profiles and settings are kept). Without internet
-nothing happens.
+nothing happens. On Linux this works from version 1.0 on. Older Linux versions need the new package
+downloaded once by hand.
 
 ## New options
 

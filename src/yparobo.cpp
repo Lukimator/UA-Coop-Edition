@@ -1159,7 +1159,9 @@ void NC_STACK_yparobo::CoopFlyUpdate(update_msg *arg)
                 _coopFlyEnergyAcc += (_position.XZ() - _old_pos.XZ()).length() * cost / 1200.0f;
         }
 
-        if ( _coopFlying && dist >= 100.0 )
+        // (turn_station = 1: the player turns it, also in flight (09-12, Ivan: it did not turn while going
+        // somewhere); it flies on the way it is facing, as the turrets keep shooting where they look)
+        if ( _coopFlying && dist >= 100.0 && !UserData::CoopTurnStation() )
             CoopFlyTurn(dir, dt);
 
         _coopFlyVel = vec3d(v.x, 0.0, v.y);
@@ -5223,7 +5225,27 @@ void NC_STACK_yparobo::yparobo_func71__sub0(update_msg *arg)
             _viewer_vert_angle = -_viewer_max_down;
     }
 
-    if ( inpt->Sliders[0] < -0.001 )
+    // COOP 09-12 (issue #4): turn_station = 1 (coop_station.txt): left/right turn the station itself (as the enemy
+    // ones turn by themselves: sub_4A1014 turns its guns too and the collisions undo it), at the speed the view
+    // turned. Only whoever runs the station (host or alone; a copilot inside keeps the view only) and not in flight
+    const bool turnBody = fabs(inpt->Sliders[0]) > 0.001 && UserData::CoopTurnStation() && _world
+                          && !_world->_coopCopilot && IsPlayerRobo();
+    if ( turnBody )
+    {
+        sub_4A1014(-inpt->Sliders[0] * _maxrot * v18 * 2.0);
+        _coopTurning = true;
+    }
+    else if ( _coopTurning )
+    {
+        _coopTurning = false;
+        const vec3d z = _rotation.AxisZ();
+        ypa_log_out("COOP TURN: station turned, heading %.0f deg (view %.0f deg)\n", atan2(z.x, z.z) * 57.29578,
+                    _viewer_horiz_angle * 57.29578);
+    }
+
+    if ( turnBody )
+        ; // the view stays where it is on the station
+    else if ( inpt->Sliders[0] < -0.001 )
     {
         _viewer_horiz_angle -= inpt->Sliders[0] * _maxrot * v18 * 2.0;
 

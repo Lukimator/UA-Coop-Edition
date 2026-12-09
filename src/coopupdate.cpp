@@ -1,12 +1,26 @@
 #include "coopupdate.h"
 
-#ifdef _WIN32
+// 09-12: Windows and Linux. Paths are kept with '\' (as in removed_files.txt and Keep()); on Linux every file
+// call goes through Disk(), which turns them into '/'
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <limits.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define _stricmp strcasecmp
+#define _strnicmp strncasecmp
+extern char **environ;
+#endif
 #include <curl/curl.h>
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -27,9 +41,22 @@ namespace
     const char *URL_FILE  = "update_url.txt";
     const char *URL_FILE_OLD = "actualizar_url.txt"; // before 27-11: renamed on start (Init)
     const char *OLD_LIST  = "update_old.txt";
-    const char *ZIP_FILE  = "update.zip";
     const char *TMP_DIR   = "update_tmp";
+#ifdef _WIN32
+    const char *ZIP_FILE  = "update.zip";
     const char *ZIP_NAME  = "UA_coop_update.zip";
+    const char *VER_NAME  = "version.txt";
+#else
+    // Linux: its own files in the Release (a .tar.gz, unpacked with the system's tar; the Linux build can come
+    // later than Windows': a Release without them offers nothing)
+    const char *ZIP_FILE  = "update.tar.gz";
+    const char *ZIP_NAME  = "UA_coop_update-linux.tar.gz";
+    const char *VER_NAME  = "version-linux.txt";
+#endif
+    // 09-12: written before an install replaces any file and deleted once it is done or undone: still there at
+    // the next start = the install was cut off (power, killed): the update is offered again even if the exe is
+    // already the new one
+    const char *INSTALL_MARK = "update_installing.txt";
     // 08-12: updates come from the GitHub Releases (the public zip carries update_url.txt with this address;
     // Ivan's own server is only for test channels now)
     const char *GITHUB_URL = "https://github.com/Lukimator/UA-Coop-Edition/releases/latest/download/";
@@ -44,6 +71,74 @@ namespace
     // Standalone Package's and is never touched); "" = the classic layout, everything in the game folder
     std::string base;
     std::string At(const std::string &rel) { return base + rel; }
+
+    // ---- files, the same on both systems ----
+#ifdef _WIN32
+    const std::string &Disk(const std::string &p) { return p; }
+    bool Exists(const std::string &p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+    bool Remove(const std::string &p) { return DeleteFileA(p.c_str()) != 0; }
+    bool MoveOver(const std::string &a, const std::string &b)
+    {
+        return MoveFileExA(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+    }
+    void MkDir(const std::string &p) { CreateDirectoryA(p.c_str(), NULL); }
+    void RmDir(const std::string &p) { RemoveDirectoryA(p.c_str()); }
+    long long Size(const std::string &p)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if ( !GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &fa) )
+            return -1;
+        return ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    }
+    // fn(name, is a folder) for what is in dir
+    template <class F> void ForEach(const std::string &dir, F fn)
+    {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+        if ( h == INVALID_HANDLE_VALUE )
+            return;
+        do
+        {
+            std::string n = fd.cFileName;
+            if ( n != "." && n != ".." )
+                fn(n, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        } while ( FindNextFileA(h, &fd) );
+        FindClose(h);
+    }
+#else
+    std::string Disk(const std::string &p)
+    {
+        std::string d = p;
+        for ( char &c : d )
+            if ( c == '\\' )
+                c = '/';
+        return d;
+    }
+    bool Exists(const std::string &p) { struct stat st; return stat(Disk(p).c_str(), &st) == 0; }
+    bool Remove(const std::string &p) { return unlink(Disk(p).c_str()) == 0; }
+    // rename() replaces the target, also a running program or library (it keeps the old file until it ends)
+    bool MoveOver(const std::string &a, const std::string &b) { return rename(Disk(a).c_str(), Disk(b).c_str()) == 0; }
+    void MkDir(const std::string &p) { mkdir(Disk(p).c_str(), 0755); }
+    void RmDir(const std::string &p) { rmdir(Disk(p).c_str()); }
+    long long Size(const std::string &p) { struct stat st; return stat(Disk(p).c_str(), &st) == 0 ? (long long)st.st_size : -1; }
+    template <class F> void ForEach(const std::string &dir, F fn)
+    {
+        const std::string d = Disk(dir);
+        DIR *h = opendir(d.c_str());
+        if ( !h )
+            return;
+        while ( struct dirent *e = readdir(h) )
+        {
+            std::string n = e->d_name;
+            if ( n == "." || n == ".." )
+                continue;
+            struct stat st;
+            fn(n, stat((d + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        closedir(h);
+    }
+#endif
+    FILE *Open(const std::string &p, const char *mode) { return fopen(Disk(p).c_str(), mode); }
 
     enum State { ST_OFF, ST_CHECKING, ST_IDLE, ST_ASK, ST_DOWNLOAD, ST_INSTALL, ST_DONE };
 
@@ -62,6 +157,7 @@ namespace
     int               job = 0;         // what ST_ASK / ST_DOWNLOAD are about: 0 the game, 1 the Reforged pack
     std::string       packServer;      // REFORGED.txt on the server ("" = none / not reached)
     int               musicClosed = 0; // menu track closed for the install (put back if it fails)
+    bool              interrupted = false; // INSTALL_MARK found on start
 
     std::string Trim(const std::string &s)
     {
@@ -112,7 +208,22 @@ namespace
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);   // stalled for 30 s -> give up
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+#ifdef _WIN32
         curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA); // Windows certificates
+#else
+        // the bundled libcurl (Ubuntu 22.04) looks for /etc/ssl/certs/ca-certificates.crt: other distributions
+        // keep the certificates elsewhere
+        for ( const char *ca : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                                "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"} )
+        {
+            struct stat st;
+            if ( stat(ca, &st) == 0 )
+            {
+                curl_easy_setopt(c, CURLOPT_CAINFO, ca);
+                break;
+            }
+        }
+#endif
         curl_easy_setopt(c, CURLOPT_USERAGENT, "UA_source coop updater");
         return c;
     }
@@ -135,7 +246,7 @@ namespace
     void CheckWork()
     {
         std::string body, pack;
-        CURLcode r = GetSmall("version.txt", &body);
+        CURLcode r = GetSmall(VER_NAME, &body);
         CURLcode rp = (r == CURLE_OK) ? GetSmall(PACK_TXT, &pack) : r;
 
         std::lock_guard<std::mutex> g(lock);
@@ -150,7 +261,7 @@ namespace
 
     std::string ReadLine(const std::string &path)
     {
-        FILE *f = fopen(path.c_str(), "r");
+        FILE *f = Open(path, "r");
         char line[1024] = "";
         if ( f )
         {
@@ -171,10 +282,78 @@ namespace
     // the game's zip, or the Reforged pack (to DATA\REFORGED.pak.tmp: put in place by the main thread)
     std::string DownloadTarget() { return job == 1 ? At(PACK_DISK) + ".tmp" : At(ZIP_FILE); }
 
+    // 09-12: md5 of a file in lower-case hex ("" if it can't be read), with the Windows crypto API / md5sum
+#ifndef _WIN32
+    std::string FileMd5(const std::string &path)
+    {
+        std::string out;
+        // relative path made by us (no quotes in it)
+        FILE *p = popen(("md5sum '" + Disk(path) + "' 2>/dev/null").c_str(), "r");
+        if ( !p )
+            return out;
+        char buf[64] = "";
+        if ( fgets(buf, sizeof(buf), p) )
+            out.assign(buf, strnlen(buf, 32));
+        if ( pclose(p) != 0 || out.size() != 32 )
+            out.clear();
+        return out;
+    }
+#else
+    std::string FileMd5(const std::string &path)
+    {
+        std::string out;
+        HCRYPTPROV prov = 0;
+        HCRYPTHASH hash = 0;
+        FILE *f = fopen(path.c_str(), "rb");
+        if ( f && CryptAcquireContextA(&prov, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)
+             && CryptCreateHash(prov, CALG_MD5, 0, 0, &hash) )
+        {
+            std::vector<BYTE> buf(1 << 20);
+            size_t n;
+            bool ok = true;
+            while ( ok && (n = fread(buf.data(), 1, buf.size(), f)) > 0 )
+                ok = CryptHashData(hash, buf.data(), (DWORD)n, 0);
+            BYTE md[16];
+            DWORD len = sizeof(md);
+            if ( ok && !ferror(f) && CryptGetHashParam(hash, HP_HASHVAL, md, &len, 0) && len == 16 )
+                for ( BYTE b : md )
+                    out += fmt::sprintf("%02x", b);
+        }
+        if ( hash )
+            CryptDestroyHash(hash);
+        if ( prov )
+            CryptReleaseContext(prov, 0);
+        if ( f )
+            fclose(f);
+        return out;
+    }
+#endif
+
+    // 09-12: the downloaded pack is the one REFORGED.txt describes ("<md5> <bytes>"); "" = yes
+    std::string PackCheck(const std::string &path, const std::string &desc)
+    {
+        const size_t sp = desc.find(' ');
+        if ( sp == std::string::npos )
+            return std::string(); // nothing to check against
+        const std::string md5 = Trim(desc.substr(0, sp));
+        const long long bytes = atoll(desc.substr(sp + 1).c_str());
+        const long long have = Size(path);
+        if ( have < 0 )
+            return "the download is missing";
+        if ( bytes > 0 && have != bytes )
+            return fmt::sprintf("the download is incomplete (%lld of %lld bytes)", have, bytes);
+        const std::string got = FileMd5(path);
+        if ( got.empty() )
+            return "can't read the download";
+        if ( _stricmp(got.c_str(), md5.c_str()) != 0 )
+            return "the download is damaged (md5 " + got + ")";
+        return std::string();
+    }
+
     void DownloadWork()
     {
         const std::string target = DownloadTarget();
-        FILE *f = fopen(target.c_str(), "wb");
+        FILE *f = Open(target, "wb");
         CURLcode r = CURLE_FAILED_INIT;
         if ( f )
         {
@@ -191,61 +370,66 @@ namespace
             fclose(f);
         }
 
+        // the pack: exactly the one REFORGED.txt describes (size and md5; ~2 s for 700 MB), else it is not used
+        std::string bad;
+        if ( r == CURLE_OK && job == 1 )
+            bad = PackCheck(target, packServer);
+
         std::lock_guard<std::mutex> g(lock);
-        workOk = (r == CURLE_OK);
+        workOk = (r == CURLE_OK && bad.empty());
         if ( !workOk )
         {
-            workError = f ? curl_easy_strerror(r) : "can't write " + target;
-            DeleteFileA(target.c_str());
+            // the detail goes to the log; the box gets a few words (09-12: the long text went out of it)
+            const std::string detail = !bad.empty() ? bad : f ? std::string(curl_easy_strerror(r)) : "can't write " + target;
+            log_netlog("UPDATE: download of %s failed: %s\n", job == 1 ? PACK_NAME : ZIP_NAME, detail.c_str());
+            if ( !bad.empty() )
+                workError = bad.compare(0, 26, "the download is incomplete") == 0 ? "incomplete file" : "damaged file";
+            else if ( !f )
+                workError = "can't write the file";
+            else if ( r == CURLE_OPERATION_TIMEDOUT || r == CURLE_PARTIAL_FILE || r == CURLE_RECV_ERROR )
+                workError = "connection lost";
+            else if ( r == CURLE_COULDNT_RESOLVE_HOST || r == CURLE_COULDNT_CONNECT )
+                workError = "no connection";
+            else if ( r == CURLE_HTTP_RETURNED_ERROR )
+                workError = "not on the server";
+            else
+                workError = "network error";
+            Remove(target);
         }
-        log_netlog("UPDATE: download of %s %s\n", job == 1 ? PACK_NAME : ZIP_NAME, workOk ? "ok" : workError.c_str());
+        else
+            log_netlog("UPDATE: download of %s ok\n", job == 1 ? PACK_NAME : ZIP_NAME);
         workDone = true;
     }
 
     void RemoveTree(const std::string &dir)
     {
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
-        if ( h != INVALID_HANDLE_VALUE )
+        ForEach(dir, [&](const std::string &n, bool isDir)
         {
-            do
+            const std::string p = dir + "\\" + n;
+            if ( isDir )
+                RemoveTree(p);
+            else
             {
-                std::string n = fd.cFileName;
-                if ( n == "." || n == ".." )
-                    continue;
-                std::string p = dir + "\\" + n;
-                if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
-                    RemoveTree(p);
-                else
-                {
-                    SetFileAttributesA(p.c_str(), FILE_ATTRIBUTE_NORMAL);
-                    DeleteFileA(p.c_str());
-                }
-            } while ( FindNextFileA(h, &fd) );
-            FindClose(h);
-        }
-        RemoveDirectoryA(dir.c_str());
+#ifdef _WIN32
+                SetFileAttributesA(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+#endif
+                Remove(p);
+            }
+        });
+        RmDir(dir);
     }
 
     void ListFiles(const std::string &root, const std::string &rel, std::vector<std::string> *out)
     {
-        WIN32_FIND_DATAA fd;
         std::string dir = rel.empty() ? root : root + "\\" + rel;
-        HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
-        if ( h == INVALID_HANDLE_VALUE )
-            return;
-        do
+        ForEach(dir, [&](const std::string &n, bool isDir)
         {
-            std::string n = fd.cFileName;
-            if ( n == "." || n == ".." )
-                continue;
             std::string r = rel.empty() ? n : rel + "\\" + n;
-            if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+            if ( isDir )
                 ListFiles(root, r, out);
             else
                 out->push_back(r);
-        } while ( FindNextFileA(h, &fd) );
-        FindClose(h);
+        });
     }
 
     // Never touched by an update: the player's settings, profiles and logs
@@ -266,9 +450,9 @@ namespace
     // protects; a file in use is renamed to .old and goes with the others on the next start.
     void RemoveDropped()
     {
-        FILE *f = fopen(At("removed_files.txt").c_str(), "r");
+        FILE *f = Open(At("removed_files.txt"), "r");
         if ( !f )
-            f = fopen(At("borrar.txt").c_str(), "r");
+            f = Open(At("borrar.txt"), "r");
         if ( !f )
             return;
         char line[1024];
@@ -288,14 +472,14 @@ namespace
             for ( size_t sl = rel.find_last_of('\\'); sl != std::string::npos && sl > 0; sl = rel.find_last_of('\\', sl - 1) )
                 dirs.push_back(rel.substr(0, sl));
             const std::string disk = At(rel);
-            if ( GetFileAttributesA(disk.c_str()) == INVALID_FILE_ATTRIBUTES )
+            if ( !Exists(disk) )
                 continue;
-            if ( DeleteFileA(disk.c_str()) )
+            if ( Remove(disk) )
                 removed++;
-            else if ( MoveFileExA(disk.c_str(), (disk + ".old").c_str(), MOVEFILE_REPLACE_EXISTING) )
+            else if ( MoveOver(disk, disk + ".old") )
             {
                 if ( !old )
-                    old = fopen(At(OLD_LIST).c_str(), "a");
+                    old = Open(At(OLD_LIST), "a");
                 if ( old )
                     fprintf(old, "%s.old\n", disk.c_str());
             }
@@ -308,16 +492,17 @@ namespace
         dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
         std::stable_sort(dirs.begin(), dirs.end(), [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
         for ( const std::string &d : dirs )
-            RemoveDirectoryA(At(d).c_str());
+            RmDir(At(d));
         log_netlog("UPDATE: %d files no longer used removed\n", removed);
     }
 
     void MakeParents(const std::string &rel)
     {
         for ( size_t i = rel.find('\\'); i != std::string::npos; i = rel.find('\\', i + 1) )
-            CreateDirectoryA(rel.substr(0, i).c_str(), NULL);
+            MkDir(rel.substr(0, i));
     }
 
+#ifdef _WIN32
     bool Untar(std::string *err)
     {
         char sysDir[MAX_PATH];
@@ -348,6 +533,25 @@ namespace
         }
         return true;
     }
+#else
+    // the system's tar, in update_tmp (relative paths of ours: no quotes in them)
+    bool Untar(std::string *err)
+    {
+        const std::string cmd = "cd '" + Disk(At(TMP_DIR)) + "' && tar -xzf '../" + ZIP_FILE + "' 2>/dev/null";
+        const int r = system(cmd.c_str());
+        if ( r == -1 )
+        {
+            *err = "can't run tar";
+            return false;
+        }
+        if ( !WIFEXITED(r) || WEXITSTATUS(r) != 0 )
+        {
+            *err = "can't unpack the update";
+            return false;
+        }
+        return true;
+    }
+#endif
 
     void InstallWork()
     {
@@ -355,12 +559,24 @@ namespace
         bool ok = false;
 
         RemoveTree(At(TMP_DIR));
-        CreateDirectoryA(At(TMP_DIR).c_str(), NULL);
+        MkDir(At(TMP_DIR));
 
         if ( Untar(&err) )
         {
             std::vector<std::string> files;
             ListFiles(At(TMP_DIR), "", &files);
+            // 09-12: the exes and VERSION.txt last: if the install is cut off, the exe left is most likely still
+            // the old one, which offers the update again (INSTALL_MARK covers the rest)
+            std::stable_partition(files.begin(), files.end(), [](const std::string &r)
+            {
+                const bool exe = (r.size() > 4 && _stricmp(r.c_str() + r.size() - 4, ".exe") == 0) || r == "UA_coop"; // Linux
+                return !exe && _stricmp(r.c_str(), "VERSION.txt") != 0;
+            });
+            if ( FILE *m = Open(At(INSTALL_MARK), "w") )
+            {
+                fprintf(m, "%s\n", serverVer.c_str());
+                fclose(m);
+            }
 
             // In use files (the running exe, its DLLs) can't be overwritten but can be
             // renamed: the old one goes to .old and is deleted on the next start.
@@ -379,11 +595,11 @@ namespace
                 std::string old;
                 MakeParents(dst);
 
-                if ( GetFileAttributesA(dst.c_str()) != INVALID_FILE_ATTRIBUTES )
+                if ( Exists(dst) )
                 {
                     old = dst + ".old";
-                    DeleteFileA(old.c_str());
-                    if ( !MoveFileExA(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) )
+                    Remove(old);
+                    if ( !MoveOver(dst, old) )
                     {
                         err = "can't replace " + rel;
                         ok = false;
@@ -391,10 +607,10 @@ namespace
                     }
                 }
 
-                if ( !MoveFileExA(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) )
+                if ( !MoveOver(src, dst) )
                 {
                     if ( !old.empty() )
-                        MoveFileExA(old.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+                        MoveOver(old, dst);
                     err = "can't write " + rel;
                     ok = false;
                     break;
@@ -407,14 +623,14 @@ namespace
                 // Put back what was already replaced: the game stays as it was
                 for ( auto it = done.rbegin(); it != done.rend(); ++it )
                 {
-                    DeleteFileA(it->first.c_str());
+                    Remove(it->first);
                     if ( !it->second.empty() )
-                        MoveFileExA(it->second.c_str(), it->first.c_str(), MOVEFILE_REPLACE_EXISTING);
+                        MoveOver(it->second, it->first);
                 }
             }
             else
             {
-                FILE *f = fopen(At(OLD_LIST).c_str(), "a");
+                FILE *f = Open(At(OLD_LIST), "a");
                 if ( f )
                 {
                     for ( auto &d : done )
@@ -424,11 +640,13 @@ namespace
                 }
                 RemoveDropped();
             }
+            // done or undone: the game is in one piece again
+            Remove(At(INSTALL_MARK));
             log_netlog("UPDATE: install %s (%d files)\n", ok ? "ok" : err.c_str(), (int)done.size());
         }
 
         RemoveTree(At(TMP_DIR));
-        DeleteFileA(At(ZIP_FILE).c_str());
+        Remove(At(ZIP_FILE));
 
         std::lock_guard<std::mutex> g(lock);
         workOk = ok;
@@ -470,7 +688,7 @@ namespace
     // a pack downloaded by the game whose REFORGED.txt differs from the server's
     bool PackOutdated()
     {
-        if ( packServer.empty() || GetFileAttributesA(At(PACK_DISK).c_str()) == INVALID_FILE_ATTRIBUTES )
+        if ( packServer.empty() || !Exists(At(PACK_DISK)) )
             return false;
         std::string mine = ReadLine(At(PACK_DISK_TXT));
         return !mine.empty() && mine != packServer; // no REFORGED.txt: put there by hand or by deploy.sh
@@ -480,14 +698,14 @@ namespace
     bool PackInstall(std::string *err)
     {
         const std::string dst = At(PACK_DISK);
-        CreateDirectoryA(At("DATA").c_str(), NULL);
-        if ( !MoveFileExA((dst + ".tmp").c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) )
+        MkDir(At("DATA"));
+        if ( !MoveOver(dst + ".tmp", dst) )
         {
-            DeleteFileA((dst + ".tmp").c_str());
+            Remove(dst + ".tmp");
             *err = "can't write " + std::string(PACK_DISK);
             return false;
         }
-        FILE *f = fopen(At(PACK_DISK_TXT).c_str(), "w");
+        FILE *f = Open(At(PACK_DISK_TXT), "w");
         if ( f )
         {
             fprintf(f, "%s\n", packServer.c_str());
@@ -501,7 +719,9 @@ namespace
     void Fail(UserData *usr, const std::string &why)
     {
         state = ST_IDLE;
-        ShowBox(usr, "Update failed: " + why, "Try again later or ask for the zip.", true, false, -1.0);
+        // a few words in the box (the install's reasons carry a file name: whole in the log, cut here)
+        std::string w = why.size() > 30 ? why.substr(0, 27) + "..." : why;
+        ShowBox(usr, (job == 1 ? "Download failed: " : "Update failed: ") + w, "Try again later.", true, false, -1.0);
     }
 }
 
@@ -517,6 +737,9 @@ std::string ShortVersion(const std::string &v)
     for ( char c : n )
         if ( c < '0' || c > '9' )
             return v;
+    // 09-12: "v1.0-486-g<commit>" (src/COOP_RELEASE): "1.0.486"; the ones before it ("playable-<date>-473-g..."): "473"
+    if ( v.size() > 1 && v[0] == 'v' && v[1] >= '0' && v[1] <= '9' && d > 1 )
+        n = v.substr(1, d - 1) + "." + n;
     // what follows the commit is the branch ("-coop4"; "-M" = uncommitted changes, not shown): "281 coop4"
     size_t b = v.find('-', g + 2);
     while ( b != std::string::npos )
@@ -545,11 +768,11 @@ void Init()
             base = "mods\\" + cmdl[m + 1] + "\\";
         }
         // the Spanish name it had before 27-11
-        if ( GetFileAttributesA(At(URL_FILE).c_str()) == INVALID_FILE_ATTRIBUTES )
-            MoveFileA(At(URL_FILE_OLD).c_str(), At(URL_FILE).c_str());
+        if ( !Exists(At(URL_FILE)) && Exists(At(URL_FILE_OLD)) )
+            MoveOver(At(URL_FILE_OLD), At(URL_FILE));
         if ( m >= 0 )
         {
-            if ( GetFileAttributesA(At(URL_FILE).c_str()) == INVALID_FILE_ATTRIBUTES )
+            if ( !Exists(At(URL_FILE)) )
             {
                 log_netlog("UPDATE: off (running as a mod)\n");
                 return;
@@ -563,21 +786,35 @@ void Init()
     FILE *f = NULL;
     for ( const std::string &list : base.empty() ? std::vector<std::string>{OLD_LIST} : std::vector<std::string>{At(OLD_LIST), OLD_LIST} )
     {
-        if ( !(f = fopen(list.c_str(), "r")) )
+        if ( !(f = Open(list, "r")) )
             continue;
-        char line[MAX_PATH + 8];
+        char line[1024];
         while ( fgets(line, sizeof(line), f) )
         {
             std::string p = Trim(line);
             if ( !p.empty() && p.size() > 4 && _stricmp(p.c_str() + p.size() - 4, ".old") == 0 )
-                DeleteFileA(p.c_str());
+                Remove(p);
         }
         fclose(f);
-        DeleteFileA(list.c_str());
+        Remove(list);
     }
 
     // removed_files.txt: the exe that installed this version may be an older one that did not know about it
     RemoveDropped();
+
+    // 09-12: what a download or an install cut off (game closed or killed, power) left behind: a half
+    // downloaded pack (up to ~700 MB), the update's zip and its unpacked files. And an install that did not
+    // finish: offered again (Offer / Frame), even if the exe is already the new one
+    if ( Remove(At(PACK_DISK) + ".tmp") )
+        log_netlog("UPDATE: removed a half downloaded Reforged pack\n");
+    Remove(At(ZIP_FILE));
+    if ( Exists(At(TMP_DIR)) )
+        RemoveTree(At(TMP_DIR));
+    if ( Exists(At(INSTALL_MARK)) )
+    {
+        interrupted = true;
+        log_netlog("UPDATE: the last install (%s) was cut off: it is offered again\n", ReadLine(At(INSTALL_MARK)).c_str());
+    }
 
     // An automatic test (-cooptest or any UA_TEST* in the environment) never looks for updates: the
     // "new version" window stayed in front of a test bot and it never entered the game; if it did update,
@@ -594,7 +831,7 @@ void Init()
         }
     }
 
-    if ( GetFileAttributesA(At(URL_FILE).c_str()) == INVALID_FILE_ATTRIBUTES )
+    if ( !Exists(At(URL_FILE)) )
         return; // dev folders: no updater
     baseUrl = ReadLine(At(URL_FILE));
     if ( baseUrl.empty() )
@@ -606,7 +843,7 @@ void Init()
     {
         log_netlog("UPDATE: channel %s retired, now the GitHub Releases\n", baseUrl.c_str());
         baseUrl = GITHUB_URL;
-        if ( (f = fopen(At(URL_FILE).c_str(), "w")) )
+        if ( (f = Open(At(URL_FILE), "w")) )
         {
             fprintf(f, "%s\n", baseUrl.c_str());
             fclose(f);
@@ -644,7 +881,7 @@ bool Busy()
 
 bool Offer(UserData *usr, const std::string &line1)
 {
-    if ( state != ST_IDLE || serverVer.empty() || SameVersion(serverVer, UA_COOP_VERSION) )
+    if ( state != ST_IDLE || serverVer.empty() || (SameVersion(serverVer, UA_COOP_VERSION) && !interrupted) )
         return false;
     Ask(usr, line1);
     return true;
@@ -668,9 +905,11 @@ void Frame(UserData *usr)
 
     case ST_IDLE:
         // Offer it once, on the main menu
-        if ( !asked && !serverVer.empty() && !SameVersion(serverVer, UA_COOP_VERSION) && usr->EnvMode == ENVMODE_TITLE
+        if ( !asked && !serverVer.empty() && (!SameVersion(serverVer, UA_COOP_VERSION) || interrupted) && usr->EnvMode == ENVMODE_TITLE
              && !usr->_menuMsgBox->IsEnabled() )
-            Ask(usr, fmt::sprintf("New version %s available (you have %s)", ShortVersion(serverVer), ShortVersion(UA_COOP_VERSION)));
+            Ask(usr, SameVersion(serverVer, UA_COOP_VERSION)
+                         ? fmt::sprintf("The last update (%s) did not finish", ShortVersion(serverVer))
+                         : fmt::sprintf("New version %s available (you have %s)", ShortVersion(serverVer), ShortVersion(UA_COOP_VERSION)));
         else if ( !askedPack && usr->EnvMode == ENVMODE_TITLE && !usr->_menuMsgBox->IsEnabled() && PackOutdated() )
             AskPackBox(usr, "A new UA Reforged pack is available");
         // UA_TESTUPDATE=pack: as if Style -> Reforged had been chosen without the pack (and says yes by itself)
@@ -767,6 +1006,7 @@ void RelaunchIfPending()
     if ( !relaunch )
         return;
 
+#ifdef _WIN32
     char exe[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
 
@@ -782,22 +1022,26 @@ void RelaunchIfPending()
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
-}
-
-}
-
-#else // not Windows: no updater
-
-namespace CoopUpdate
-{
-void Init() {}
-void Frame(UserData *) {}
-bool Offer(UserData *, const std::string &) { return false; }
-bool PackOffered() { return false; }
-bool AskPack(UserData *) { return false; }
-bool Busy() { return false; }
-void RelaunchIfPending() {}
-std::string ShortVersion(const std::string &v) { return v; }
-}
-
+#else
+    // the new binary has the old one's name (the running one was renamed to .old: the kernel then says
+    // "<path>.old" or "<path> (deleted)")
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if ( n <= 0 )
+        return;
+    std::string path(exe, n);
+    for ( const char *tail : {" (deleted)", ".old"} )
+        if ( path.size() > strlen(tail) && path.compare(path.size() - strlen(tail), std::string::npos, tail) == 0 )
+            path.resize(path.size() - strlen(tail));
+    if ( fork() == 0 )
+    {
+        setsid();
+        execl(path.c_str(), path.c_str(), (char *)NULL);
+        _exit(127);
+    }
 #endif
+}
+
+}
+
+

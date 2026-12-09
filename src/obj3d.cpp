@@ -1,3 +1,5 @@
+#include <set>
+#include <functional>
 #include "rfmodels.h"
 #include "obj3d.h"
 #include "rotor_disc.h"
@@ -12,6 +14,8 @@
 #include <cmath>
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#include <charconv>
 
 // style Reforged HD models (rfmodels.cpp): UA Reforged's obj3d.cpp (Amelia Aura, GPLv2) - material maps beside the
 // OBJ on disk (albedo / normal / ORM, .dds preferred), shading frames for the V2 program (system/gfx_pbr.cpp),
@@ -36,12 +40,20 @@ static FSMgr::FileHandle OpenModelText(const std::string &path)
 
 static SDL_Surface *LoadModelSurface(const std::string &path)
 {
+    uint64_t t0 = SDL_GetPerformanceCounter();
     if (!RfModels::IsPakPath(path))
-        return IMG_Load(path.c_str());
+    {
+        SDL_Surface *s = IMG_Load(path.c_str());
+        RfModels::gProf.decode += RfModels::Ms(t0);
+        return s;
+    }
     std::vector<uint8_t> b;
     if (!RfModels::ReadFile(path, &b) || b.empty())
         return NULL;
-    return IMG_Load_RW(SDL_RWFromConstMem(b.data(), b.size()), 1);
+    t0 = SDL_GetPerformanceCounter();
+    SDL_Surface *s = IMG_Load_RW(SDL_RWFromConstMem(b.data(), b.size()), 1);
+    RfModels::gProf.decode += RfModels::Ms(t0);
+    return s;
 }
 
 static ResBitmap *LoadModelDds(const std::string &path, bool srgb)
@@ -51,9 +63,15 @@ static ResBitmap *LoadModelDds(const std::string &path, bool srgb)
     std::vector<uint8_t> b;
     if (!RfModels::ReadFile(path, &b) || b.size() <= 148)
         return NULL;
-    return GFX::Engine.LoadDdsTextureMem(b.data(), b.size(), path, srgb);
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    ResBitmap *r = GFX::Engine.LoadDdsTextureMem(b.data(), b.size(), path, srgb);
+    RfModels::gProf.upload += RfModels::Ms(t0);
+    return r;
 }
 
+
+// COOP (09-12): prefetched OBJ texts (PrefetchText), by disk path
+static std::map<std::string, NC_STACK_Obj3D::ObjText *> gTextPre;
 
 NC_STACK_Obj3D::NC_STACK_Obj3D()
 {}
@@ -88,8 +106,17 @@ bool NC_STACK_Obj3D::LoadFromFile(const std::string &filename)
 
 bool NC_STACK_Obj3D::LoadFromFile(FSMgr::FileHandle *fil)
 {
+    uint64_t tp = SDL_GetPerformanceCounter();
     if (!ParseObj(fil))
         return false;
+    RfModels::gProf.parse += RfModels::Ms(tp);
+    return AfterParse();
+}
+
+// what follows the parse of an OBJ (LoadFromFile, LoadObj3DDisk with a prefetched text)
+bool NC_STACK_Obj3D::AfterParse()
+{
+    struct Timer { uint64_t t = SDL_GetPerformanceCounter(); ~Timer() { RfModels::gProf.post += RfModels::Ms(t); } } timer;
 
     for (GFX::TMesh &m : Meshes)
         if (ReforgeFlipbook *fb = dynamic_cast<ReforgeFlipbook *>(m.Mat.TexSource))
@@ -146,6 +173,24 @@ NC_STACK_Obj3D *NC_STACK_Obj3D::LoadObj3D(const std::string &filename)
 
 NC_STACK_Obj3D *NC_STACK_Obj3D::LoadObj3DDisk(const std::string &diskPath)
 {
+    // COOP (09-12): its text already parsed by PrefetchText (the level's models, on threads)
+    auto pre = gTextPre.find(diskPath);
+    if (pre != gTextPre.end())
+    {
+        ObjText *o = pre->second;
+        gTextPre.erase(pre);
+        NC_STACK_Obj3D *tmp = Nucleus::CInit<NC_STACK_Obj3D>();
+        tmp->fname = diskPath;
+        uint64_t tp = SDL_GetPerformanceCounter();
+        bool ok = tmp->BuildFromText(*o);
+        RfModels::gProf.parse += RfModels::Ms(tp);
+        delete o;
+        if (ok && tmp->AfterParse())
+            return tmp;
+        tmp->Delete();
+        return NULL;
+    }
+
     FSMgr::FileHandle fil = OpenModelText(diskPath);
     if (!fil.OK())
         return NULL;
@@ -187,86 +232,412 @@ static float RotorDiscScale()
     return k;
 }
 
+// Strength of a propeller's blur card (see ParseObj's end): UA_PLUME_STRENGTH=0..1 (look-dev), default below
+static float PlumeScale()
+{
+    static float k = -1.0f;
+    if (k < 0.0f)
+    {
+        k = 0.5f;
+        if (const char *v = getenv("UA_PLUME_STRENGTH"))
+        {
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (end != v && d >= 0.0 && d <= 1.0)
+                k = (float)d;
+        }
+    }
+    return k;
+}
+
+// COOP (09-12): under a propeller's blur card the model's blades stood still (UA Reforged shows them the same).
+// The blades are loose pieces of the model lying flat in the card's plane: every piece (triangles joined by
+// shared corners) that is wholly within a thin slab of the card (6 % of its size) and inside its square is not
+// drawn. The hub and the fuselage reach out of the slab and stay. UA_PROPBLADES=1 keeps the blades.
+void NC_STACK_Obj3D::HidePropellerBlades(GFX::TMesh *card)
+{
+    if (getenv("UA_PROPBLADES") || card->Vertexes.size() < 3)
+        return;
+    vec3f c(0, 0, 0);
+    for (const GFX::TVertex &v : card->Vertexes)
+        c += v.Pos;
+    c = c * (1.0f / card->Vertexes.size());
+    const vec3f e1 = card->Vertexes[1].Pos - card->Vertexes[0].Pos, e2 = card->Vertexes[2].Pos - card->Vertexes[0].Pos;
+    vec3f n = e1 * e2;
+    if (n.length() < 1e-6)
+        return;
+    n /= n.length();
+    float half = 0.0f;
+    for (const GFX::TVertex &v : card->Vertexes)
+    {
+        const vec3f d = v.Pos - c;
+        const float h = (d - n * (d.x * n.x + d.y * n.y + d.z * n.z)).length();
+        half = std::max(half, h);
+    }
+    const float slab = 0.06f * half * 1.4142f; // 6 % of the card's side (half = half its diagonal)
+    auto inside = [&](const vec3f &p)
+    {
+        const vec3f d = p - c;
+        const float along = d.x * n.x + d.y * n.y + d.z * n.z;
+        return std::fabs(along) < slab && (d - n * along).length() < half * 1.02f;
+    };
+    int hidden = 0;
+    for (GFX::TMesh &m : Meshes)
+    {
+        if (&m == card || (m.Mat.Flags & GFX::RFLAGS_LUMTRACY) || m.Indixes.size() < 3)
+            continue;
+        // pieces: triangles joined by a shared corner position
+        const size_t nt = m.Indixes.size() / 3;
+        std::vector<size_t> parent(nt);
+        for (size_t i = 0; i < nt; ++i)
+            parent[i] = i;
+        std::function<size_t(size_t)> root = [&](size_t i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; };
+        std::map<std::array<int32_t, 3>, size_t> firstAt;
+        for (size_t t = 0; t < nt; ++t)
+            for (int k = 0; k < 3; ++k)
+            {
+                const vec3f &p = m.Vertexes[m.Indixes[t * 3 + k]].Pos;
+                const std::array<int32_t, 3> key = {(int32_t)std::lround(p.x * 100), (int32_t)std::lround(p.y * 100), (int32_t)std::lround(p.z * 100)};
+                auto it = firstAt.find(key);
+                if (it == firstAt.end())
+                    firstAt[key] = t;
+                else
+                    parent[root(t)] = root(it->second);
+            }
+        std::map<size_t, bool> pieceIn;
+        for (size_t t = 0; t < nt; ++t)
+        {
+            bool in = true;
+            for (int k = 0; k < 3 && in; ++k)
+                in = inside(m.Vertexes[m.Indixes[t * 3 + k]].Pos);
+            auto it = pieceIn.find(root(t));
+            if (it == pieceIn.end())
+                pieceIn[root(t)] = in;
+            else
+                it->second = it->second && in;
+        }
+        std::vector<GFX::IndexType> kept;
+        kept.reserve(m.Indixes.size());
+        for (size_t t = 0; t < nt; ++t)
+        {
+            if (pieceIn[root(t)])
+            {
+                hidden++;
+                continue;
+            }
+            for (int k = 0; k < 3; ++k)
+                kept.push_back(m.Indixes[t * 3 + k]);
+        }
+        m.Indixes.swap(kept);
+    }
+    printf("obj3d: '%s' propeller blur: %d blade triangles not drawn\n", fname.c_str(), hidden);
+}
+
+namespace
+{
+inline bool IsSp(char c) { return c == ' ' || c == '\t'; }
+
+// the floats after a keyword, up to max; how many there were
+int Floats(const char *p, float *out, int max)
+{
+    int n = 0;
+    while (n < max)
+    {
+        while (IsSp(*p))
+            p++;
+        if (!*p)
+            break;
+        // std::from_chars: no locale (strtof took the C runtime's locale lock at every number: the threads of
+        // PrefetchText queued on it), the same correctly rounded float
+        const char *q = *p == '+' ? p + 1 : p;
+        const char *e = q;
+        while (*e && !IsSp(*e))
+            e++;
+        float v = 0.0f;
+        std::from_chars_result r = std::from_chars(q, e, v);
+        if (r.ec != std::errc() || r.ptr == q)
+            break;
+        out[n++] = v;
+        p = r.ptr;
+    }
+    return n;
+}
+
+// the whole text of an HD model file (CRs out, as the text mode of the disk files); false: not there
+bool ReadModelText(const std::string &path, std::string *out)
+{
+    out->clear();
+    if (RfModels::IsPakPath(path))
+    {
+        std::vector<uint8_t> b;
+        if (!RfModels::ReadFileQuiet(path, &b))
+            return false;
+        out->reserve(b.size());
+        for (uint8_t c : b)
+            if (c != 13)
+                out->push_back((char)c);
+        return true;
+    }
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    char tmp[65536];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0)
+        for (size_t i = 0; i < n; i++)
+            if (tmp[i] != 13)
+                out->push_back(tmp[i]);
+    fclose(f);
+    return true;
+}
+}
+
+// COOP (09-12): v / vt / vn / f, nearly every line, are read straight from the characters (no token strings, no
+// std::stof): the text of the HD models was 1,3 s of a Reforged level's 1,8 s. The same numbers as before (strtof
+// is what std::stof calls); the other statements keep the token path. No GL and no game files here: it runs on
+// the prefetch threads too.
+void NC_STACK_Obj3D::ParseObjText(const char *data, size_t size, ObjText *o)
+{
+    const char *p = data, *const end = data + size;
+    std::string line;
+    while (p < end)
+    {
+        const char *e = p;
+        while (e < end && *e != '\n' && *e != '\r')
+            e++;
+        line.assign(p, e);
+        p = e < end ? e + 1 : e;
+
+        size_t pos = line.find('#');
+        if ( pos != std::string::npos )
+            line.erase(pos);
+        const char *s = line.c_str();
+        while (IsSp(*s))
+            s++;
+        if (!*s)
+            continue;
+        const char c0 = s[0] | 0x20, c1 = s[1] ? (s[1] | 0x20) : 0;
+
+        if (c0 == 'v' && IsSp(s[1]))
+        {
+            float a[6];
+            int n = Floats(s + 1, a, 6);
+            if (n < 3)
+                continue;
+            o->v.emplace_back( a[0], -a[1], a[2] );
+            // HD buildings: optional per-vertex colour "v x y z r g b" (0..1) multiplies the material
+            // colour (baked soot / grime on hd legos). Absent -> 1,1,1 (every existing OBJ unchanged).
+            if (n >= 6)
+                o->vc.emplace_back( a[3], a[4], a[5] );
+            else
+                o->vc.emplace_back( 1.0, 1.0, 1.0 );
+        }
+        else if (c0 == 'v' && c1 == 't' && IsSp(s[2]))
+        {
+            float a[3] = {0, 0, 0};
+            if (Floats(s + 2, a, 3) >= 2)
+                o->vt.emplace_back( a[0], a[1], a[2] );
+        }
+        else if (c0 == 'v' && c1 == 'n' && IsSp(s[2]))
+        {
+            float a[3];
+            // Same axis flip as positions (UA y points down).
+            if (Floats(s + 2, a, 3) >= 3)
+                o->vn.emplace_back( a[0], -a[1], a[2] );
+        }
+        else if (c0 == 'f' && IsSp(s[1]))
+        {
+            o->faces.emplace_back();
+            auto &f = o->faces.back();
+            int numvtx = 0;
+            const char *q = s + 1;
+            while (true)
+            {
+                while (IsSp(*q))
+                    q++;
+                if (!*q)
+                    break;
+                // "v", "v/t", "v//n", "v/t/n": a missing part is 0
+                int32_t part[3] = {0, 0, 0};
+                int k = 0;
+                while (*q && !IsSp(*q))
+                {
+                    if (*q == '/')
+                    {
+                        if (k < 2)
+                            k++;
+                        q++;
+                        continue;
+                    }
+                    const char *qs = *q == '+' ? q + 1 : q;
+                    const char *qend = qs;
+                    while (*qend && !IsSp(*qend) && *qend != '/')
+                        qend++;
+                    int32_t v = 0;
+                    std::from_chars_result r = std::from_chars(qs, qend, v);
+                    if (r.ec != std::errc() || r.ptr == qs)
+                    {
+                        q++;
+                        continue;
+                    }
+                    part[k] = v;
+                    q = r.ptr;
+                }
+                if (numvtx < GFX_MAX_VERTEX)
+                    f[numvtx] = FaceVT(part[0], part[1], part[2]);
+                numvtx++;
+            }
+            o->faceN.push_back(std::min(numvtx, (int)GFX_MAX_VERTEX));
+            o->stmts.push_back({ObjText::FACE, (uint32_t)(o->faces.size() - 1), std::string()});
+        }
+        else
+        {
+            std::vector<std::string> tokens = Stok::Split(line, " \t");
+            if (tokens.empty())
+                continue;
+            if (!StriCmp(tokens[0], "g") || !StriCmp(tokens[0], "o"))
+                o->stmts.push_back({ObjText::GROUP, 0, tokens.size() > 1 ? tokens[1] : std::string()});
+            else if (!StriCmp(tokens[0], "mtllib") && tokens.size() > 1)
+                o->stmts.push_back({ObjText::MTLLIB, 0, tokens[1]});
+            else if (!StriCmp(tokens[0], "usemtl") && tokens.size() > 1)
+                o->stmts.push_back({ObjText::USEMTL, 0, tokens[1]});
+        }
+    }
+}
+
+void NC_STACK_Obj3D::PrefetchText(const std::vector<std::string> &diskPaths)
+{
+    PrefetchClear();
+    static const bool off = SDL_getenv("UA_HDPREFETCH") && SDL_getenv("UA_HDPREFETCH")[0] == '0';
+    if (off || diskPaths.empty())
+        return;
+    std::vector<ObjText *> got(diskPaths.size(), NULL);
+    std::atomic<size_t> next(0);
+    unsigned hw = std::thread::hardware_concurrency();
+    int nt = (int)std::max(1u, std::min(8u, hw > 1 ? hw - 1 : 1u));
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; i++)
+        th.emplace_back([&]() {
+            std::string txt;
+            for (size_t k; (k = next++) < diskPaths.size(); )
+            {
+                if (!ReadModelText(diskPaths[k], &txt))
+                    continue;
+                ObjText *o = new ObjText();
+                ParseObjText(txt.data(), txt.size(), o);
+                got[k] = o;
+            }
+        });
+    for (std::thread &t : th)
+        t.join();
+    for (size_t k = 0; k < diskPaths.size(); k++)
+        if (got[k])
+            gTextPre[diskPaths[k]] = got[k];
+}
+
+void NC_STACK_Obj3D::PrefetchClear()
+{
+    for (auto &kv : gTextPre)
+        delete kv.second;
+    gTextPre.clear();
+}
+
 bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
 {
     if (!fil->OK())
         return false;
-    
-    std::string line;
-    std::string group; // current "g" / "o" name (rotor blur cards, see rotor_disc.h)
-    while ( fil->ReadLine(&line) && !line.empty() )
-    {
-        size_t pos = line.find_first_of("#\n\r");
-        if ( pos != std::string::npos )
-            line.erase(pos);
+    std::string txt;
+    char tmp[65536];
+    size_t n;
+    while ((n = fil->read(tmp, sizeof(tmp))) > 0)
+        txt.append(tmp, n);
+    ObjText o;
+    ParseObjText(txt.data(), txt.size(), &o);
+    return BuildFromText(o);
+}
 
-        if (line.empty())
-            continue;
-        
-        std::vector<std::string> tokens = Stok::Split(line, " \t");
-        
-        if (tokens.empty())
-            continue;
-        
-        if (!StriCmp(tokens[0], "g") || !StriCmp(tokens[0], "o"))
-            group = tokens.size() > 1 ? tokens[1] : std::string();
-        else if (!StriCmp(tokens[0], "v"))
+bool NC_STACK_Obj3D::BuildFromText(ObjText &o)
+{
+    _v.swap(o.v);
+    _vt.swap(o.vt);
+    _vn.swap(o.vn);
+    _vc.swap(o.vc);
+    std::string group; // current "g" / "o" name (rotor blur cards, see rotor_disc.h)
+    std::set<GFX::TMesh *> plumeMeshes;
+    bool faceKeyOk = false;           // the last face's material and mesh (see FACE)
+    const Mtl *faceMtl = NULL;
+    std::string faceGroup;
+    GFX::TRenderParams facePrm;
+    GFX::TMesh *faceMsh = NULL;
+    std::vector<std::array<int32_t, 3>> *faceCorners = NULL;
+    _f.reserve(o.faces.size());
+    for (const ObjText::Stmt &st : o.stmts)
+    {
+        if (st.kind == ObjText::GROUP)
+            group = st.arg;
+        else if (st.kind == ObjText::MTLLIB)
         {
-            _v.emplace_back( std::stof(tokens[1]), -std::stof(tokens[2]), std::stof(tokens[3]) );
-            // HD buildings: optional per-vertex colour "v x y z r g b" (0..1) multiplies the material
-            // colour (baked soot / grime on hd legos). Absent -> 1,1,1 (every existing OBJ unchanged).
-            if (tokens.size() >= 7)
-                _vc.emplace_back( std::stof(tokens[4]), std::stof(tokens[5]), std::stof(tokens[6]) );
-            else
-                _vc.emplace_back( 1.0, 1.0, 1.0 );
+            uint64_t tm = SDL_GetPerformanceCounter();
+            ParseMtl(st.arg);
+            RfModels::gProf.mtl += RfModels::Ms(tm);
         }
-        else if (!StriCmp(tokens[0], "vt"))
+        else if (st.kind == ObjText::USEMTL)
+            _currentMtl = FindMtl(st.arg);
+        else
         {
-            if (tokens.size() == 3)
-                _vt.emplace_back( std::stof(tokens[1]), std::stof(tokens[2]), 0.0 );
-            else 
-                _vt.emplace_back( std::stof(tokens[1]), std::stof(tokens[2]), std::stof(tokens[3]) );
-        }
-        else if (!StriCmp(tokens[0], "vn"))
-        {
-            // Same axis flip as positions (UA y points down).
-            _vn.emplace_back( std::stof(tokens[1]), -std::stof(tokens[2]), std::stof(tokens[3]) );
-        }
-        else if (!StriCmp(tokens[0], "f"))
-        {
-            _f.emplace_back();            
+            _f.push_back(o.faces[st.face]);
             auto &f = _f.back();
-            
-            int numvtx = tokens.size() - 1;
-            
-            for (int32_t i = 1; i < (int32_t)tokens.size(); ++i )
-                f[i - 1] = ParseFaceVT(tokens[i]);
-            
+            const int numvtx = o.faceN[st.face];
+
             if (numvtx >= 3)
             {
-                GFX::TRenderParams prm;
-                if (_currentMtl)
-                    prm = _currentMtl->GenParams();
-                else
-                    prm.Flags |= GFX::RFLAGS_FOG | GFX::RFLAGS_SHADED;
-                if (_currentMtl && (prm.Flags & GFX::RFLAGS_LUMTRACY) && RotorDiscFix() && RotorDisc::IsRotorGroup(group))
+                // COOP (09-12): the material and its mesh only change with usemtl / g / o: worked out again only
+                // then (it was done for every face: a TRenderParams and a search of the mesh list each time)
+                if (!faceKeyOk || faceMtl != _currentMtl || faceGroup != group)
                 {
-                    // HD rotor blur: out of the glow, 1998 sprite strength (rotor_disc.h). A separate mesh
-                    // from the gun flash on the same map (FindMeshByRenderParams compares flags + colour).
-                    prm.Flags |= GFX::RFLAGS_NO_GLOW;
-                    prm.Color.a *= RotorDiscScale();
-                }
+                    GFX::TRenderParams prm;
+                    if (_currentMtl)
+                        prm = _currentMtl->GenParams();
+                    else
+                        prm.Flags |= GFX::RFLAGS_FOG | GFX::RFLAGS_SHADED;
+                    bool isPlume = false;
+                    if (_currentMtl && (prm.Flags & GFX::RFLAGS_LUMTRACY) && RotorDiscFix() && RotorDisc::IsRotorGroup(group))
+                    {
+                        // HD rotor blur: out of the glow, 1998 sprite strength (rotor_disc.h). A separate mesh
+                        // from the gun flash on the same map (FindMeshByRenderParams compares flags + colour).
+                        prm.Flags |= GFX::RFLAGS_NO_GLOW;
+                        prm.Color.a *= RotorDiscScale();
+                    }
+                    else if (_currentMtl && (prm.Flags & GFX::RFLAGS_LUMTRACY) && RotorDisc::EndsWithNoCase(group, "_plume"))
+                    {
+                        // COOP: the HD planes' "<model>_plume" cards (_fx_flash map: a propeller's blur, a jet's
+                        // exhaust) are on all the time and two-sided: out of the glow, which took them as lights
+                        // (the propeller cards: see the end of ParseObj)
+                        prm.Flags |= GFX::RFLAGS_NO_GLOW;
+                        isPlume = true;
+                    }
 
-                GFX::TMesh *msh = FindMeshByRenderParams(&Meshes, prm);
-                if (!msh)
-                {
-                    Meshes.emplace_back();
-                    msh = &Meshes.back();
-                    msh->Mat = prm;
+                    GFX::TMesh *m = FindMeshByRenderParams(&Meshes, prm);
+                    if (!m)
+                    {
+                        Meshes.emplace_back();
+                        m = &Meshes.back();
+                        m->Mat = prm;
+                    }
+                    if (isPlume)
+                        plumeMeshes.insert(m);
+                    faceKeyOk = true;
+                    faceMtl = _currentMtl;
+                    faceGroup = group;
+                    facePrm = prm;
+                    faceMsh = m;
+                    faceCorners = &_corners[m];
                 }
-                
+                const GFX::TRenderParams &prm = facePrm;
+                GFX::TMesh *msh = faceMsh;
+
                 uint32_t fid = msh->Vertexes.size();
-                std::vector<std::array<int32_t, 3>> &corners = _corners[msh];
+                std::vector<std::array<int32_t, 3>> &corners = *faceCorners;
                 
                 for(int j = 0; j < numvtx; ++j)
                 {
@@ -300,19 +671,39 @@ bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
                 }
             }
         }
-        else if (!StriCmp(tokens[0], "mtllib"))
-        {
-            ParseMtl(tokens[1]);
-        }
-        else if (!StriCmp(tokens[0], "usemtl"))
-        {
-            _currentMtl = FindMtl(tokens[1]);
-        }
     }
 
+    // COOP (09-12): a propeller's blur card (VP_FLUG2: one two-sided quad on the middle of the flash map,
+    // 0.25..0.75) cut the map where it is still bright: a white plate with straight edges beside the plane. It
+    // takes the whole map (black at its edge: a round blur) at half strength. Jets' exhaust cards (many faces,
+    // other parts of the map) stay as they are.
+    for (GFX::TMesh *m : plumeMeshes)
+    {
+        if (m->Vertexes.empty() || m->Vertexes.size() > 24) // one or two cards (VP_TFLUG), two-sided
+            continue;
+        float u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+        for (const GFX::TVertex &v : m->Vertexes)
+        {
+            u0 = std::min(u0, v.TexCoord.tu); u1 = std::max(u1, v.TexCoord.tu);
+            v0 = std::min(v0, v.TexCoord.tv); v1 = std::max(v1, v.TexCoord.tv);
+        }
+        if (u1 - u0 < 0.05 || v1 - v0 < 0.05 || std::fabs((u0 + u1) * 0.5 - 0.5) > 0.05 || std::fabs((v0 + v1) * 0.5 - 0.5) > 0.05)
+            continue; // not a card on the middle of the map
+        for (GFX::TVertex &v : m->Vertexes)
+        {
+            v.TexCoord.tu = (v.TexCoord.tu - u0) / (u1 - u0);
+            v.TexCoord.tv = (v.TexCoord.tv - v0) / (v1 - v0);
+            v.Color.a *= PlumeScale();
+        }
+        m->Mat.Color.a *= PlumeScale();
+        HidePropellerBlades(m);
+    }
+
+    uint64_t tf = SDL_GetPerformanceCounter();
     if (_anyPbr)
         BuildShadingFrames();
     _corners.clear();
+    RfModels::gProf.frames += RfModels::Ms(tf);
     return true;
 }
 
@@ -1060,7 +1451,9 @@ ResBitmap *NC_STACK_Obj3D::LoadMap(const std::string &mtlDir, const std::string 
                (!GFX::GFXEngine::can_destblend && GFX::GFXEngine::can_srcblend) ? "luminance-as-alpha" : "premultiplied");
     }
 
+    uint64_t tu = SDL_GetPerformanceCounter();
     ResBitmap *bm = GFX::Engine.LoadRawTexture(surf, mips.empty() ? NULL : &mips, srgb);
+    RfModels::gProf.upload += RfModels::Ms(tu);
     for (SDL_Surface *ms : mips)
         SDL_FreeSurface(ms);
     SDL_FreeSurface(surf);

@@ -558,6 +558,11 @@ public:
     int coopFlyEnergy = 0;
     void CoopFlySave();
     static void CoopFlyFileEnsure(); // at start: env/coop_station.txt exists with its fly_energy line (to find and edit)
+    // COOP 09-12 (issue #4, for whoever wants it): "turn_station = 1" (third line of env/coop_station.txt, 0 by default)
+    // = left/right inside your own Host Station turn the station itself, not only the view. Only the one who runs
+    // the station (the host, or playing alone): a copilot inside keeps turning just his view (two players would
+    // fight over it). Read once per run
+    static bool CoopTurnStation();
     // COOP: friendly fire between the units the players drive (the host picks it in the lobby, 07-12; off = the rule of 25-11)
     bool coopFF = false;
     static const char *CoopFFName(bool on) { return on ? "On" : "Off"; }
@@ -2973,7 +2978,7 @@ public:
     // COOP 07-12 (GitHub issue #2): pings on the map (middle click), drawn for a while in the player's colour
     struct TCoopPing { float x = 0.0, z = 0.0; int slot = 0; uint32_t at = 0; };
     std::vector<TCoopPing> _coopPings;
-    static constexpr uint32_t COOP_PING_MS = 6000;
+    static constexpr uint32_t COOP_PING_MS = 3000; // 09-12 (issue #2): 6 s stayed too long
     void CoopPing(float x, float z);                       // mine: shown here and sent
     void CoopPingAdd(float x, float z, int slot, bool mine); // shown (and the sound)
     void CoopPingTick();

@@ -32,6 +32,13 @@ extern const char *const PAK_ROOT;
 bool IsPakPath(const std::string &path);
 bool FileExists(const std::string &path);              // disk or pack
 bool ReadFile(const std::string &path, std::vector<uint8_t> *out); // disk or pack
+bool ReadFileQuiet(const std::string &path, std::vector<uint8_t> *out); // the same, out of gProf (other threads)
+
+// load times of the level's models, in ms (the PreloadLevel log line): reading files, decoding pictures,
+// uploads to the GL, VBOs (the rest of the total is parsing the OBJs)
+struct Prof { double read = 0, decode = 0, upload = 0, vbo = 0, parse = 0, frames = 0, post = 0, mtl = 0, text = 0; };
+extern Prof gProf;
+double Ms(uint64_t since); // ms since an SDL_GetPerformanceCounter()
 }
 
 #endif

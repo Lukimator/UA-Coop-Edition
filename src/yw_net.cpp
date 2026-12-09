@@ -5015,17 +5015,23 @@ void NC_STACK_ypaworld::CoopPingTick()
     while ( !_coopPings.empty() && now - _coopPings.front().at > COOP_PING_MS )
         _coopPings.erase(_coopPings.begin());
 
-    // UA_TESTPING=<ms>: a ping next to my station at that time of the level and every 4 s after (tests)
+    // UA_TESTPING=<ms>: a ping next to my station at that time of the level and every 4 s after (tests);
+    // <ms>,once: only that one (screenshots: 09-12); <ms>,full: drawn at its full size (yw_game_ui.cpp)
     static const char *tp = SDL_getenv("UA_TESTPING");
+    static const bool tpOnce = tp && strstr(tp, "once");
     if ( tp && _userRobo && _levelInfo.State == TLevelInfo::STATE_PLAYING )
     {
-        static uint32_t next = 0;
-        const uint32_t t = _timeStamp;
+        // counted from the first frame it sees, as UA_TESTSHOTAT (09-12: the level clock could already be ~80 s on
+        // and the ping was long gone at the screenshot)
+        static uint32_t next = 0, base = 0;
+        if ( !base )
+            base = _timeStamp ? _timeStamp : 1;
+        const uint32_t t = _timeStamp - base;
         if ( !next )
             next = atoi(tp);
         if ( t > next )
         {
-            next = t + 4000;
+            next = tpOnce ? UINT32_MAX : t + 4000;
             CoopPing(_userRobo->_position.x + 1200.0, _userRobo->_position.z - 1200.0);
         }
     }

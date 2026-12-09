@@ -21,7 +21,7 @@ namespace HdTrails
     int Level();
     void Launch(NC_STACK_ypamissile *m, NC_STACK_ypabact *launcher, const vec3d &pos); // LaunchMissile, each weapon object
     void MissileMoved(NC_STACK_ypamissile *m);                                         // end of the missile's Move
-    void MgunShot(NC_STACK_ypabact *shooter, const vec3d &to);                         // FireMinigun, each shot
+    void MgunShot(NC_STACK_ypabact *shooter, const vec3d &to, bool own); // own: the unit I see from (no muzzle flash at the camera)                         // FireMinigun, each shot
     bool HideParticle(NC_STACK_particle *gen);  // level >= 2: a 1998 trail sprite our smoke replaces
     // every frame, before GFX::Engine.Rasterize(): the parts alive, to the GFX queue
     void Collect(int now, TF::TForm3D *view);

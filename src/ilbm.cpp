@@ -5,6 +5,12 @@
 #include "utils.h"
 #include <SDL2/SDL_image.h>
 #include "env.h"
+#include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
 
 // Remaster HD: if rsrc:hd/<NAME>.png exists (e.g. DATA/SET1/HD/BODEN1.ILBM.png), it is loaded instead
 // of the original texture. RGBA PNG (alpha = colour key already resolved by the upscaling script). The engine's
@@ -14,6 +20,177 @@ static std::string s_hdSubdir;
 void ILBM_SetHDSubdir(const std::string &sub)
 {
     s_hdSubdir = sub;
+}
+
+// COOP (09-12): the set's HD pictures (25-32 of 1024x1024, ~25 ms each to read and decode, one after another: 0,7 s of
+// every set load) are decoded beforehand on several threads, all of rsrc:hd/ at once, when the set load starts
+// (ILBM_PrefetchHD); LoadHDTexture takes them from here, waiting for one still on its way. ILBM_PrefetchEnd (the set
+// loaded) frees the ones nobody asked for. UA_HDPREFETCH=0: one after another as before (comparisons).
+namespace
+{
+struct HdPrefetch
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<std::string, SDL_Surface *> ready; // lower-case full path -> decoded picture (NULL: it failed)
+    std::set<std::string> pending;
+    std::vector<std::thread> workers;
+    std::vector<std::string> queue; // the game's path (LoadHDTexture's hdName)
+    std::vector<std::string> real;  // the file on disk
+    size_t next = 0;
+};
+HdPrefetch *s_pre = NULL;
+
+std::string PreKey(std::string p)
+{
+    std::replace(p.begin(), p.end(), '/', '\\');
+    for (char &c : p)
+        c = tolower((unsigned char)c);
+    return p;
+}
+
+SDL_Surface *DecodeFile(const std::string &path)
+{
+    // path = the real file (resolved on the main thread: the game's file tree is not for threads)
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f)
+        return NULL;
+    std::vector<uint8_t> buf;
+    uint8_t tmp[65536];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0)
+        buf.insert(buf.end(), tmp, tmp + n);
+    fclose(f);
+    if (buf.empty())
+        return NULL;
+    return IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
+}
+
+void PrefetchWork(HdPrefetch *p)
+{
+    while (true)
+    {
+        std::string path, real;
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            if (p->next >= p->queue.size())
+                return;
+            path = p->queue[p->next];
+            real = p->real[p->next];
+            p->next++;
+        }
+        SDL_Surface *s = DecodeFile(real);
+        std::lock_guard<std::mutex> lk(p->mu);
+        std::string k = PreKey(path);
+        p->ready[k] = s;
+        p->pending.erase(k);
+        p->cv.notify_all();
+    }
+}
+
+// the decoded picture of path if the prefetch has (or will have) it: true and *out (which may be NULL: it failed)
+bool PrefetchTake(const std::string &path, SDL_Surface **out)
+{
+    if (!s_pre)
+        return false;
+    std::string k = PreKey(path);
+    std::unique_lock<std::mutex> lk(s_pre->mu);
+    if (!s_pre->ready.count(k) && !s_pre->pending.count(k))
+        return false;
+    s_pre->cv.wait(lk, [&] { return s_pre->ready.count(k) != 0; });
+    *out = s_pre->ready[k];
+    s_pre->ready.erase(k);
+    return true;
+}
+}
+
+void ILBM_PrefetchEnd()
+{
+    if (!s_pre)
+        return;
+    for (std::thread &t : s_pre->workers)
+        t.join();
+    int unused = 0;
+    for (auto &kv : s_pre->ready)
+        if (kv.second)
+        {
+            SDL_FreeSurface(kv.second);
+            unused++;
+        }
+    if (unused)
+        ypa_log_out("HD PREFETCH: %d pictures not asked for\n", unused);
+    delete s_pre;
+    s_pre = NULL;
+}
+
+void ILBM_PrefetchHD()
+{
+    ILBM_PrefetchEnd();
+    if ( !GFX::Engine.Remaster() || !s_hdSubdir.empty() )
+        return;
+    static const bool off = SDL_getenv("UA_HDPREFETCH") && SDL_getenv("UA_HDPREFETCH")[0] == '0';
+    static const bool forcePng = SDL_getenv("UA_HDPNG") != NULL;
+    if ( off )
+        return;
+    std::string dir = Common::Env.ApplyPrefix("rsrc:hd");
+    std::replace(dir.begin(), dir.end(), '/', '\\');
+    // .webp first, as LoadHDTexture: a .png only when there is no .webp of the same name
+    std::set<std::string> webp, png;
+    FSMgr::DirIter it = FSMgr::iDir::readDir(dir);
+    FSMgr::iNode *n = NULL;
+    while ( it.getNext(&n) )
+    {
+        if ( !n || n->getType() != FSMgr::iNode::NTYPE_FILE )
+            continue;
+        std::string name = n->getName();
+        std::string low = name;
+        for (char &c : low)
+            c = tolower((unsigned char)c);
+        if ( low.size() > 5 && low.compare(low.size() - 5, 5, ".webp") == 0 )
+            webp.insert(name);
+        else if ( low.size() > 4 && low.compare(low.size() - 4, 4, ".png") == 0 )
+            png.insert(name);
+    }
+    s_pre = new HdPrefetch();
+    auto stemOf = [](const std::string &f) { return PreKey(f.substr(0, f.rfind('.'))); };
+    std::set<std::string> webpStems;
+    for (const std::string &f : webp)
+        webpStems.insert(stemOf(f));
+    if ( !forcePng )
+        for (const std::string &f : webp)
+            s_pre->queue.push_back(dir + "\\" + f);
+    for (const std::string &f : png)
+        if ( forcePng || !webpStems.count(stemOf(f)) )
+            s_pre->queue.push_back(dir + "\\" + f);
+    if ( s_pre->queue.empty() )
+    {
+        delete s_pre;
+        s_pre = NULL;
+        return;
+    }
+    std::vector<std::string> q2;
+    for (const std::string &q : s_pre->queue)
+    {
+        FSMgr::iNode *nd = FSMgr::iDir::findNode(q);
+        if ( !nd || nd->getType() != FSMgr::iNode::NTYPE_FILE )
+            continue;
+        q2.push_back(q);
+        s_pre->real.push_back(nd->getPath());
+        s_pre->pending.insert(PreKey(q));
+    }
+    s_pre->queue.swap(q2);
+    if ( s_pre->queue.empty() )
+    {
+        delete s_pre;
+        s_pre = NULL;
+        return;
+    }
+    unsigned hw = std::thread::hardware_concurrency();
+    int nt = (int)std::max(1u, std::min(8u, hw > 1 ? hw - 1 : 1u));
+    nt = std::min(nt, (int)s_pre->queue.size());
+    for (int i = 0; i < nt; i++)
+        s_pre->workers.emplace_back(PrefetchWork, s_pre);
+    ypa_log_out("HD PREFETCH: %d pictures of %s on %d threads\n", (int)s_pre->queue.size(), dir.c_str(), nt);
 }
 
 static SDL_Surface *LoadHDTexture(const std::string &resName, bool transp = false)
@@ -43,29 +220,42 @@ static SDL_Surface *LoadHDTexture(const std::string &resName, bool transp = fals
             return NULL;
     }
 
-    FSMgr::FileHandle *fil = FSMgr::iDir::openFileAlloc(hdName, "rb");
-    if (!fil)
-        return NULL;
-
-    std::vector<uint8_t> buf;
-    uint8_t tmp[65536];
-    size_t n;
-    while ( (n = fil->read(tmp, sizeof(tmp))) > 0 )
-        buf.insert(buf.end(), tmp, tmp + n);
-    delete fil;
-
-    if (buf.empty())
-        return NULL;
-
-    // COOP (15-11): loading a level on a slow disk takes more than the 15 s of the hang watch without
-    // pumping events (false HANG: on the laptop with two games loading at once): each texture is progress
-    log_main_alive();
-
-    SDL_Surface *loaded = IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
-    if (!loaded)
+    SDL_Surface *loaded = NULL;
+    if ( PrefetchTake(hdName, &loaded) )
     {
-        ypa_log_out("HD: %s: %s\n", nm.c_str(), SDL_GetError());
-        return NULL;
+        log_main_alive();
+        if (!loaded)
+        {
+            ypa_log_out("HD: %s: not decoded\n", nm.c_str());
+            return NULL;
+        }
+    }
+    else
+    {
+        FSMgr::FileHandle *fil = FSMgr::iDir::openFileAlloc(hdName, "rb");
+        if (!fil)
+            return NULL;
+
+        std::vector<uint8_t> buf;
+        uint8_t tmp[65536];
+        size_t n;
+        while ( (n = fil->read(tmp, sizeof(tmp))) > 0 )
+            buf.insert(buf.end(), tmp, tmp + n);
+        delete fil;
+
+        if (buf.empty())
+            return NULL;
+
+        // COOP (15-11): loading a level on a slow disk takes more than the 15 s of the hang watch without
+        // pumping events (false HANG: on the laptop with two games loading at once): each texture is progress
+        log_main_alive();
+
+        loaded = IMG_Load_RW(SDL_RWFromConstMem(buf.data(), buf.size()), 1);
+        if (!loaded)
+        {
+            ypa_log_out("HD: %s: %s\n", nm.c_str(), SDL_GetError());
+            return NULL;
+        }
     }
 
     // Like ConvAlphaPalette(transp): with SRC_ALPHA blending (no destblend) the fx use alpha = brightness

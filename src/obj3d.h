@@ -87,8 +87,8 @@ private:
 };
 
 class NC_STACK_Obj3D: public NC_STACK_base
-{        
-protected:
+{
+public:
     struct FaceVT
     {
         int32_t V = 0;
@@ -99,7 +99,26 @@ protected:
         FaceVT(int32_t v, int32_t t, int32_t n)
         : V(v), T(t), N(n) {};
     };
-    
+
+    // COOP (09-12): an OBJ's text read into numbers (no GL, no game files: it can be done on another thread), in
+    // the order of its statements; BuildFromText makes the meshes from it
+    struct ObjText
+    {
+        enum { FACE, GROUP, MTLLIB, USEMTL };
+        struct Stmt { int kind; uint32_t face; std::string arg; };
+        std::vector<vec3d> v, vt, vn, vc;
+        std::vector< std::array<FaceVT, GFX_MAX_VERTEX> > faces;
+        std::vector<int> faceN;
+        std::vector<Stmt> stmts;
+    };
+    static void ParseObjText(const char *data, size_t size, ObjText *out);
+    // the HD models of a level: their OBJ text read and parsed on several threads now (the caller waits), taken
+    // by LoadObj3DDisk; PrefetchClear drops what was not used
+    static void PrefetchText(const std::vector<std::string> &diskPaths);
+    static void PrefetchClear();
+
+protected:
+
     struct Mtl
     {
         std::string name;
@@ -154,6 +173,9 @@ public:
 
 private:
     bool ParseObj(FSMgr::FileHandle *fil);
+    bool BuildFromText(ObjText &o);
+    bool AfterParse();
+    void HidePropellerBlades(GFX::TMesh *card); // under a propeller's blur card (obj3d.cpp)
     FaceVT ParseFaceVT(const std::string &l);
     bool ParseMtl(const std::string &filename);
     bool ParseMtlStream(FSMgr::FileHandle *fil, const std::string &mtlDir);

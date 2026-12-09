@@ -5799,7 +5799,7 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                 }
             }
 
-            HdTrails::MgunShot(this, v55 ? v80 : _position + arg->field_0 * 1000.0); // COOP (Remastered): flash + tracers
+            HdTrails::MgunShot(this, v55 ? v80 : _position + arg->field_0 * 1000.0, this == _world->_viewerBact); // COOP (Remastered): flash + tracers
 
             if ( v55 )
             {

@@ -114,6 +114,31 @@ std::vector<std::string> ReadVisprotoNames()
     return names;
 }
 
+// UA_OBJHASH=1: a fingerprint of every HD model's meshes in the log (checks that a loader change gives the same)
+static void LogMeshHash(const std::string &name, NC_STACK_base *b)
+{
+    static const bool on = getenv("UA_OBJHASH") != NULL;
+    if ( !on )
+        return;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const void *p, size_t n) { const uint8_t *c = (const uint8_t *)p; for (size_t i = 0; i < n; i++) { h ^= c[i]; h *= 1099511628211ULL; } };
+    size_t nv = 0, ni = 0;
+    for (GFX::TMesh &m : b->Meshes)
+    {
+        for (const GFX::TVertex &v : m.Vertexes)
+        {
+            mix(&v.Pos, sizeof(v.Pos)); mix(&v.Normal, sizeof(v.Normal)); mix(&v.Tangent, sizeof(v.Tangent));
+            mix(&v.TexCoord, sizeof(v.TexCoord)); mix(&v.Color, sizeof(v.Color)); mix(&v.TexCoordId, sizeof(v.TexCoordId));
+        }
+        mix(m.Indixes.data(), m.Indixes.size() * sizeof(m.Indixes[0]));
+        mix(&m.Mat.Flags, sizeof(m.Mat.Flags)); mix(&m.Mat.Color, sizeof(m.Mat.Color));
+        nv += m.Vertexes.size();
+        ni += m.Indixes.size();
+    }
+    ypa_log_out("OBJHASH %s meshes %d verts %d idx %d hash %016llx\n", name.c_str(), (int)b->Meshes.size(), (int)nv, (int)ni,
+                (unsigned long long)h);
+}
+
 // load slot idx's hd file in place of the original; NULL = original kept
 NC_STACK_base *SwapSlot(BaseList::iterator it, int idx)
 {
@@ -125,6 +150,7 @@ NC_STACK_base *SwapSlot(BaseList::iterator it, int idx)
         ypa_log_out("COOP RFMODELS: FAILED to load %s, keeping the original\n", gHd.disk[idx].c_str());
         return NULL;
     }
+    LogMeshHash(gHd.names[idx], nb);
     // same slot, same parent, same root transform as the original
     TF::TForm3D *parentTf = old->TForm().Parent;
     nb->TForm() = old->TForm();
@@ -156,7 +182,9 @@ bool LoadSlot(NC_STACK_ypaworld *yw, int idx)
     // what sub_44A12C / the set's MakeVBO did for the original at set load
     nb->SetVizLimit(old->GetVisLimit());
     nb->SetFadeLength(old->GetFadeLength());
+    uint64_t tv = SDL_GetPerformanceCounter();
     nb->MakeVBO();
+    gProf.vbo += Ms(tv);
     if ( yw && idx < (int)yw->_vhclModels.size() && yw->_vhclModels[idx] == old )
         yw->_vhclModels[idx] = nb;
     return true;
@@ -178,7 +206,20 @@ bool FileExists(const std::string &path)
     return IsFile(path);
 }
 
+Prof gProf;
+
+double Ms(uint64_t since)
+{
+    return (double)(SDL_GetPerformanceCounter() - since) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+}
+
 bool ReadFile(const std::string &path, std::vector<uint8_t> *out)
+{
+    struct Timer { uint64_t t = SDL_GetPerformanceCounter(); ~Timer() { gProf.read += Ms(t); } } timer;
+    return ReadFileQuiet(path, out);
+}
+
+bool ReadFileQuiet(const std::string &path, std::vector<uint8_t> *out)
 {
     out->clear();
     std::string pn = PakName(path);
@@ -323,6 +364,17 @@ void PreloadLevel(NC_STACK_ypaworld *yw, const TLevelDescription *mapp)
     }
 
     uint32_t t0 = SDL_GetTicks();
+    gProf = Prof();
+    // COOP (09-12): their OBJ texts read and parsed on several threads first (this thread waits)
+    {
+        std::vector<std::string> paths;
+        for ( int idx : vps )
+            if ( idx >= 0 && idx < (int)gHd.disk.size() && !gHd.disk[idx].empty() && !gHd.loaded[idx] )
+                paths.push_back(gHd.disk[idx]);
+        uint64_t tt = SDL_GetPerformanceCounter();
+        NC_STACK_Obj3D::PrefetchText(paths);
+        gProf.text = Ms(tt);
+    }
     int want = 0, now = 0;
     for ( int idx : vps )
     {
@@ -332,8 +384,11 @@ void PreloadLevel(NC_STACK_ypaworld *yw, const TLevelDescription *mapp)
         if ( LoadSlot(yw, idx) )
             now++;
     }
-    ypa_log_out("COOP RFMODELS: level %d: %d HD states wanted, %d loaded now, %u ms\n", yw->_levelInfo.LevelID, want,
-                now, SDL_GetTicks() - t0);
+    NC_STACK_Obj3D::PrefetchClear();
+    ypa_log_out("COOP RFMODELS: level %d: %d HD states wanted, %d loaded now, %u ms (texts on threads %.0f, read %.0f, decode %.0f, upload %.0f, "
+                "vbo %.0f, parse %.0f of which materials %.0f and frames %.0f, after the parse %.0f)\n", yw->_levelInfo.LevelID,
+                want, now, SDL_GetTicks() - t0, gProf.text, gProf.read, gProf.decode, gProf.upload, gProf.vbo, gProf.parse, gProf.mtl,
+                gProf.frames, gProf.post);
 }
 
 void Ensure(NC_STACK_ypaworld *yw, int vpIndex)

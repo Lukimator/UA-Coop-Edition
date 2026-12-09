@@ -2044,6 +2044,9 @@ void NC_STACK_ypaworld::RenderMissilePip(base_64arg *bs64)
 // UA_PERF_SHOTS=t1,t2,... (seconds of the camera path): a screenshot route_NN of the finished frame at each;
 // UA_PERF_END=s: quits at s. Comparison runs between builds (the same moments of the same path, whatever the fps)
 bool g_perfCamActive = false; // this frame's camera is the path's (yw_renderSky)
+// (09-12) and where it is: the HUD draws the players' marks and the unit cursors from it (yw_game_ui.cpp)
+vec3d g_perfCamEye;
+mat3x3 g_perfCamRot;
 static std::string g_perfShot;
 void PerfShotBeforeSwap()
 {
@@ -2128,6 +2131,13 @@ static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
             preset = 5;
             sscanf(v + 5, ":%lf,%lf,%lf", &still[0], &still[2], &still[3]);
         }
+        if ( v && !strncmp(v, "battle", 6) ) // battle[:back,up] (09-12, screenshots): behind one of my units, at its
+        {                                    // nearest enemy unit (see preset 6)
+            preset = 6;
+            still[2] = 700.0;
+            still[3] = 260.0;
+            sscanf(v + 6, ":%lf,%lf", &still[2], &still[3]);
+        }
         if ( v && !strncmp(v, "still:", 6) )
         {
             preset = 4;
@@ -2156,7 +2166,67 @@ static bool PerfCamPose(NC_STACK_ypaworld *yw, vec3d *eye, mat3x3 *rot)
     };
 
     vec3d target;
-    if ( preset == 5 ) // fight[:frac,dist,height]: frac of the way from the player's station to the first enemy one
+    if ( preset == 6 ) // battle: every 3 s the closest pair (a unit of mine, an enemy unit), alive, no stations or guns;
+    {                  // the camera behind mine (back, up) looking at the point between both
+        static uint32_t mineId = 0, foeId = 0;
+        static double pickedAt = -100.0;
+        auto alive = [](NC_STACK_ypabact *u)
+        {
+            return u && u->_status != BACT_STATUS_DEAD && u->_status != BACT_STATUS_CREATE && u->_bact_type != BACT_TYPES_ROBO
+                   && u->_bact_type != BACT_TYPES_GUN && u->_bact_type != BACT_TYPES_MISSLE;
+        };
+        std::vector<NC_STACK_ypabact *> mine, foes;
+        std::function<void(NC_STACK_ypabact *)> collect = [&](NC_STACK_ypabact *u)
+        {
+            if ( alive(u) && yw->_userRobo )
+                (u->_owner == yw->_userRobo->_owner ? mine : foes).push_back(u);
+            for ( NC_STACK_ypabact *k : u->GetKidList() )
+                collect(k);
+        };
+        for ( NC_STACK_ypabact *u : yw->_unitsList )
+            collect(u);
+        NC_STACK_ypabact *a = NULL, *b = NULL;
+        for ( NC_STACK_ypabact *u : mine )
+            if ( u->_gid == mineId ) a = u;
+        for ( NC_STACK_ypabact *u : foes )
+            if ( u->_gid == foeId ) b = u;
+        if ( !a || !b || t - pickedAt > 3.0 )
+        {
+            // the thick of it: the unit of mine with the most enemies within 900, then its nearest enemy
+            double best = -1e30;
+            for ( NC_STACK_ypabact *m : mine )
+            {
+                int nNear = 0;
+                double dmin = 1e30;
+                NC_STACK_ypabact *nf = NULL;
+                for ( NC_STACK_ypabact *f : foes )
+                {
+                    const double d = (m->_position - f->_position).length();
+                    if ( d < 900.0 ) nNear++;
+                    if ( d < dmin ) { dmin = d; nf = f; }
+                }
+                double score = nNear * 1e6 - dmin;
+                // (09-12) a unit another player drives, in the fight: that one (its mark and name in the shot)
+                if ( yw->_isCoop && yw->CoopTakenByOther(m) && dmin < 1500.0 )
+                    score += 1e9;
+                if ( nf && score > best ) { best = score; a = m; b = nf; }
+            }
+            if ( !a || !b )
+                return false;
+            mineId = a->_gid;
+            foeId = b->_gid;
+            pickedAt = t;
+        }
+        vec3d dir = b->_position - a->_position;
+        dir.y = 0.0;
+        if ( dir.length() < 1.0 )
+            dir = vec3d(0.0, 0.0, 1.0);
+        dir.normalise();
+        target = (a->_position + b->_position) * 0.5;
+        *eye = a->_position - dir * still[2];
+        eye->y = std::min(eye->y, groundY(eye->x, eye->z) - 80.0) - still[3]; // y is down: above the ground and the unit
+    }
+    else if ( preset == 5 ) // fight[:frac,dist,height]: frac of the way from the player's station to the first enemy one
     {
         NC_STACK_ypabact *a = yw->_userRobo, *b = NULL;
         for (NC_STACK_ypabact *u : yw->_unitsList)
@@ -2265,6 +2335,8 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
         if ( v5 && PerfCamPose(this, &perfEye, &perfRot) )
         {
             g_perfCamActive = true;
+            g_perfCamEye = perfEye;
+            g_perfCamRot = perfRot;
             v5->Pos = perfEye;
             v5->SclRot = perfRot;
             GFX::Engine.matrixAspectCorrection(v5->SclRot, false);
@@ -4202,15 +4274,24 @@ static void TestSpawn(NC_STACK_ypaworld *yw, int sinceMs)
         // UA_TESTSPAWN=<n>: at 2 s, n units for the player and n for the first enemy station, in squads of 10,
         // between the two stations so that they fight
         static bool spawned = false;
-        const char *sp = SDL_getenv("UA_TESTSPAWN");
-        if ( sp && !spawned && sinceMs > 2000 && yw->_userRobo )
+        // (SDL_getenv on Windows hands out one shared buffer: the next call overwrites it, so the number is read now)
+        const char *spv = SDL_getenv("UA_TESTSPAWN");
+        const bool sp = spv != NULL;
+        const int spawnN = spv ? atoi(spv) : 0;
+        // UA_TESTSPAWNAT=<ms> (09-12, screenshots with copilots): later than 2 s, once the others are in
+        const int spawnAt = SDL_getenv("UA_TESTSPAWNAT") ? atoi(SDL_getenv("UA_TESTSPAWNAT")) : 2000;
+        if ( sp && !spawned && sinceMs > spawnAt && yw->_userRobo )
         {
-            spawned = true;
             NC_STACK_yparobo *mine = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo), *foe = NULL;
             for ( NC_STACK_ypabact *u : yw->_unitsList )
                 if ( u->_bact_type == BACT_TYPES_ROBO && u->_owner != yw->_userRobo->_owner && u->_status != BACT_STATUS_DEAD )
                 { foe = dynamic_cast<NC_STACK_yparobo *>(u); break; }
-            int n = atoi(sp);
+            if ( !foe && sinceMs < spawnAt + 18000 ) // (09-12) enemy stations can come in later: wait up to 20 s for one
+                return;
+            spawned = true;
+            if ( !foe )
+                ypa_log_out("TESTSPAWN: no enemy station after %d ms (%d in the units list)\n", sinceMs, (int)yw->_unitsList.size());
+            int n = spawnN;
             for ( NC_STACK_yparobo *r : {mine, foe} )
             {
                 if ( !r ) continue;
@@ -4219,9 +4300,13 @@ static void TestSpawn(NC_STACK_ypaworld *yw, int sinceMs)
                     if ( k->_bact_type != BACT_TYPES_GUN && k->_status != BACT_STATUS_DEAD ) { vid = k->_vehicleID; break; }
                 if ( SDL_getenv("UA_TESTSPAWNVHCL") ) // (28-11: 7 = Warhammer, for COOP STUCK)
                     vid = atoi(SDL_getenv("UA_TESTSPAWNVHCL"));
+                if ( r == mine && (vid < 0 || SDL_getenv("UA_TESTSPAWNMINE")) ) // (09-12) mine with no unit yet: UA_TESTSPAWNMINE or 2
+                    vid = SDL_getenv("UA_TESTSPAWNMINE") ? atoi(SDL_getenv("UA_TESTSPAWNMINE")) : 2;
                 if ( vid < 0 ) { ypa_log_out("TESTSPAWN: owner %d has no unit to copy\n", r->_owner); continue; }
                 vec3d a = mine->_position, b = foe ? foe->_position : mine->_position;
-                vec3d pos = (r == mine) ? a + (b - a) * 0.35 : a + (b - a) * 0.65;
+                // UA_TESTSPAWNGAP=<0..1> (09-12, screenshots): the gap between both armies as a fraction of the way (0.3)
+                const double gap = SDL_getenv("UA_TESTSPAWNGAP") ? atof(SDL_getenv("UA_TESTSPAWNGAP")) : 0.3;
+                vec3d pos = (r == mine) ? a + (b - a) * (0.5 - gap / 2) : a + (b - a) * (0.5 + gap / 2);
                 for ( int made = 0; made < n; made += 10 )
                 {
                     vec3d p2 = pos; p2.x += ((made / 10) % 5 - 2) * 600.0; p2.z += ((made / 50) - 2) * 600.0;
@@ -4357,6 +4442,38 @@ void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
             spT0 = yw->_timeStamp;
         if ( spT0 >= 0 )
             TestSpawn(yw, yw->_timeStamp - spT0);
+    }
+    // UA_TESTMG=<vehicle> (09-12, screenshots; a one-player game: in a network game FireMinigun draws nothing here):
+    // 4 s after the start I get in the first unit of that vehicle (0 = any with a machine gun) and it fires its
+    // machine gun straight ahead every frame
+    if ( const char *mg = SDL_getenv("UA_TESTMG") )
+    {
+        static int mgT0 = -1;
+        if ( mgT0 < 0 && yw->_userRobo )
+            mgT0 = yw->_timeStamp;
+        NC_STACK_ypabact *me = yw->_userUnit;
+        if ( mgT0 >= 0 && yw->_timeStamp - mgT0 > 4000 && yw->_userRobo && me == yw->_userRobo )
+        {
+            const int want = atoi(mg);
+            for ( NC_STACK_ypabact *c : yw->_userRobo->GetKidList() )
+                if ( c->_mgun != -1 && c->_status != BACT_STATUS_DEAD && (!want || c->_vehicleID == want) )
+                {
+                    ypa_log_out("TESTMG: into %x vehicle %d\n", c->_gid, c->_vehicleID);
+                    me->setBACT_viewer(false);
+                    me->setBACT_inputting(false);
+                    c->setBACT_viewer(true);
+                    c->setBACT_inputting(true);
+                    break;
+                }
+        }
+        else if ( me && me != yw->_userRobo && me->_mgun != -1 && me->_status != BACT_STATUS_DEAD )
+        {
+            bact_arg105 a105;
+            a105.field_0 = me->_rotation.AxisZ();
+            a105.field_C = yw->_frameTime * 0.001f;
+            a105.field_10 = me->_clock;
+            me->FireMinigun(&a105);
+        }
     }
     // Tests: UA_TESTBENCH=<s> -> no fps limit nor vsync; from 5 s to 5+<s> s of game it logs
     // the average per frame of each part (in ms) and the real fps, and exits
@@ -4812,7 +4929,60 @@ void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
         const int tMs = (int)(yw->_timeStamp - dbT0);
 
         static const int drvMs = SDL_getenv("UA_TESTDRIVE") ? atoi(SDL_getenv("UA_TESTDRIVE")) : 0;
-        if ( drvMs && (yw->_coopCopilot || SDL_getenv("UA_TESTDRIVEHOST")) && tMs > drvMs && yw->_userUnit )
+        // UA_TESTDRIVEBATTLE=1 (09-12, screenshots): instead, the unit of ours nearest to an enemy unit (within 2500),
+        // looked for every second until there is one; it stays in it, and takes another one if it dies
+        static const bool drvBattle = SDL_getenv("UA_TESTDRIVEBATTLE") != NULL;
+        if ( drvMs && drvBattle && (yw->_coopCopilot || SDL_getenv("UA_TESTDRIVEHOST")) && tMs > drvMs && yw->_userUnit )
+        {
+            static int nextTry = 0;
+            NC_STACK_ypabact *me = yw->_userUnit;
+            const bool inOne = me != yw->_userRobo && me->_status != BACT_STATUS_DEAD && me->CoopAlive();
+            if ( !inOne && tMs >= nextTry )
+            {
+                nextTry = tMs + 1000;
+                auto fighter = [](NC_STACK_ypabact *u)
+                {
+                    return u->_status != BACT_STATUS_DEAD && u->_status != BACT_STATUS_CREATE && u->_bact_type != BACT_TYPES_ROBO
+                           && u->_bact_type != BACT_TYPES_GUN && u->_bact_type != BACT_TYPES_MISSLE;
+                };
+                std::vector<NC_STACK_ypabact *> foes;
+                for ( NC_STACK_ypabact *st : yw->_unitsList )
+                    if ( st->_owner != yw->_userRobo->_owner )
+                        for ( NC_STACK_ypabact *c : st->GetKidList() )
+                        {
+                            if ( fighter(c) ) foes.push_back(c);
+                            for ( NC_STACK_ypabact *s : c->GetKidList() )
+                                if ( fighter(s) ) foes.push_back(s);
+                        }
+                NC_STACK_ypabact *best = NULL;
+                double bestD = 2500.0;
+                auto consider = [&](NC_STACK_ypabact *u)
+                {
+                    if ( !fighter(u) || (u->_status != BACT_STATUS_NORMAL && u->_status != BACT_STATUS_IDLE) || yw->CoopTakenByOther(u) )
+                        return;
+                    for ( NC_STACK_ypabact *f : foes )
+                    {
+                        const double d = (u->_position - f->_position).length();
+                        if ( d < bestD ) { bestD = d; best = u; }
+                    }
+                };
+                for ( NC_STACK_ypabact *c : yw->_userRobo->GetKidList() )
+                {
+                    consider(c);
+                    for ( NC_STACK_ypabact *s : c->GetKidList() )
+                        consider(s);
+                }
+                if ( best )
+                {
+                    ypa_log_out("TESTDRIVE: battle, into %x vehicle %d, enemy at %.0f\n", best->_gid, best->_vehicleID, bestD);
+                    me->setBACT_viewer(false);
+                    me->setBACT_inputting(false);
+                    best->setBACT_viewer(true);
+                    best->setBACT_inputting(true);
+                }
+            }
+        }
+        else if ( drvMs && (yw->_coopCopilot || SDL_getenv("UA_TESTDRIVEHOST")) && tMs > drvMs && yw->_userUnit )
         {
             static int nextAt = 0, logUntil = 0, lastLog = 0;
             static std::vector<int> used;
@@ -5454,8 +5624,27 @@ void sb_0x447720(NC_STACK_ypaworld *yw, TInputState *inpt)
             static bool dumped = false;
             if ( !dumped ) { dumped = true; yw_testDumpMap(yw, shot); GFX::Engine.TileDump = new std::map<uint32_t, std::string>; }
         }
-        const char *shotAt = SDL_getenv("UA_TESTSHOTAT"); // ms of game (17000); later for long bursts
-        if ( yw->_userRobo && tNow > (shotAt ? atoi(shotAt) : 17000) )
+        const int shotAtMs = SDL_getenv("UA_TESTSHOTAT") ? atoi(SDL_getenv("UA_TESTSHOTAT")) : 17000; // ms of game; later for long bursts
+        // UA_TESTSHOTEVERY=<ms>,<n> (09-12, screenshots): n shots <ms> apart from UA_TESTSHOTAT on (<name>_0..n-1),
+        // then the exit
+        static int everyMs = -1, everyN = 0, everyDone = 0, everyNext = 0;
+        if ( everyMs < 0 )
+        {
+            everyMs = 0;
+            if ( const char *ev = SDL_getenv("UA_TESTSHOTEVERY") )
+                sscanf(ev, "%d,%d", &everyMs, &everyN);
+        }
+        if ( everyMs > 0 && everyN > 0 && yw->_userRobo && tNow > shotAtMs )
+        {
+            if ( tNow >= everyNext )
+            {
+                everyNext = tNow + everyMs;
+                GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s_%d", shot.c_str(), everyDone) );
+                if ( ++everyDone >= everyN )
+                    exit(0);
+            }
+        }
+        else if ( yw->_userRobo && tNow > shotAtMs )
         {
             GFX::Engine.SaveScreenshot( fmt::sprintf("env:snaps/%s", shot.c_str()) );
             if ( GFX::Engine.TileDump )

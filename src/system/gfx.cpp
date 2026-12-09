@@ -1,4 +1,5 @@
 #include <atomic>
+#include <thread>
 #include "../fmtlib/printf.h"
 #include <SDL2/SDL_opengl.h>
 #include <SDL2/SDL_image.h> // COOP: HD tiles (Remastered)
@@ -5608,6 +5609,8 @@ bool GFXEngine::HdMayExist(const std::string &name)
     return names.count( HdLower(correctSeparatorAndExt(name.substr(pre.size()))) ) != 0;
 }
 
+static std::unordered_map<std::string, SDL_Surface *> s_hdImageCache; // HdImage's (COOP: asked for many times per frame)
+
 void GFXEngine::PreloadHdTiles()
 {
     // COOP: the HD atlas of each font was built the first time it was drawn (16-117 ms each, 30 of
@@ -5616,11 +5619,42 @@ void GFXEngine::PreloadHdTiles()
         return;
     LoadTimer lt("PreloadHdTiles", "");
     bool has[256] = {false};
+    std::vector<std::string> want;
     for (const std::string &n : HdNames())
     {
         int ts = -1, code = -1;
         if ( sscanf(n.c_str(), "t%d_%d.png", &ts, &code) == 2 && ts >= 0 && ts < 256 && code >= 0 && code < 256 )
+        {
             has[ts] = true;
+            std::string key = fmt::sprintf("data:hdui/T%d_%d.png", ts, code); // HdTile's name
+            if ( !s_hdImageCache.count(key) )
+                want.push_back(key);
+        }
+    }
+    // COOP (09-12): the ~1000 tile pictures (~0,3 ms each to read and decode, one after another: ~0,3-0,5 s of the
+    // first level of a session) decoded on several threads. This thread waits for them, so nothing changes the
+    // game's file tree or the pack index while they read. UA_HDPREFETCH=0: one after another as before.
+    static const bool noPre = SDL_getenv("UA_HDPREFETCH") && SDL_getenv("UA_HDPREFETCH")[0] == '0';
+    if ( !noPre && want.size() > 16 )
+    {
+        std::vector<SDL_Surface *> got(want.size(), NULL);
+        std::atomic<size_t> next(0);
+        unsigned hw = std::thread::hardware_concurrency();
+        int nt = (int)std::max(1u, std::min(8u, hw > 1 ? hw - 1 : 1u));
+        std::vector<std::thread> th;
+        for (int i = 0; i < nt; i++)
+            th.emplace_back([&]() {
+                for (size_t k; (k = next++) < want.size(); )
+                    got[k] = HdImageUncached(want[k]);
+            });
+        for (std::thread &t : th)
+            t.join();
+        for (size_t k = 0; k < want.size(); k++)
+        {
+            s_hdImageCache[want[k]] = got[k];
+            if ( got[k] )
+                HudName(got[k], want[k].substr(want[k].rfind('/') + 1));
+        }
     }
     for (int ts = 0; ts < 256; ts++)
     {
@@ -5717,7 +5751,7 @@ bool GFXEngine::PanoramaTexture(SDL_Surface *img, ResBitmap *out)
 
 SDL_Surface *GFXEngine::HdImage(const std::string &name)
 {
-    static std::unordered_map<std::string, SDL_Surface *> cache; // COOP: asked for many times per frame
+    std::unordered_map<std::string, SDL_Surface *> &cache = s_hdImageCache;
     auto it = cache.find(name);
     if ( it != cache.end() )
         return it->second;

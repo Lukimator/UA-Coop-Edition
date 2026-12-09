@@ -13,7 +13,9 @@
 // (vertical strips of square layers, lossless), rfgnd_noise.png, rfgnd_s<set>_b<k>.png (class masks: A on top, B below).
 // UA_RFGROUND=0: the 1998 floor.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
 #include <cstring>
 #include <map>
 #include <string>
@@ -334,7 +336,47 @@ const float kFade[2] = {900.0f, 3200.0f};
 // UA Reforged's V2 sun calibration (fit to the 1998 baked shade: a gentle key)
 const float kSunLin = 0.2809f, kAmbLin = 0.4349f, kHemiHalf = 0.0f;
 
+// COOP (09-12): GroundLoad decodes its pictures (2 big strips, the noise and 30 masks, one after another: ~0,4 s
+// of the first Reforged level) on several threads first; LoadRgba takes them from here. GroundLoad's thread waits
+// for them (nothing changes the file tree meanwhile). UA_HDPREFETCH=0: one after another as before.
+std::map<std::string, SDL_Surface *> gPre;
+
+SDL_Surface *LoadRgbaNow(const std::string &name);
+
+void PrefetchRgba(const std::vector<std::string> &names)
+{
+    static const bool off = SDL_getenv("UA_HDPREFETCH") && SDL_getenv("UA_HDPREFETCH")[0] == '0';
+    if ( off )
+        return;
+    std::vector<SDL_Surface *> got(names.size(), NULL);
+    std::atomic<size_t> next(0);
+    unsigned hw = std::thread::hardware_concurrency();
+    int nt = (int)std::max(1u, std::min(8u, hw > 1 ? hw - 1 : 1u));
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; i++)
+        th.emplace_back([&]() {
+            for (size_t k; (k = next++) < names.size(); )
+                got[k] = LoadRgbaNow(names[k]);
+        });
+    for (std::thread &t : th)
+        t.join();
+    for (size_t k = 0; k < names.size(); k++)
+        gPre[names[k]] = got[k];
+}
+
 SDL_Surface *LoadRgba(const std::string &name)
+{
+    auto it = gPre.find(name);
+    if ( it != gPre.end() )
+    {
+        SDL_Surface *s = it->second;
+        gPre.erase(it);
+        return s;
+    }
+    return LoadRgbaNow(name);
+}
+
+SDL_Surface *LoadRgbaNow(const std::string &name)
 {
     std::vector<uint8_t> b;
     if ( !GFX::Engine.HdBytes(name, &b) || b.empty() )
@@ -447,6 +489,14 @@ bool GFXEngine::GroundLoad()
     GLfloat aniso = 0.0f;
     glGetFloatv(0x84FF, &aniso); // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: max of the driver (0 = no extension)
     glGetError();
+    {
+        std::vector<std::string> pre = {"data:hdui/rfgnd_alb.wbp", "data:hdui/rfgnd_nrm.wbp", "data:hdui/rfgnd_noise.png"};
+        for ( int set = 1; set <= 6; ++set )
+            for ( int k = 1; k <= 5; ++k )
+                if ( HdMayExist(fmt::sprintf("data:hdui/rfgnd_s%d_b%d.png", set, k)) )
+                    pre.push_back(fmt::sprintf("data:hdui/rfgnd_s%d_b%d.png", set, k));
+        PrefetchRgba(pre);
+    }
     int la = 0, ln = 0;
     gPack.detAlb = UploadArray("data:hdui/rfgnd_alb.wbp", &la, std::min(aniso, 16.0f));
     gPack.detNrm = UploadArray("data:hdui/rfgnd_nrm.wbp", &ln, std::min(aniso, 16.0f));
@@ -467,6 +517,10 @@ bool GFXEngine::GroundLoad()
                 }
                 SDL_FreeSurface(c);
             }
+    for ( auto &kv : gPre ) // decoded and not asked for (none expected)
+        if ( kv.second )
+            SDL_FreeSurface(kv.second);
+    gPre.clear();
     glBindTexture(GL_TEXTURE_2D, 0);
     _lastStates.Tex = 0; // unit 0's binding was touched
     if ( !gPack.detAlb || !gPack.detNrm || la != ln || !gPack.noise || !nmask )

@@ -1429,7 +1429,9 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
         sub_4F68FC(p.x, p.z + D, p.x + D, p.z, c);
         sub_4F68FC(p.x + D, p.z, p.x, p.z - D, c);
         sub_4F68FC(p.x, p.z - D, p.x - D, p.z, c);
-        const float R = 250.0 + 900.0 * (float)(age % 1000) / 1000.0;
+        // (UA_TESTPING=...,mid: the pulse frozen half way, for screenshots)
+        static const bool midTest = SDL_getenv("UA_TESTPING") && strstr(SDL_getenv("UA_TESTPING"), "mid");
+        const float R = midTest ? 650.0f : 250.0 + 900.0 * (float)(age % 1000) / 1000.0;
         sub_4F68FC(p.x - R, p.z - R, p.x + R, p.z - R, c);
         sub_4F68FC(p.x + R, p.z - R, p.x + R, p.z + R, c);
         sub_4F68FC(p.x + R, p.z + R, p.x - R, p.z + R, c);
@@ -11560,7 +11562,9 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
         if ( yw->_hud.field_86 >= 1.0 )
             yw->_hud.field_86 = 0;
 
-        yw_RenderHUDVectorGFX(yw, &buf);
+        extern bool g_perfCamActive;
+        if ( !g_perfCamActive ) // test camera (UA_PERF_CAMPATH) away from the unit: no cockpit lines
+            yw_RenderHUDVectorGFX(yw, &buf);
     }
     HudParts::Mark(HudParts::S4HUD);
 
@@ -11575,6 +11579,17 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
 
     HudParts::Mark(HudParts::S4LIFE);
     s_cursorsDrawn.clear();
+    // (09-12) test camera (UA_PERF_CAMPATH): the cursors over the units and the players' marks from where it is
+    extern bool g_perfCamActive;
+    extern vec3d g_perfCamEye;
+    extern mat3x3 g_perfCamRot;
+    const vec3d savedViewerPos = yw->_viewerPosition;
+    const mat3x3 savedViewerRot = yw->_viewerRotation;
+    if ( g_perfCamActive )
+    {
+        yw->_viewerPosition = g_perfCamEye;
+        yw->_viewerRotation = g_perfCamRot;
+    }
     yw_RenderOverlayCursors(yw, &buf);
     HudParts::Mark(HudParts::S4CURS);
     yw_TestPick(yw);
@@ -11582,6 +11597,8 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
 
     yw_RenderCoopPlayerMarks(yw, &buf);
     HudParts::Mark(HudParts::S4MARKS);
+    yw->_viewerPosition = savedViewerPos;
+    yw->_viewerRotation = savedViewerRot;
 
     FontUA::set_end(&buf);
 
